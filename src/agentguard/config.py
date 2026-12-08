@@ -16,6 +16,11 @@ from agentguard.domain.approvals import (
     MAX_APPROVAL_TTL_SECONDS,
     MIN_APPROVAL_TTL_SECONDS,
 )
+from agentguard.domain.reconcile import (
+    DEFAULT_RECONCILE_GRACE_SECONDS,
+    MAX_RECONCILE_GRACE_SECONDS,
+    MIN_RECONCILE_GRACE_SECONDS,
+)
 
 # Local-development placeholder only (nothing listens there in the sandbox); real
 # deployments set both URLs.
@@ -45,6 +50,16 @@ class Settings(BaseSettings):
         default=DEFAULT_APPROVAL_TTL_SECONDS,
         ge=MIN_APPROVAL_TTL_SECONDS,
         le=MAX_APPROVAL_TTL_SECONDS,
+    )
+
+    # Reconciler (`python -m agentguard.cli.reconcile run`): how long after a grant's
+    # expiry (UNKNOWN / EXECUTING) or the last change of an AUTHORIZED request without a
+    # grant it waits before expiring the request. Not applied to approval deadlines.
+    # Out of range -> Settings() raises; `--grace-seconds` overrides it within the bounds.
+    reconcile_grace_seconds: int = Field(
+        default=DEFAULT_RECONCILE_GRACE_SECONDS,
+        ge=MIN_RECONCILE_GRACE_SECONDS,
+        le=MAX_RECONCILE_GRACE_SECONDS,
     )
 
     # Read only by `python -m agentguard.cli.db bootstrap-logins`.

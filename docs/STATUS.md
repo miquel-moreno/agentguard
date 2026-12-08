@@ -2,7 +2,7 @@
 
 Updated: 2026-12-08
 
-Phase status lives in `docs/ROADMAP.md`. Phase 2 (vertical slice) is complete in code with TASK-010; it is done once TASK-010's owner run passes.
+Phase status lives in `docs/ROADMAP.md`. Phase 2 (vertical slice) is complete in code with TASK-010; it is done once TASK-010's owner run passes. Phase 3 (security hardening) is in progress: T-011 is done in code, pending its owner run.
 
 ## Done
 - TASK-001 bootstrap — PASS. FastAPI app with `/healthz` and `/readyz`, Alembic baseline, Docker Compose (db unpublished, app on 127.0.0.1), `make verify`, unit and integration tests passing, clean-clone check passing.
@@ -22,8 +22,9 @@ Phase status lives in `docs/ROADMAP.md`. Phase 2 (vertical slice) is complete in
 
 - TASK-010 correlated, append-only audit trail and roadmap — implemented, `make verify` green; integration tests pending owner run (`ag-check review 010`, then `sudo docker compose down -v`, then `ag-check test 010`). Event catalogue and pure chain verifier `agentguard.domain.audit` (15 event types; actor types, exact payload shapes, resulting state; forbidden payload keys; AST test keeps catalogue and emitters in sync both ways). Migration 0008 (`BEFORE UPDATE OR DELETE` row trigger and `BEFORE TRUNCATE` statement trigger on `audit_events`, SQLSTATE 23514 `audit_events_append_only`, binding the owner too; tracing indexes). Operator CLI `python -m agentguard.cli.audit trace --tenant <slug> (--request <id> | --correlation <id>)` (exit 0 / 3 violations / 2 unknown). `X-Correlation-Id` on every gateway response (the action request's id on action and approval-decision routes), correlation id in gateway and executor logs, gateway → executor header. `docs/ROADMAP.md` added.
 
+- TASK-011 (Phase 3) reconciler for stuck requests and overdue approvals — implemented, `make verify` green, no migration; integration tests pending owner run (`ag-check review 011`, then `sudo docker compose down -v`, then `ag-check test 011`). Pure decision `agentguard.domain.reconcile` (cases R1–R6: `UNKNOWN`/`EXECUTING` with an expired `ISSUED` grant and no refund → `EXPIRED` `RECONCILED_NO_EFFECT`; `AUTHORIZED` without a grant → `EXPIRED` `DISPATCH_ABANDONED`; overdue `PENDING` approval → approval and request `EXPIRED` `APPROVAL_DEADLINE_PASSED`; refund without success or grant in the wrong state → anomaly, nothing changes). `agentguard.persistence.reconcile`: one transaction per candidate as `agentguard_gateway` with `lock_timeout = 5s`, lock order policy → request → approval → grant, conditional updates, one audit event (actor `service`/`reconciler`); lock failures → `LOCKED`, state moved → `RACED`. Operator CLI `python -m agentguard.cli.reconcile run [--tenant] [--limit] [--grace-seconds] [--dry-run]` (exit 0 / 3 anomalies / 2 unknown tenant or invalid input / 1 database error). `AGENTGUARD_RECONCILE_GRACE_SECONDS` (default 60, 0–3600). New catalogued payload shape `action.approval_expired` `{request_id, approval_id, reason_code}`. Scheduling is out of scope for v0.1 (operator-run).
+
 ## Next (Phase 3, security hardening — see `docs/ROADMAP.md`)
-- T-011 reconciliation of `UNKNOWN` and expired `ISSUED` grants; expiry sweeper for `PENDING` approvals past their deadline (until then they stay `PENDING` / `PENDING_APPROVAL` until touched).
 - T-012 revocation CLI (exclusive policy lock is ready in `persistence.locks`) and race tests with pause points (`AGENTGUARD_TEST_HOOKS`).
 - T-013 fault-injection matrix and hand-written scenario fixtures.
 - Read-only tools (`orders.read`) bypass the executor.

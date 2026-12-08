@@ -30,7 +30,7 @@ from agentguard.domain.actions import INITIAL_STATE, ActionState, can_transition
 class ActorType(StrEnum):
     AGENT = "agent"
     REVIEWER = "reviewer"
-    SERVICE = "service"  # actor_id "gateway" or "executor"
+    SERVICE = "service"  # actor_id "gateway", "executor" or "reconciler"
     OPERATOR_CLI = "operator-cli"
 
 
@@ -101,6 +101,10 @@ _GATEWAY_END = _keys("request_id", "reason_code")
 # that has an approval (effect require_approval).
 _T4 = _keys("request_id", "grant_id", "reason_code")
 _T4_APPROVAL = _T4 | {"approval_id"}
+# Reconciler (gateway role, persistence.reconcile) expiring an overdue PENDING approval.
+# Its other events reuse the T4 shape (stuck execution) and the gateway shape (abandoned
+# dispatch) of `action.expired`.
+_RECONCILER_APPROVAL = _keys("request_id", "approval_id", "reason_code")
 
 _SPECS = (
     EventSpec(
@@ -117,12 +121,16 @@ _SPECS = (
     ),
     EventSpec(EventType.APPROVED, frozenset({ActorType.REVIEWER}), (_T2,), ActionState.AUTHORIZED),
     EventSpec(EventType.REJECTED, frozenset({ActorType.REVIEWER}), (_T2,), ActionState.REJECTED),
-    EventSpec(EventType.APPROVAL_EXPIRED, _SERVICE, (_T2,), ActionState.EXPIRED),
+    # T2 (reviewer decided after the deadline) or the reconciler (deadline passed).
+    EventSpec(
+        EventType.APPROVAL_EXPIRED, _SERVICE, (_T2, _RECONCILER_APPROVAL), ActionState.EXPIRED
+    ),
     EventSpec(
         EventType.GRANT_ISSUED, _SERVICE, (_keys("request_id", "grant_id"),), ActionState.EXECUTING
     ),
     EventSpec(EventType.EXECUTED, _SERVICE, (_T4 | {"refund_id"},), ActionState.SUCCEEDED),
-    # T3 (approval not valid) or T4 (grant or approval expired).
+    # T3 (approval not valid), T4 (grant or approval expired) or the reconciler (stuck
+    # execution: T4 shape; abandoned dispatch: gateway shape).
     EventSpec(EventType.EXPIRED, _SERVICE, (_GATEWAY_END, _T4, _T4_APPROVAL), ActionState.EXPIRED),
     # T2 (policy revoked before approve), T3 or T4 (policy no longer published).
     EventSpec(

@@ -8,6 +8,7 @@ dict entry or an `event_type="<literal>"` keyword. Every module that writes
 """
 
 import ast
+import uuid
 from pathlib import Path
 
 import pytest
@@ -23,8 +24,10 @@ from agentguard.domain.audit import (
     Initial,
     forbidden_keys,
 )
+from agentguard.domain.reconcile import Resolve, ResolveReason
 from agentguard.persistence import approvals as approvals_module
 from agentguard.persistence import grants as grants_module
+from agentguard.persistence import reconcile as reconcile_module
 
 SRC = Path(agentguard.__file__).resolve().parent
 CATALOGUE_MODULE = SRC / "domain" / "audit.py"
@@ -90,6 +93,7 @@ def test_the_scan_finds_the_known_emitters() -> None:
         "persistence/actions.py",
         "persistence/approvals.py",
         "persistence/grants.py",
+        "persistence/reconcile.py",
         "executor/service.py",
         "cli/keys.py",
     }
@@ -229,3 +233,36 @@ def test_emitter_state_maps_agree_with_the_catalogue() -> None:
     }
     for status, event in approvals_module._EVENTS.items():
         assert CATALOGUE[event].leads_to is request_state[status]
+    # Reconciler: every resolution expires the request.
+    for event in reconcile_module.RESOLUTION_EVENTS.values():
+        assert CATALOGUE[event].leads_to is ActionState.EXPIRED
+
+
+def test_reconciler_payload_shapes_are_catalogued() -> None:
+    request, grant, approval = (uuid.uuid4() for _ in range(3))
+    shapes = {
+        ResolveReason.RECONCILED_NO_EFFECT: Resolve(
+            ResolveReason.RECONCILED_NO_EFFECT, grant_id=grant
+        ),
+        ResolveReason.DISPATCH_ABANDONED: Resolve(ResolveReason.DISPATCH_ABANDONED),
+        ResolveReason.APPROVAL_DEADLINE_PASSED: Resolve(
+            ResolveReason.APPROVAL_DEADLINE_PASSED, approval_id=approval
+        ),
+    }
+    assert set(shapes) == set(reconcile_module.RESOLUTION_EVENTS) == set(ResolveReason)
+    for reason, decision in shapes.items():
+        payload = reconcile_module.audit_payload(request, decision)
+        spec = CATALOGUE[reconcile_module.RESOLUTION_EVENTS[reason]]
+        assert frozenset(payload) in spec.payload_shapes
+        assert forbidden_keys(payload) == frozenset()
+        assert ActorType(reconcile_module.ACTOR_TYPE) in spec.actor_types
+
+
+def test_reconciler_shapes_in_the_catalogue() -> None:
+    # The new approval_expired shape; action.expired reuses the T4 and gateway shapes.
+    assert frozenset({"request_id", "approval_id", "reason_code"}) in (
+        CATALOGUE["action.approval_expired"].payload_shapes
+    )
+    expired = CATALOGUE["action.expired"].payload_shapes
+    assert frozenset({"request_id", "grant_id", "reason_code"}) in expired
+    assert frozenset({"request_id", "reason_code"}) in expired

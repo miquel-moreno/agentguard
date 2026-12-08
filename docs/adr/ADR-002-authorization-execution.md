@@ -1,6 +1,6 @@
 # ADR-002: Authorization, approval and execution consistency (TOCTOU)
 
-Status: accepted; T1 implemented in TASK-007a, T3/T4, grants, advisory locks and per-service logins in TASK-008, T2 and approval-aware T3/T4 in TASK-009; reconciliation and the expiry sweeper (T-011) and revocation CLI (T-012) pending · Date: 2026-12-08
+Status: accepted; T1 implemented in TASK-007a, T3/T4, grants, advisory locks and per-service logins in TASK-008, T2 and approval-aware T3/T4 in TASK-009; reconciliation and the expiry sweeper in TASK-011; revocation CLI (T-012) pending · Date: 2026-12-08
 
 ## Context
 Between deciding, approving and executing an action, state can change: policies are revoked, approvals expire, balances change, responses get lost, processes crash. A single action must never produce an effect with arguments other than those authorised, more than once, or after its authorization stopped being valid.
@@ -27,7 +27,7 @@ The commit of T4 is the point of no return. The authorization is consumed atomic
 
 ### Resolved issues
 1. **Clock.** Validity uses `clock_timestamp()` evaluated after all locks of the transaction are held, never `now()` (transaction start) and never the application clock. An authorization is valid iff it is unexpired at that instant.
-2. **Reconciler vs in-flight T4.** The reconciler takes the same earlier locks, then locks the grant with `FOR UPDATE SKIP LOCKED`. Locked → T4 in flight → skip. Unlocked, `ISSUED` and expired → set grant and request `EXPIRED` in one transaction; a late T4 then aborts. The reconciler never re-dispatches; retries are new client requests.
+2. **Reconciler vs in-flight T4.** The reconciler takes the same locks in the same order (policy shared → request → approval → grant). T4 also locks the request row before the grant, so the two serialise on the request row; `SKIP LOCKED` on the grant (the original plan) would add nothing and is not used. A reconciler that cannot get a lock within `lock_timeout` (5 s) skips the candidate (`LOCKED`). Unlocked, `ISSUED`, expired past the grace and no refund → grant and request `EXPIRED` in one transaction; a late T4 is then refused (grant not `ISSUED`). T4 first → the reconciler sees the new state under the lock and skips (`RACED`). The reconciler never re-dispatches; retries are new client requests. See "Reconciliation (TASK-011)".
 3. **Lock order.** Every transaction follows: policy advisory lock → `action_requests` row → `approvals` row → `execution_grants` row → `orders` rows by ascending id. Revocation follows the same order. Each role sets `lock_timeout`.
 4. **Policy locking without extra privileges.** Row-locking `policy_versions` with `FOR SHARE` would require granting UPDATE on that table (to be confirmed for the pinned PostgreSQL version). Instead, use transaction-level advisory locks keyed by `policy_version_id`: shared in T2/T3/T4, exclusive in revocation. Only `policy_admin` may update policy status, and its only code path takes the exclusive lock. Advisory locks are cooperative; this is documented.
 5. **No overwrite of final states.** Every change is `UPDATE … WHERE id=? AND state = ANY(allowed_from)`; zero rows → re-read and return the actual state. A trigger rejects transitions outside the state machine. `UNKNOWN` is only reachable from `EXECUTING`, so a late timeout never overwrites `SUCCEEDED`.
@@ -54,12 +54,55 @@ Exactly one of: revocation commits first → T4 sees revoked policy → `REVOKED
 - **The executor never changes approvals** (it has `SELECT` only). An approval whose deadline passed between T3 and T4 therefore stays `APPROVED` with a past `expires_at`; the request and grant are `EXPIRED` and no effect happened. Because the executor cannot row-lock approvals (`FOR UPDATE`/`FOR SHARE` require `UPDATE`), T4 reads the approval while holding the request lock; every writer of an approval locks the request first (T2, T3; revocation and the sweeper must too), which keeps the read stable. This is cooperative, like the policy advisory locks.
 - **Self-approval** is structurally impossible: agents and reviewers are distinct principal types (`api_credentials.principal_type`, separate tables), and the approval routes accept reviewer keys only. Tenant and tool permission are re-checked inside T2.
 - **Audit correlation**: `action.approval_requested`, `action.approved`, `action.rejected`, `action.approval_expired` (and `action.revoked` from T2) carry the action request's `correlation_id`; the reviewer id and the reviewer call's own correlation id are in the payload.
-- **Pending past the deadline**: until something touches it, an expired `PENDING` approval stays `PENDING` and its request `PENDING_APPROVAL` (visible on the agent's `GET`); it is hidden from the reviewer list and can never be approved. The expiry sweeper is T-011.
+- **Pending past the deadline**: until something touches it, an expired `PENDING` approval stays `PENDING` and its request `PENDING_APPROVAL` (visible on the agent's `GET`); it is hidden from the reviewer list and can never be approved. Since TASK-011 the reconciler expires both (case R6 below).
+
+### Reconciliation (TASK-011)
+An operator-run, idempotent, single-pass job (`python -m agentguard.cli.reconcile run`, decision in `agentguard.domain.reconcile`, database side in `agentguard.persistence.reconcile`). It moves requests that can no longer produce an effect to a final state, with exactly one audit event per change. It **never creates, retries or guesses an effect**: it never calls the executor and never writes `refunds`, `orders`, `policy_versions` or `api_credentials`.
+
+**Why this is safe.**
+- The local effect is transactional. A refund row exists for a request ⇔ T4 committed `SUCCEEDED`, in the same transaction that consumed the grant.
+- T4 refuses any request that is not `EXECUTING`, and any grant that is not `ISSUED` and unexpired. It judges both under locks, with `clock_timestamp()`.
+- Therefore, under the request row lock:
+  - a request in `UNKNOWN`, or in `EXECUTING` with an expired grant, and with no refund row, has had no effect and can never get one;
+  - a request in `AUTHORIZED` with no grant has not been dispatched. Re-dispatching it late would surprise the caller (who was told the outcome was not known, or never got an answer), so it fails closed: `EXPIRED`.
+
+**Cases** (judged on a snapshot read after the locks; first match wins):
+
+| Case | Condition under lock | Result |
+|---|---|---|
+| R1 | request `UNKNOWN`, refund exists | anomaly `REFUND_WITHOUT_SUCCESS`, nothing changes |
+| R2 | request `EXECUTING`, refund exists | anomaly `REFUND_WITHOUT_SUCCESS`, nothing changes |
+| R3 | request `UNKNOWN` or `EXECUTING`, grant `ISSUED`, `grant.expires_at + grace <= now`, no refund | grant `EXPIRED`, request `EXPIRED`, reason `RECONCILED_NO_EFFECT`, audit `action.expired` `{request_id, grant_id, reason_code}` |
+| R4 | request `UNKNOWN` or `EXECUTING`, grant missing or not `ISSUED`, no refund | anomaly `GRANT_STATE_MISMATCH`, nothing changes |
+| R5 | request `AUTHORIZED`, no grant, `updated_at + grace <= now` | request `EXPIRED`, reason `DISPATCH_ABANDONED`, audit `action.expired` `{request_id, reason_code}` |
+| R6 | request `PENDING_APPROVAL`, approval `PENDING`, `approval.expires_at <= now` (no grace: the deadline is the rule) | approval `EXPIRED`, request `EXPIRED`, reason `APPROVAL_DEADLINE_PASSED`, audit `action.approval_expired` `{request_id, approval_id, reason_code}` |
+| — | anything else (already final, deadline not reached, grace not elapsed) | skip |
+
+`grace` = `AGENTGUARD_RECONCILE_GRACE_SECONDS` (default 60, 0–3600, out of range → `Settings()` raises), overridable with `--grace-seconds` within the same bounds. Anomalies write no audit event (they change no state) and make the CLI exit 3: they mean tampering or a bug and need a human. An approval that is `APPROVED` while its request is `AUTHORIZED` without a grant (R5) stays `APPROVED`: the only transition out of `APPROVED` is `REVOKED`.
+
+**Transactions.** Candidates come from one read-only query per kind (stuck execution R1–R4, abandoned dispatch R5, overdue approval R6) with only the coarse conditions in SQL, filtered by tenant when given, ordered by `(updated_at, id)` and cut to `--limit` (1–1000, default 100) over all kinds. Each candidate then gets its own transaction:
+1. `SET LOCAL ROLE agentguard_gateway` and `SET LOCAL lock_timeout = '5s'`;
+2. read the request's `policy_version_id` unlocked;
+3. lock in the global order: shared policy advisory lock → request `FOR UPDATE` → approval `FOR UPDATE` (if any) → grant `FOR UPDATE` (if any);
+4. read `clock_timestamp()` and whether a refund exists; the locked rows' statuses are the ones read by the locking statements;
+5. a request whose state changed since it was selected → skip `RACED`; else decide;
+6. apply with conditional updates (`… AND status = ANY(...)`, `… AND state = ANY(...)` from what was seen under the locks); zero rows → roll back, skip `RACED`;
+7. one audit event (actor `service` / `reconciler`, the request's `correlation_id`); commit.
+A lock timeout, deadlock or serialization failure rolls the candidate back and reports `LOCKED`; the run goes on. `--dry-run` decides under the same locks and rolls back, so nothing is written.
+
+**Gateway role.** The reconciler runs in the `migrate` container with the migration owner's URL (like the other operator CLIs) but drops to `agentguard_gateway` in every transaction. The gateway role can change request state, grant status and approval status, and can read refunds, but cannot write `refunds` or `orders` (42501), so even a bug in the reconciler cannot create an effect; it cannot do anything the running gateway could not already do. Writers of approvals lock the request first (ADR item 3 and TASK-009 notes); the reconciler does too.
+
+**No retries.** The reconciler never re-dispatches an `AUTHORIZED` request and never calls the executor for an `UNKNOWN` one. A caller who still wants the effect submits a new request (new idempotency key) and goes through the policy again.
+
+**`UNKNOWN` semantics.** `UNKNOWN` means the gateway does not know whether T4 committed. For the local, transactional refund the database is the provider: the refund row and the grant status say exactly what happened, and an expired, unconsumed grant proves no effect can ever happen, so expiry resolves it. **For a future external tool this is not true**: the effect may have happened at the provider even though nothing was recorded locally, so `UNKNOWN` must be resolved by querying the provider (by its idempotency key) and never by expiry alone. Such a tool needs its own reconciliation case before it ships; the cases above must not be applied to it.
+
+Scheduling (cron or a compose loop) is out of scope for v0.1: the operator runs the CLI, or the demo runs it before showing results.
 
 ## Required deterministic tests
 - T4 blocked by a test-held lock past `expires_at` → aborts `EXPIRED`, 0 effects.
-- Reconciler with T4 holding the grant lock → skips; T4 commits; reconciler adopts `SUCCEEDED`.
-- Reconciler expires first → late T4 aborts, 0 effects.
+- Reconciler racing T4 on the same request (a test-held request lock released under both) → exactly one changes the state, 0 effects for an expired grant, the other reports `RACED`/`LOCKED` or a refusal (TASK-011, for `EXECUTING` and `UNKNOWN`).
+- Reconciler expires first → late T4 is refused, 0 effects (TASK-011).
+- Lost response after T4 committed → the reconciler finds nothing to do, `SUCCEEDED` stays (TASK-011).
 - 200-iteration stress mixing T4, approval, revocation and reconciler → no SQLSTATE `40P01`; invariants hold.
 - Revocation vs T4 behind a barrier → exactly one of the two outcomes above.
 - Executor commits, response dropped, gateway timeout handler runs → state remains `SUCCEEDED`.

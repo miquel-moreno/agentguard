@@ -17,7 +17,9 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   `sudo docker compose run --rm migrate python -m agentguard.cli.db bootstrap-logins`,
   audit trace (read-only; exit 0 ok, 3 violations, 2 unknown):
   `sudo docker compose run --rm migrate python -m agentguard.cli.audit trace --tenant acme --request <uuid>`
-  (or `--correlation <uuid>`).
+  (or `--correlation <uuid>`),
+  reconciler (one pass, never creates an effect; exit 0 ok, 3 anomalies, 2 invalid/unknown tenant):
+  `sudo docker compose run --rm migrate python -m agentguard.cli.reconcile run [--tenant acme] [--limit N] [--grace-seconds S] [--dry-run]`.
 
 ## Services and settings
 - `app` (gateway, `agentguard.main:create_app`) connects as `gateway_app`; `executor`
@@ -26,7 +28,9 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   migration owner (migrations, seed, CLIs). `AGENTGUARD_EXECUTOR_TOKEN` (≥ 32 chars) is
   required by both services; `AGENTGUARD_GATEWAY_DB_PASSWORD` / `AGENTGUARD_EXECUTOR_DB_PASSWORD`
   by `bootstrap-logins`. `AGENTGUARD_APPROVAL_TTL_SECONDS` (default 900, 60–86400, else
-  startup fails) is an approval's deadline for the effect to commit. No secret defaults in code; fake dev defaults only in `compose.yaml`.
+  startup fails) is an approval's deadline for the effect to commit. `AGENTGUARD_RECONCILE_GRACE_SECONDS`
+(default 60, 0–3600, else settings fail) is the reconciler's grace after a grant expiry or an
+undispatched `AUTHORIZED` request. No secret defaults in code; fake dev defaults only in `compose.yaml`.
 
 ## Endpoints
 - `GET /healthz` — liveness, never touches the DB.
