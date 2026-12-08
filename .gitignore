@@ -1,0 +1,13 @@
+# Claude Code sandbox placeholders (protected paths masked during sandboxed commands). Keep this block unchanged.
+/.bash_profile
+/.bashrc
+/.gitconfig
+/.gitmodules
+/.idea/
+/.mcp.json
+/.profile
+/.ripgreprc
+/.vscode/
+/.zprofile
+/.zshrc
+/.claude/
