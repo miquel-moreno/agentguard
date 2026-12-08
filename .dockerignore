@@ -1,0 +1,15 @@
+.git
+.gitignore
+.venv
+.env
+.env.local
+**/.env
+**/.env.local
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.claude
+.idea
+.vscode

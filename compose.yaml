@@ -1,0 +1,52 @@
+# Owner-run only (needs Docker). Credentials below are obviously fake local defaults;
+# override them via environment variables or an untracked .env file.
+name: agentguard
+
+x-db-env: &db-env
+  POSTGRES_USER: ${POSTGRES_USER:-agentguard}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-not-a-real-password}
+  POSTGRES_DB: ${POSTGRES_DB:-agentguard}
+
+x-app-env: &app-env
+  AGENTGUARD_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agentguard}:${POSTGRES_PASSWORD:-not-a-real-password}@db:5432/${POSTGRES_DB:-agentguard}
+  AGENTGUARD_DEBUG: "false"
+
+services:
+  db:
+    image: postgres:17
+    environment: *db-env
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    # No `ports`: the database is reachable only on the compose network.
+
+  app:
+    build:
+      context: .
+      target: runtime
+    environment: *app-env
+    depends_on:
+      db:
+        condition: service_healthy
+    command: ["sh", "-c", "alembic upgrade head && exec uvicorn agentguard.main:create_app --factory --host 0.0.0.0 --port 8000"]
+    ports:
+      - "127.0.0.1:8000:8000"
+
+  tests:
+    build:
+      context: .
+      target: test
+    profiles: ["test"]
+    environment: *app-env
+    depends_on:
+      db:
+        condition: service_healthy
+    command: ["pytest", "-p", "no:cacheprovider", "-m", "integration"]
+
+volumes:
+  db-data:
