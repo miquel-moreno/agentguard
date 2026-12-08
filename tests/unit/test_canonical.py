@@ -45,6 +45,15 @@ def test_demo_policy_hash_is_stable_and_order_independent() -> None:
     assert digest == digest.lower()
 
 
+def test_demo_policy_hash_is_pinned() -> None:
+    # Pinned on purpose: any change to the demo policy (or to the canonical form) changes
+    # the stored v1 hash, and existing dev databases then need `docker compose down -v`.
+    # TASK-006 added the orders.read allow rule.
+    assert sha256_hex(DEMO_POLICY_DOCUMENT) == (
+        "06c1c14c4f367cb57b0570190a4a93f5aa303357ce0761dab90871e20983213b"
+    )
+
+
 @pytest.mark.parametrize(
     "value",
     [

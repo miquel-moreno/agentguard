@@ -72,7 +72,7 @@ REFUND_CREATE_SCHEMA: dict[str, JsonValue] = {
     "type": "object",
     "properties": {
         "order_id": {"type": "string", "format": "uuid"},
-        "amount_minor": {"type": "integer", "minimum": 1},
+        "amount_minor": {"type": "integer", "minimum": 1, "maximum": 10_000_000},
         "currency": {"type": "string", "pattern": "^[A-Z]{3}$"},
     },
     "required": ["order_id", "amount_minor", "currency"],
@@ -89,9 +89,11 @@ REVIEWER_TOOLS: tuple[str, ...] = ("refund.create",)
 ALLOW_LIMIT_MINOR = 5_000  # 50.00 EUR
 APPROVAL_LIMIT_MINOR = 20_000  # 200.00 EUR
 
-# Policy document per ADR-001 (closed condition set, integer minor units). The exact
-# document model is fixed by the evaluator task; this is the v0.1 demo shape.
+# Policy document per ADR-001 (closed condition set, integer minor units), validated by
+# agentguard.domain.policy.PolicyDocument.
 # Semantics: deny > require_approval > allow; no matching rule -> deny(NO_MATCHING_RULE).
+# Changing it changes the v1 hash: existing dev databases need a volume reset
+# (`sudo docker compose down -v`), since the seed never overwrites a published version.
 DEMO_POLICY_DOCUMENT: dict[str, JsonValue] = {
     "schema_version": 1,
     "rules": [
@@ -125,6 +127,16 @@ DEMO_POLICY_DOCUMENT: dict[str, JsonValue] = {
                 {"type": "tool_is", "value": "refund.create"},
                 {"type": "currency_eq", "value": "EUR"},
                 {"type": "amount_lte", "value": ALLOW_LIMIT_MINOR},
+                {"type": "subject_in_scope"},
+                {"type": "resource_tenant_matches"},
+            ],
+        },
+        {
+            "id": "orders-read-in-scope",
+            "effect": "allow",
+            "reason_code": "ORDER_READ_IN_SCOPE",
+            "conditions": [
+                {"type": "tool_is", "value": "orders.read"},
                 {"type": "subject_in_scope"},
                 {"type": "resource_tenant_matches"},
             ],

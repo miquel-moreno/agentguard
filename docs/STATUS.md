@@ -10,6 +10,8 @@ Updated: 2026-12-08
 ## In progress
 - TASK-005 API key authentication and tenant isolation — implemented, `make verify` green; integration tests pending owner run (`ag-check test 005`). Migration 0004 `api_credentials` (gateway SELECT only), `ag_<prefix>_<secret>` keys stored as SHA-256, operator CLI `python -m agentguard.cli.keys` (issue/revoke, audited), Bearer auth dependencies with identical 401s, `GET /v1/whoami`, tenant/scope-filtered `get_order`.
 
+- TASK-006 deterministic policy evaluator and strict argument validation — implemented, `make verify` green; integration tests pending owner run (`sudo docker compose down -v`, then `ag-check test 006`). Strict JSON parser, `orders.read`/`refund.create` v1 argument models, policy document model, pure evaluator, fail-closed policy loading (`NO_POLICY`, `POLICY_INVALID`, `POLICY_INTEGRITY_ERROR`), facts from `get_order`, `decide()`; demo policy gains the `orders.read` allow rule (new v1 hash).
+
 ## Next
 - T-002 CI on GitHub Actions (needs the GitHub repository and a corrected git author email).
 - T-007 login DB users per service; a dedicated operator role for key issue/revoke.

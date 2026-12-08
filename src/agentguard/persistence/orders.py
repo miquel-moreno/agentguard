@@ -8,8 +8,9 @@ and never reveal whether an order exists elsewhere.
 
 import uuid
 from dataclasses import dataclass
+from typing import Any
 
-from sqlalchemy import Connection, text
+from sqlalchemy import Connection, Row, text
 
 from agentguard.auth.principal import Principal, PrincipalType
 
@@ -44,21 +45,33 @@ _SELECT_ORDER_FOR_AGENT = text(
 
 def get_order(connection: Connection, principal: Principal, order_id: uuid.UUID) -> Order | None:
     """Return the order if `principal` may see it, else None (map None to 404)."""
-    if principal.principal_type is PrincipalType.AGENT:
-        result = connection.execute(
-            _SELECT_ORDER_FOR_AGENT,
-            {
-                "tenant_id": principal.tenant_id,
-                "order_id": order_id,
-                "agent_id": principal.principal_id,
-            },
-        )
-    else:
-        result = connection.execute(
-            _SELECT_ORDER_FOR_TENANT,
-            {"tenant_id": principal.tenant_id, "order_id": order_id},
-        )
-    row = result.one_or_none()
+    if principal.principal_type is not PrincipalType.AGENT:
+        return get_tenant_order(connection, principal.tenant_id, order_id)
+    result = connection.execute(
+        _SELECT_ORDER_FOR_AGENT,
+        {
+            "tenant_id": principal.tenant_id,
+            "order_id": order_id,
+            "agent_id": principal.principal_id,
+        },
+    )
+    return _to_order(result.one_or_none())
+
+
+def get_tenant_order(
+    connection: Connection, tenant_id: uuid.UUID, order_id: uuid.UUID
+) -> Order | None:
+    """Return the order if it belongs to `tenant_id`, ignoring agent scopes, else None.
+
+    `tenant_id` must come from an authenticated principal, never from a request.
+    """
+    result = connection.execute(
+        _SELECT_ORDER_FOR_TENANT, {"tenant_id": tenant_id, "order_id": order_id}
+    )
+    return _to_order(result.one_or_none())
+
+
+def _to_order(row: Row[Any] | None) -> Order | None:
     if row is None:
         return None
     return Order(

@@ -2,10 +2,13 @@ import dataclasses
 import re
 
 from agentguard.domain.canonical import JsonValue
+from agentguard.domain.policy import parse_policy
+from agentguard.domain.tools import MAX_REFUND_MINOR
 from agentguard.seed import (
     ALLOW_LIMIT_MINOR,
     APPROVAL_LIMIT_MINOR,
     DEMO_POLICY_DOCUMENT,
+    ORDERS_READ_SCHEMA,
     REFUND_CREATE_SCHEMA,
     TENANTS,
     TOOLS,
@@ -62,12 +65,12 @@ def test_tools_and_refund_schema() -> None:
     assert REFUND_CREATE_SCHEMA["required"] == ["order_id", "amount_minor", "currency"]
     assert REFUND_CREATE_SCHEMA["properties"] == {
         "order_id": {"type": "string", "format": "uuid"},
-        "amount_minor": {"type": "integer", "minimum": 1},
+        "amount_minor": {"type": "integer", "minimum": 1, "maximum": 10_000_000},
         "currency": {"type": "string", "pattern": "^[A-Z]{3}$"},
     }
 
 
-def test_policy_thresholds_follow_adr_001() -> None:
+def _refund_rules_by_effect() -> dict[str, list[JsonValue]]:
     rules = DEMO_POLICY_DOCUMENT["rules"]
     assert isinstance(rules, list)
     by_effect: dict[str, list[JsonValue]] = {}
@@ -75,7 +78,13 @@ def test_policy_thresholds_follow_adr_001() -> None:
         assert isinstance(rule, dict)
         conditions = rule["conditions"]
         assert isinstance(conditions, list)
-        by_effect[str(rule["effect"])] = conditions
+        if {"type": "tool_is", "value": "refund.create"} in conditions:
+            by_effect[str(rule["effect"])] = conditions
+    return by_effect
+
+
+def test_policy_thresholds_follow_adr_001() -> None:
+    by_effect = _refund_rules_by_effect()
     assert set(by_effect) == {"allow", "deny", "require_approval"}
     assert {"type": "amount_lte", "value": ALLOW_LIMIT_MINOR} in by_effect["allow"]
     assert {"type": "amount_gt", "value": ALLOW_LIMIT_MINOR} in by_effect["require_approval"]
@@ -88,3 +97,32 @@ def test_seed_ids_are_deterministic_and_distinct() -> None:
     assert seed_id("acme/tenant") == seed_id("acme/tenant")
     assert seed_id("acme/tenant") != seed_id("globex/tenant")
     assert re.fullmatch(r"[0-9a-f-]{36}", str(seed_id("acme/tenant")))
+
+
+def test_refund_schema_maximum_matches_the_argument_model() -> None:
+    properties = REFUND_CREATE_SCHEMA["properties"]
+    assert isinstance(properties, dict)
+    assert properties["amount_minor"] == {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": MAX_REFUND_MINOR,
+    }
+    assert ORDERS_READ_SCHEMA["required"] == ["order_id"]
+
+
+def test_demo_policy_is_valid_and_has_the_orders_read_rule() -> None:
+    document = parse_policy(DEMO_POLICY_DOCUMENT)
+    rules = {rule.id: rule for rule in document.rules}
+    assert list(rules) == [
+        "refund-deny-above-approval-limit",
+        "refund-require-approval",
+        "refund-allow-small",
+        "orders-read-in-scope",
+    ]
+    read_rule = rules["orders-read-in-scope"]
+    assert (read_rule.effect, read_rule.reason_code) == ("allow", "ORDER_READ_IN_SCOPE")
+    assert [c.model_dump() for c in read_rule.conditions] == [
+        {"type": "tool_is", "value": "orders.read"},
+        {"type": "subject_in_scope"},
+        {"type": "resource_tenant_matches"},
+    ]
