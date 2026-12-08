@@ -10,28 +10,37 @@
    UPDATE), so the approval is not row-locked: it is protected by the request row lock,
    because every writer of an approval (T2, T3, revocation, the sweeper) locks the
    request first;
-3. re-read the grant's status and expiry, and the approval's status and deadline
-   (`require_approval` only), with `clock_timestamp()` now that every lock is held,
+3. the linearization point (TASK-016, PO decision C2 = A): read the database clock
+   **once**, `authorized_at = clock_timestamp()`, now that every lock is held. Then
+   re-read the grant's status and `expires_at`, and the approval's status and
+   `expires_at` (`require_approval` only), as timestamps (never compared in SQL),
    re-check that the order is in the request's tenant and its customer still in the
-   requesting agent's scope (`subject_in_scope`, the query of the T1 facts; TASK-015,
-   contract C2 = A; scope rows are read, not locked: a change committed after this read
-   does not stop this T4), and let `agentguard.domain.execution.decide_execution`
-   decide;
-4. apply the decision:
+   requesting agent's scope (`subject_in_scope`, the query of the T1 facts; TASK-015;
+   scope rows are read, not locked: a change committed after this read does not stop
+   this T4), and let `agentguard.domain.execution.decide_execution` decide at
+   `authorized_at` (strict: a deadline is met iff `authorized_at < expires_at`);
+4. apply the decision, with no pause point, sleep or other I/O between the check and
+   the writes:
    - refuse: nothing changes except a `action.execution_refused` audit event;
    - conclude: grant -> EXPIRED, request -> the concluded state (when the state machine
      allows it from the current state), audit event; no effect. An expired approval
      stays APPROVED (with its past deadline): the executor never updates approvals;
    - refund: conditional balance update (zero rows -> conclude FAILED with
-     INSUFFICIENT_REFUNDABLE_BALANCE), refund row, grant -> CONSUMED, request ->
-     SUCCEEDED, audit `action.executed`.
-5. the caller commits. The commit is the point of no return: the effect and the
-   consumption of the grant become visible together or not at all.
+     INSUFFICIENT_REFUNDABLE_BALANCE), refund row, grant -> CONSUMED by a conditional
+     update bound to the same instant (`consumed_at = authorized_at`, only while
+     `status = 'ISSUED' AND expires_at > authorized_at`; zero rows -> raise, the whole
+     T4 rolls back, no effect remains), request -> SUCCEEDED, audit `action.executed`.
+5. the caller commits. The effect and the consumption of the grant become visible
+   together or not at all. What is claimed is that the authorization was valid at
+   `authorized_at`; the commit itself may become visible after a deadline, by the
+   commit latency (or a pause at `t4.before_commit`). `consumed_at` therefore records
+   the authorization instant, not the commit time.
 
 Every conditional UPDATE must hit exactly one row; anything else raises and rolls the
 whole transaction back. Audit payloads hold ids and reason codes, never argument values.
 """
 
+import datetime
 import uuid
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -105,14 +114,16 @@ _LOCK_ORDER = text(
     "SELECT id, currency, total_minor, refunded_minor FROM orders "
     "WHERE tenant_id = :tenant_id AND id = :order_id FOR UPDATE"
 )
-# Evaluated after every lock is held, so the expiry is judged at this instant (ADR-002 #1).
+# The linearization point: the only clock reading of T4, taken once after every lock is
+# held; every deadline is judged against it (ADR-002, "Time contract", TASK-016).
+_AUTHORIZED_AT = text("SELECT clock_timestamp()")
+# Deadlines are read as timestamps and compared in the pure decision, never in SQL.
 _CHECK_GRANT = text(
-    "SELECT id, tenant_id, action_request_id, fingerprint, status, "
-    "expires_at > clock_timestamp() AS unexpired "
+    "SELECT id, tenant_id, action_request_id, fingerprint, status, expires_at "
     "FROM execution_grants WHERE id = :grant_id"
 )
 _CHECK_APPROVAL = text(
-    "SELECT id, status, expires_at > clock_timestamp() AS unexpired "
+    "SELECT id, status, expires_at "
     "FROM approvals WHERE tenant_id = :tenant_id AND action_request_id = :id"
 )
 _POLICY_STATUS = text(
@@ -128,9 +139,11 @@ _INSERT_REFUND = text(
     "INSERT INTO refunds (tenant_id, order_id, amount_minor, currency, action_request_id) "
     "VALUES (:tenant_id, :order_id, :amount_minor, :currency, :request_id) RETURNING id"
 )
+# Bound to the authorization instant: `consumed_at` is `authorized_at`, not the commit
+# time, and a grant not ISSUED or not unexpired at that instant is never consumed.
 _CONSUME_GRANT = text(
-    "UPDATE execution_grants SET status = 'CONSUMED', consumed_at = clock_timestamp() "
-    "WHERE id = :grant_id AND status = 'ISSUED'"
+    "UPDATE execution_grants SET status = 'CONSUMED', consumed_at = :authorized_at "
+    "WHERE id = :grant_id AND status = 'ISSUED' AND expires_at > :authorized_at"
 )
 _EXPIRE_GRANT = text(
     "UPDATE execution_grants SET status = 'EXPIRED' WHERE id = :grant_id AND status = 'ISSUED'"
@@ -161,6 +174,7 @@ class _Locked:
     order: LockedOrder | None
     approval: LockedApproval | None
     subject_in_scope: bool
+    authorized_at: datetime.datetime  # the one clock reading, after every lock is held
 
 
 def subject_in_scope(connection: Connection, request: LockedRequest) -> bool:
@@ -220,6 +234,8 @@ def _lock_and_read(connection: Connection, grant_id: uuid.UUID) -> _Locked | Non
             )
     pause_point(T4_AFTER_LOCKS)
 
+    # The linearization point: read once, after every lock; nothing re-reads the clock.
+    authorized_at: datetime.datetime = connection.execute(_AUTHORIZED_AT).scalar_one()
     grant_row = connection.execute(_CHECK_GRANT, {"grant_id": grant_id}).one()
     grant = LockedGrant(
         id=grant_row.id,
@@ -227,7 +243,7 @@ def _lock_and_read(connection: Connection, grant_id: uuid.UUID) -> _Locked | Non
         action_request_id=grant_row.action_request_id,
         fingerprint=str(grant_row.fingerprint),
         status=GrantStatus(grant_row.status),
-        unexpired=bool(grant_row.unexpired),
+        expires_at=grant_row.expires_at,
     )
     approval: LockedApproval | None = None
     if request_row.effect == "require_approval":
@@ -236,7 +252,7 @@ def _lock_and_read(connection: Connection, grant_id: uuid.UUID) -> _Locked | Non
             approval = LockedApproval(
                 id=approval_row.id,
                 status=ApprovalStatus(approval_row.status),
-                unexpired=bool(approval_row.unexpired),
+                expires_at=approval_row.expires_at,
             )
     policy_status: str | None = None
     if policy_version_id is not None:
@@ -246,7 +262,14 @@ def _lock_and_read(connection: Connection, grant_id: uuid.UUID) -> _Locked | Non
     request = _to_request(request_row)
     in_scope = subject_in_scope(connection, request)  # after the pause point, like the rest
     return _Locked(
-        grant, request, request_row.correlation_id, policy_status, order, approval, in_scope
+        grant,
+        request,
+        request_row.correlation_id,
+        policy_status,
+        order,
+        approval,
+        in_scope,
+        authorized_at,
     )
 
 
@@ -327,7 +350,13 @@ def _apply_refund(
             "request_id": request.id,
         },
     ).scalar_one()
-    _expect_one(connection, _CONSUME_GRANT, {"grant_id": locked.grant.id})
+    # Zero rows (grant not ISSUED or not unexpired at `authorized_at`) raises: the whole
+    # T4, balance update and refund row included, rolls back (fail closed).
+    _expect_one(
+        connection,
+        _CONSUME_GRANT,
+        {"grant_id": locked.grant.id, "authorized_at": locked.authorized_at},
+    )
     _expect_one(
         connection,
         _SET_STATE,
@@ -364,6 +393,7 @@ def _execute_grant(connection: Connection, grant_id: uuid.UUID) -> ExecutionOutc
         locked.order,
         locked.approval,
         subject_in_scope=locked.subject_in_scope,
+        authorized_at=locked.authorized_at,
     )
     request = locked.request
     if isinstance(decision, Refuse):

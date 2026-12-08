@@ -4,9 +4,11 @@ Pure: no I/O. The gateway locks the rows (policy lock -> request -> approval), r
 them into the snapshots below with every expiry judged by `clock_timestamp()` after the
 locks are held, and asks these functions what to do.
 
-An approval's `expires_at` is the deadline for the effect to commit, not only for the
+An approval's `expires_at` bounds the effect's authorization, not only the
 reviewer's decision: T2 refuses to approve after it, T3 caps the grant at it
-(`grant_expires_at`), and the executor re-checks it in T4.
+(`grant_expires_at`), and the executor re-checks it in T4 against its single clock
+reading after the locks (`authorized_at`). It is not a deadline for T4's commit
+(ADR-002 "Time contract", TASK-016).
 
 Status machine (mirrors migration 0007's trigger; a unit test keeps them in sync):
 

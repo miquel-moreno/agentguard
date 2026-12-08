@@ -85,11 +85,18 @@ def _meta() -> tuple[uuid.UUID, str]:
     return META.policy_version_id, META.policy_sha256
 
 
-def test_no_matching_rule_is_deny_with_meta() -> None:
+def test_out_of_scope_call_is_denied_by_the_guard_with_meta() -> None:
+    # Renamed in TASK-016 (was test_no_matching_rule_is_deny_with_meta); assertion unchanged.
     decision = evaluate(DEMO, META, refund(4999), OUT_OF_SCOPE)
     # TASK-015 (H03): an out-of-scope call is now denied by the non-configurable guard
     # before any rule; only the reason code changed (was NO_MATCHING_RULE).
     assert decision == Decision("deny", "RESOURCE_OUT_OF_SCOPE", None, *_meta())
+
+
+def test_no_matching_rule_is_deny_with_meta() -> None:
+    # In scope, but no demo rule matches a USD refund: the default deny (TASK-016).
+    decision = evaluate(DEMO, META, refund(4999, "USD"), IN_SCOPE)
+    assert decision == Decision("deny", "NO_MATCHING_RULE", None, *_meta())
 
 
 # --- precedence and first-match reporting ------------------------------------------------

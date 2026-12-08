@@ -6,6 +6,7 @@ exercised in isolation and in its precedence order, including the approval check
 """
 
 import dataclasses
+import datetime
 import json
 import uuid
 from typing import Any
@@ -54,6 +55,9 @@ def _fingerprint(args_text: str = ARGS_TEXT, **overrides: Any) -> str:
 
 
 FINGERPRINT = _fingerprint()
+# T4's single clock reading after the locks (TASK-016); "expired" below means a deadline
+# equal to it (strict comparison), the setup that replaced `unexpired=False`.
+AUTHORIZED_AT = datetime.datetime(2026, 12, 8, 12, 0, tzinfo=datetime.UTC)
 
 REQUEST_ROW = LockedRequest(
     id=REQUEST,
@@ -74,7 +78,7 @@ GRANT_ROW = LockedGrant(
     action_request_id=REQUEST,
     fingerprint=FINGERPRINT,
     status=GrantStatus.ISSUED,
-    unexpired=True,
+    expires_at=AUTHORIZED_AT + datetime.timedelta(seconds=30),
 )
 ORDER_ROW = LockedOrder(id=ORDER, currency="EUR", total_minor=3000, refunded_minor=0)
 
@@ -87,7 +91,15 @@ def _decide(
     approval: LockedApproval | None = None,
 ) -> object:
     # In scope: the T4 scope re-check (TASK-015) is exercised in tests/unit/test_scope_guard.py.
-    return decide_execution(grant, request, policy_status, order, approval, subject_in_scope=True)
+    return decide_execution(
+        grant,
+        request,
+        policy_status,
+        order,
+        approval,
+        subject_in_scope=True,
+        authorized_at=AUTHORIZED_AT,
+    )
 
 
 def test_all_checks_pass_applies_the_stored_refund() -> None:
@@ -101,12 +113,12 @@ def test_used_or_expired_grant_is_refused_without_change(status: GrantStatus) ->
 
 
 def test_expired_grant_concludes_expired() -> None:
-    grant = dataclasses.replace(GRANT_ROW, unexpired=False)
+    grant = dataclasses.replace(GRANT_ROW, expires_at=AUTHORIZED_AT)
     assert _decide(grant=grant) == Conclude(ActionState.EXPIRED, ReasonCode.GRANT_EXPIRED)
 
 
 def test_expiry_wins_over_every_later_check() -> None:
-    grant = dataclasses.replace(GRANT_ROW, unexpired=False, fingerprint="0" * 64)
+    grant = dataclasses.replace(GRANT_ROW, expires_at=AUTHORIZED_AT, fingerprint="0" * 64)
     assert _decide(grant=grant, policy_status="revoked", order=None) == Conclude(
         ActionState.EXPIRED, ReasonCode.GRANT_EXPIRED
     )
@@ -138,7 +150,11 @@ def test_anything_but_allow_or_an_approval_fails_closed(effect: str) -> None:
 
 # --- require_approval (TASK-009) ----------------------------------------------------------
 
-APPROVAL_ROW = LockedApproval(id=APPROVAL, status=ApprovalStatus.APPROVED, unexpired=True)
+APPROVAL_ROW = LockedApproval(
+    id=APPROVAL,
+    status=ApprovalStatus.APPROVED,
+    expires_at=AUTHORIZED_AT + datetime.timedelta(minutes=15),
+)
 NEEDS_APPROVAL = dataclasses.replace(REQUEST_ROW, effect="require_approval")
 APPROVAL_INTEGRITY = Conclude(ActionState.FAILED, ReasonCode.APPROVAL_INTEGRITY_ERROR)
 
@@ -170,14 +186,14 @@ def test_approval_not_approved_is_an_integrity_failure(status: ApprovalStatus) -
 
 
 def test_approval_past_its_deadline_expires_the_request() -> None:
-    approval = dataclasses.replace(APPROVAL_ROW, unexpired=False)
+    approval = dataclasses.replace(APPROVAL_ROW, expires_at=AUTHORIZED_AT)
     assert _decide(request=NEEDS_APPROVAL, approval=approval) == Conclude(
         ActionState.EXPIRED, ReasonCode.APPROVAL_EXPIRED
     )
 
 
 def test_approval_is_checked_before_integrity_policy_and_balance() -> None:
-    approval = dataclasses.replace(APPROVAL_ROW, unexpired=False)
+    approval = dataclasses.replace(APPROVAL_ROW, expires_at=AUTHORIZED_AT)
     request = dataclasses.replace(NEEDS_APPROVAL, args_fingerprint="0" * 64)
     order = dataclasses.replace(ORDER_ROW, refunded_minor=3000)
     assert _decide(
@@ -186,7 +202,7 @@ def test_approval_is_checked_before_integrity_policy_and_balance() -> None:
 
 
 def test_grant_checks_come_before_the_approval() -> None:
-    grant = dataclasses.replace(GRANT_ROW, unexpired=False)
+    grant = dataclasses.replace(GRANT_ROW, expires_at=AUTHORIZED_AT)
     assert _decide(grant=grant, request=NEEDS_APPROVAL, approval=None) == Conclude(
         ActionState.EXPIRED, ReasonCode.GRANT_EXPIRED
     )

@@ -49,6 +49,7 @@ from agentguard.persistence import locks, orders, policies
 from agentguard.persistence.policies import decide
 from agentguard.seed import DEMO_POLICY_DOCUMENT
 from tests.unit.test_execution_logic import (
+    AUTHORIZED_AT,
     GRANT_ROW,
     ORDER,
     ORDER_ROW,
@@ -203,7 +204,9 @@ def _t4(*, subject_in_scope: bool, **overrides: Any) -> object:
         "approval": None,
     }
     values.update(overrides)
-    return decide_execution(**values, subject_in_scope=subject_in_scope)
+    return decide_execution(
+        **values, subject_in_scope=subject_in_scope, authorized_at=AUTHORIZED_AT
+    )
 
 
 def test_t4_out_of_scope_concludes_revoked_without_effect() -> None:

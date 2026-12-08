@@ -6,8 +6,10 @@ never guesses one: it does not call the executor and never writes refunds or ord
 
 Why expiring is safe here: the only effect is local and transactional. A refund row
 exists for a request iff T4 committed SUCCEEDED, in the same transaction that consumed
-the grant; and T4 refuses any request that is not EXECUTING and any grant that is not
-ISSUED and unexpired, judged under locks with `clock_timestamp()`. So, under the request
+the grant; and T4 applies an effect only for an EXECUTING request whose grant is ISSUED
+and unexpired at its single `clock_timestamp()` reading under the locks, and never
+changes a request that is not EXECUTING (TASK-016, B04: not even to expire an UNKNOWN
+one; this reconciler is its only writer). So, under the request
 row lock, a request in UNKNOWN (or EXECUTING) whose ISSUED grant has expired and that has
 no refund has had no effect and can never get one. A request AUTHORIZED without a grant
 was never dispatched; re-dispatching it late would surprise the caller, so it fails
