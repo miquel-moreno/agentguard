@@ -116,9 +116,19 @@ def validate_tool_call(tool_id: str, version: int, args: JsonValue) -> ToolCall:
     try:
         validated = model.model_validate(args)
     except ValidationError as exc:
-        errors = tuple(
-            ArgError(".".join(str(part) for part in error["loc"]), error["type"])
-            for error in exc.errors(include_url=False, include_context=False, include_input=False)
-        )
-        raise ToolArgsError(errors) from None
+        raise ToolArgsError(_public_errors(exc)) from None
     return ToolCall(tool_id, version, validated)
+
+
+def _public_errors(exc: ValidationError) -> tuple[ArgError, ...]:
+    """Locations and codes only. The name of an unknown key is submitted input too, so an
+    `extra_forbidden` error is reported at the enclosing object, once per object."""
+    errors: list[ArgError] = []
+    for error in exc.errors(include_url=False, include_context=False, include_input=False):
+        loc = error["loc"]
+        if error["type"] == "extra_forbidden":
+            loc = loc[:-1]
+        entry = ArgError(".".join(str(part) for part in loc), error["type"])
+        if entry not in errors:
+            errors.append(entry)
+    return tuple(errors)

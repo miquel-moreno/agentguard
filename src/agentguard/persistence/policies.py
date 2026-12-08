@@ -5,8 +5,9 @@ Every failure to obtain a trustworthy, valid policy is a deny (T12, fail closed)
 - NO_POLICY: the tenant has no published policy version.
 - POLICY_INTEGRITY_ERROR: the stored `sha256` differs from the hash of the stored
   document, so the document cannot be trusted to be the one that was published.
-- POLICY_INVALID: the document is not strict JSON (for example a float) or does not
-  satisfy the policy model.
+- POLICY_INVALID: the document is not strict JSON (for example a float), has no RFC 8785
+  canonical form here (an integer beyond ±(2**53 - 1)), or does not satisfy the policy
+  model.
 
 Database errors are not turned into decisions: they propagate, no decision exists, and
 the caller (T-007) answers 503 without any effect.
@@ -19,7 +20,7 @@ from typing import Literal
 from sqlalchemy import Connection, text
 
 from agentguard.auth.principal import Principal
-from agentguard.domain.canonical import sha256_hex
+from agentguard.domain.canonical import NonCanonicalValueError, sha256_hex
 from agentguard.domain.evaluator import Decision, PolicyMeta, deny, evaluate
 from agentguard.domain.policy import PolicyDocument, PolicyInvalidError, parse_policy
 from agentguard.domain.strict_json import StrictJsonError, parse_strict_json
@@ -72,7 +73,12 @@ def load_published_policy(
     except (StrictJsonError, UnicodeEncodeError):
         return PolicyUnavailable("POLICY_INVALID", version_id, None)
 
-    if sha256_hex(raw) != stored_sha256:
+    try:
+        computed_sha256 = sha256_hex(raw)
+    except NonCanonicalValueError:
+        # Strict JSON without a canonical form (an integer beyond ±(2**53 - 1)).
+        return PolicyUnavailable("POLICY_INVALID", version_id, None)
+    if computed_sha256 != stored_sha256:
         return PolicyUnavailable("POLICY_INTEGRITY_ERROR", version_id, None)
 
     try:

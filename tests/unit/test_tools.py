@@ -190,7 +190,8 @@ def test_unknown_tool_or_version(tool_id: str, version: int) -> None:
         (_refund(amount_minor=MAX_REFUND_MINOR + 1), "amount_minor", "less_than_equal"),
         (_refund(currency="eur"), "currency", "string_pattern_mismatch"),
         (_refund(order_id="nope"), "order_id", "uuid_format"),
-        (_refund(note="x"), "note", "extra_forbidden"),
+        # Reported at the enclosing object: the unknown key's name is input, never echoed.
+        (_refund(note="x"), "", "extra_forbidden"),
         ({"order_id": ORDER, "amount_minor": 1}, "currency", "missing"),
         ([1, 2], "", "model_type"),
     ],
@@ -209,6 +210,16 @@ def test_errors_never_contain_submitted_values() -> None:
     assert marker not in repr(error.errors)
     assert error.__cause__ is None and error.__suppress_context__
     assert {e.path for e in error.errors} == {"order_id", "amount_minor", "currency"}
+
+
+def test_unknown_key_names_are_not_echoed_and_reported_once() -> None:
+    marker = "MARKER-key-51c0"
+    args = _refund(**{marker: 1, f"{marker}.b": 2})
+    with pytest.raises(ToolArgsError) as excinfo:
+        validate_tool_call("refund.create", 1, args)
+    error = excinfo.value
+    assert error.errors == (ArgError("", "extra_forbidden"),)
+    assert marker not in str(error)
 
 
 def test_models_are_frozen_and_strict_when_built_directly() -> None:

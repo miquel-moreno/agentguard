@@ -1,0 +1,273 @@
+"""Action requests: submit (decide + persist immutably, idempotent) and read back.
+
+Transaction T1 (ADR-002), all on one connection inside the caller's transaction:
+
+1. look up (tenant, agent, idempotency key); if a row exists this is a replay: compare
+   `request_hash` and return the stored row or raise IdempotencyConflictError. The
+   policy is not evaluated for a replay;
+2. otherwise decide() under the tenant's published policy;
+3. INSERT … ON CONFLICT (tenant_id, agent_id, idempotency_key) DO NOTHING RETURNING;
+   no row back means a concurrent submission with the same key committed first (the
+   insert waited for it): the freshly computed decision is discarded, never stored or
+   returned, and the winner's row is handled as a replay;
+4. insert the `action.requested` audit event (no argument values);
+5. the caller commits.
+
+Database errors propagate unchanged: nothing is committed and the API answers 503.
+Every query filters by the tenant and agent taken from the authenticated principal.
+"""
+
+import uuid
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from sqlalchemy import Connection, Engine, Row, text
+
+from agentguard.auth.principal import Principal, PrincipalType
+from agentguard.domain.actions import (
+    INITIAL_STATE,
+    ActionState,
+    args_fingerprint,
+    normalized_args,
+    request_hash,
+    resource_id,
+)
+from agentguard.domain.canonical import JsonValue, canonical_text
+from agentguard.domain.policy import Effect
+from agentguard.domain.tools import ToolCall
+from agentguard.persistence.policies import decide
+
+AUDIT_ACTOR_TYPE = "agent"
+EVENT_REQUESTED = "action.requested"
+
+
+@dataclass(frozen=True, slots=True)
+class StoredAction:
+    id: uuid.UUID
+    state: ActionState
+    effect: Effect
+    reason_code: str
+    rule_id: str | None
+    policy_version_id: uuid.UUID | None
+    correlation_id: uuid.UUID
+    request_hash: str
+
+
+@dataclass(frozen=True, slots=True)
+class SubmitResult:
+    action: StoredAction
+    created: bool  # False: an idempotent replay of an earlier submission
+
+
+class IdempotencyConflictError(Exception):
+    """The idempotency key was already used for a different request."""
+
+    def __init__(self) -> None:
+        super().__init__("IDEMPOTENCY_CONFLICT")
+
+
+class NotAnAgentError(Exception):
+    """Only agent principals submit or read action requests."""
+
+
+# Column lists are written out in each statement (no SQL is assembled from strings).
+_SELECT_BY_KEY = text(
+    "SELECT id, state, effect, reason_code, rule_id, policy_version_id, correlation_id, "
+    "request_hash FROM action_requests "
+    "WHERE tenant_id = :tenant_id AND agent_id = :agent_id "
+    "AND idempotency_key = :idempotency_key"
+)
+
+_SELECT_BY_ID = text(
+    "SELECT id, state, effect, reason_code, rule_id, policy_version_id, correlation_id, "
+    "request_hash FROM action_requests "
+    "WHERE tenant_id = :tenant_id AND agent_id = :agent_id AND id = :id"
+)
+
+_INSERT = text(
+    "INSERT INTO action_requests ("
+    "id, tenant_id, agent_id, tool_id, tool_version, resource_id, args_canonical, "
+    "args_fingerprint, request_hash, idempotency_key, correlation_id, state, effect, "
+    "reason_code, rule_id, policy_version_id, policy_sha256"
+    ") VALUES ("
+    ":id, :tenant_id, :agent_id, :tool_id, :tool_version, :resource_id, :args_canonical, "
+    ":args_fingerprint, :request_hash, :idempotency_key, :correlation_id, :state, :effect, "
+    ":reason_code, :rule_id, :policy_version_id, :policy_sha256"
+    ") ON CONFLICT (tenant_id, agent_id, idempotency_key) DO NOTHING "
+    "RETURNING id, state, effect, reason_code, rule_id, policy_version_id, correlation_id, "
+    "request_hash"
+)
+
+_INSERT_AUDIT = text(
+    "INSERT INTO audit_events "
+    "(tenant_id, actor_type, actor_id, event_type, correlation_id, payload) "
+    "VALUES (:tenant_id, :actor_type, :actor_id, :event_type, :correlation_id, "
+    "CAST(:payload AS jsonb))"
+)
+
+
+def _to_action(row: Row[Any]) -> StoredAction:
+    return StoredAction(
+        id=row.id,
+        state=ActionState(row.state),
+        effect=row.effect,
+        reason_code=str(row.reason_code),
+        rule_id=None if row.rule_id is None else str(row.rule_id),
+        policy_version_id=row.policy_version_id,
+        correlation_id=row.correlation_id,
+        request_hash=str(row.request_hash),
+    )
+
+
+def _require_agent(principal: Principal) -> None:
+    if principal.principal_type is not PrincipalType.AGENT:
+        raise NotAnAgentError
+
+
+def _replay(existing: StoredAction, expected_hash: str) -> SubmitResult:
+    if existing.request_hash != expected_hash:
+        raise IdempotencyConflictError
+    return SubmitResult(existing, created=False)
+
+
+def _find_by_key(
+    connection: Connection, principal: Principal, idempotency_key: str
+) -> StoredAction | None:
+    row = connection.execute(
+        _SELECT_BY_KEY,
+        {
+            "tenant_id": principal.tenant_id,
+            "agent_id": principal.principal_id,
+            "idempotency_key": idempotency_key,
+        },
+    ).one_or_none()
+    return None if row is None else _to_action(row)
+
+
+def submit_action(
+    connection: Connection,
+    principal: Principal,
+    call: ToolCall,
+    idempotency_key: str,
+    correlation_id: uuid.UUID,
+) -> SubmitResult:
+    """Run T1 on `connection` (the caller owns the transaction and commits it).
+
+    Raises IdempotencyConflictError if the key was used for a different request.
+    """
+    _require_agent(principal)
+    args = normalized_args(call)
+    expected_hash = request_hash(call.tool_id, call.version, args)
+
+    existing = _find_by_key(connection, principal, idempotency_key)
+    if existing is not None:
+        return _replay(existing, expected_hash)
+
+    decision = decide(connection, principal, call)
+    request_id = uuid.uuid4()
+    resource = resource_id(call)
+    fingerprint = args_fingerprint(
+        tenant_id=principal.tenant_id,
+        principal_id=principal.principal_id,
+        tool_id=call.tool_id,
+        tool_version=call.version,
+        resource_id=resource,
+        args=args,
+        request_id=request_id,
+        policy_version_id=decision.policy_version_id,
+    )
+    inserted = connection.execute(
+        _INSERT,
+        {
+            "id": request_id,
+            "tenant_id": principal.tenant_id,
+            "agent_id": principal.principal_id,
+            "tool_id": call.tool_id,
+            "tool_version": call.version,
+            "resource_id": resource,
+            "args_canonical": canonical_text(args),
+            "args_fingerprint": fingerprint,
+            "request_hash": expected_hash,
+            "idempotency_key": idempotency_key,
+            "correlation_id": correlation_id,
+            "state": INITIAL_STATE[decision.effect].value,
+            "effect": decision.effect,
+            "reason_code": decision.reason_code,
+            "rule_id": decision.rule_id,
+            "policy_version_id": decision.policy_version_id,
+            "policy_sha256": decision.policy_sha256,
+        },
+    ).one_or_none()
+
+    if inserted is None:
+        # Lost a race on the same key: the winner has committed, so it is visible now.
+        winner = _find_by_key(connection, principal, idempotency_key)
+        if winner is None:  # unreachable: rows are never deleted
+            raise RuntimeError("idempotency conflict without a visible row")
+        return _replay(winner, expected_hash)
+
+    action = _to_action(inserted)
+    payload: dict[str, JsonValue] = {
+        "request_id": str(action.id),
+        "tool_id": call.tool_id,
+        "tool_version": call.version,
+        "effect": action.effect,
+        "reason_code": action.reason_code,
+    }
+    connection.execute(
+        _INSERT_AUDIT,
+        {
+            "tenant_id": principal.tenant_id,
+            "actor_type": AUDIT_ACTOR_TYPE,
+            "actor_id": str(principal.principal_id),
+            "event_type": EVENT_REQUESTED,
+            "correlation_id": correlation_id,
+            "payload": canonical_text(payload),
+        },
+    )
+    return SubmitResult(action, created=True)
+
+
+def get_action(
+    connection: Connection, principal: Principal, action_id: uuid.UUID
+) -> StoredAction | None:
+    """The request if it belongs to this agent in this tenant, else None (map to 404)."""
+    _require_agent(principal)
+    row = connection.execute(
+        _SELECT_BY_ID,
+        {"tenant_id": principal.tenant_id, "agent_id": principal.principal_id, "id": action_id},
+    ).one_or_none()
+    return None if row is None else _to_action(row)
+
+
+class ActionStore(Protocol):
+    def submit(
+        self,
+        principal: Principal,
+        call: ToolCall,
+        idempotency_key: str,
+        correlation_id: uuid.UUID,
+    ) -> SubmitResult:
+        """Run T1 in its own transaction; raise IdempotencyConflictError on a key clash."""
+
+    def get(self, principal: Principal, action_id: uuid.UUID) -> StoredAction | None:
+        """Return the principal's own request with this id, else None."""
+
+
+class EngineActionStore:
+    def __init__(self, engine: Engine) -> None:
+        self._engine = engine
+
+    def submit(
+        self,
+        principal: Principal,
+        call: ToolCall,
+        idempotency_key: str,
+        correlation_id: uuid.UUID,
+    ) -> SubmitResult:
+        with self._engine.begin() as connection:
+            return submit_action(connection, principal, call, idempotency_key, correlation_id)
+
+    def get(self, principal: Principal, action_id: uuid.UUID) -> StoredAction | None:
+        with self._engine.connect() as connection:
+            return get_action(connection, principal, action_id)

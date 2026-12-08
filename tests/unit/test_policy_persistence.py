@@ -143,8 +143,14 @@ def test_document_failing_the_model_is_invalid_with_verified_hash() -> None:
 
 @pytest.mark.parametrize(
     "document_text",
-    ['{"schema_version": 1.0, "rules": []}', '{"a": 1, "a": 2}', "not json"],
-    ids=["float", "duplicate-key", "garbage"],
+    [
+        '{"schema_version": 1.0, "rules": []}',
+        '{"a": 1, "a": 2}',
+        "not json",
+        # Strict JSON, but no RFC 8785 canonical form here (beyond 2**53 - 1): no hash.
+        '{"schema_version": 1, "rules": [], "n": 9007199254740992}',
+    ],
+    ids=["float", "duplicate-key", "garbage", "unsafe-integer"],
 )
 def test_document_that_is_not_strict_json_is_invalid(document_text: str) -> None:
     row = policy_row(document_text, "f" * 64)

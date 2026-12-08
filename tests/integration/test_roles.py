@@ -1,4 +1,4 @@
-"""Integration: application roles and least-privilege grants (0003_app_roles, 0004).
+"""Integration: application roles and least-privilege grants (0003_app_roles, 0004, 0005).
 
 Every behavioural check runs as the superuser with `SET LOCAL ROLE <app role>` inside a
 transaction that is rolled back afterwards. Owner-run only.
@@ -38,6 +38,10 @@ _EXPECTED_TABLE_GRANTS = (
         ("audit_events", EXECUTOR, "INSERT"),
         ("policy_versions", POLICY_ADMIN, "SELECT"),
         ("audit_events", POLICY_ADMIN, "INSERT"),
+        # action_requests (0005); the gateway's SELECT comes from CORE_TABLES above.
+        ("action_requests", GATEWAY, "INSERT"),
+        ("action_requests", EXECUTOR, "SELECT"),
+        ("action_requests", POLICY_ADMIN, "SELECT"),
     }
     | {("audit_events_id_seq", role, "USAGE") for role in APP_ROLES}
 )
@@ -45,6 +49,10 @@ _EXPECTED_COLUMN_GRANTS = {
     ("orders", "refunded_minor", EXECUTOR, "UPDATE"),
     ("policy_versions", "status", POLICY_ADMIN, "UPDATE"),
     ("policy_versions", "revoked_at", POLICY_ADMIN, "UPDATE"),
+} | {
+    ("action_requests", column, role, "UPDATE")
+    for column in ("state", "updated_at")
+    for role in APP_ROLES
 }
 
 
@@ -206,6 +214,31 @@ _DENIED = [
         POLICY_ADMIN,
         "UPDATE api_credentials SET revoked_at = clock_timestamp()",
         id="policy_admin-update-api_credentials",
+    ),
+    # action_requests (0005): nobody deletes; only state/updated_at are updatable; only
+    # the gateway inserts. Privileges are checked before any row is looked at.
+    *(
+        pytest.param(role, "DELETE FROM action_requests", id=f"{role}-delete-action_requests")
+        for role in APP_ROLES
+    ),
+    *(
+        pytest.param(role, sql, id=f"{role}-update-action_requests-{sql.split()[3]}")
+        for role in APP_ROLES
+        for sql in (
+            "UPDATE action_requests SET args_canonical = '{}'",
+            "UPDATE action_requests SET args_fingerprint = repeat('0', 64)",
+            "UPDATE action_requests SET effect = 'allow'",
+            "UPDATE action_requests SET policy_version_id = NULL",
+            "UPDATE action_requests SET idempotency_key = 'other'",
+        )
+    ),
+    *(
+        pytest.param(
+            role,
+            "INSERT INTO action_requests (id) VALUES (gen_random_uuid())",
+            id=f"{role}-insert-action_requests",
+        )
+        for role in (EXECUTOR, POLICY_ADMIN)
     ),
 ]
 
