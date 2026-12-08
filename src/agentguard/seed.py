@@ -96,6 +96,9 @@ APPROVAL_LIMIT_MINOR = 20_000  # 200.00 EUR
 # Policy document per ADR-001 (closed condition set, integer minor units), validated by
 # agentguard.domain.policy.PolicyDocument.
 # Semantics: deny > require_approval > allow; no matching rule -> deny(NO_MATCHING_RULE).
+# Out of tenant or scope -> deny(RESOURCE_OUT_OF_SCOPE) before any rule (TASK-015), so
+# the subject_in_scope / resource_tenant_matches conditions below are now redundant;
+# they stay so that the v1 document and its hash do not change.
 # Changing it changes the v1 hash: existing dev databases need a volume reset
 # (`sudo docker compose down -v`), since the seed never overwrites a published version.
 DEMO_POLICY_DOCUMENT: dict[str, JsonValue] = {

@@ -12,7 +12,11 @@
    request first;
 3. re-read the grant's status and expiry, and the approval's status and deadline
    (`require_approval` only), with `clock_timestamp()` now that every lock is held,
-   and let `agentguard.domain.execution.decide_execution` decide;
+   re-check that the order is in the request's tenant and its customer still in the
+   requesting agent's scope (`subject_in_scope`, the query of the T1 facts; TASK-015,
+   contract C2 = A; scope rows are read, not locked: a change committed after this read
+   does not stop this T4), and let `agentguard.domain.execution.decide_execution`
+   decide;
 4. apply the decision:
    - refuse: nothing changes except a `action.execution_refused` audit event;
    - conclude: grant -> EXPIRED, request -> the concluded state (when the state machine
@@ -50,6 +54,7 @@ from agentguard.domain.execution import (
     decide_execution,
 )
 from agentguard.persistence.locks import lock_policy_shared
+from agentguard.persistence.orders import get_agent_order
 from agentguard.testing.hooks import T4_AFTER_LOCKS, T4_BEFORE_COMMIT, pause_point
 
 ACTOR_TYPE = "service"
@@ -68,6 +73,8 @@ _CONCLUSION_EVENTS = {
     ReasonCode.INTEGRITY_ERROR: EVENT_INTEGRITY_ERROR,
     ReasonCode.APPROVAL_INTEGRITY_ERROR: EVENT_INTEGRITY_ERROR,
     ReasonCode.POLICY_NOT_PUBLISHED: EVENT_REVOKED,
+    # Same terminal state and event as a policy no longer published (TASK-015).
+    ReasonCode.RESOURCE_OUT_OF_SCOPE: EVENT_REVOKED,
 }
 
 
@@ -153,6 +160,21 @@ class _Locked:
     policy_status: str | None
     order: LockedOrder | None
     approval: LockedApproval | None
+    subject_in_scope: bool
+
+
+def subject_in_scope(connection: Connection, request: LockedRequest) -> bool:
+    """T4's scope re-check (TASK-015): the request's resource is an order of its tenant
+    whose customer is inside the requesting agent's current scope.
+
+    Runs `persistence.orders.get_agent_order`, the very statement the T1 facts run; a
+    request without a resource is never in scope (fail closed). Needs SELECT on
+    `agent_subject_scopes` (migration 0011).
+    """
+    if request.resource_id is None:
+        return False
+    order = get_agent_order(connection, request.tenant_id, request.agent_id, request.resource_id)
+    return order is not None
 
 
 def _to_request(row: Row[Any]) -> LockedRequest:
@@ -222,7 +244,10 @@ def _lock_and_read(connection: Connection, grant_id: uuid.UUID) -> _Locked | Non
             _POLICY_STATUS, {"tenant_id": tenant_id, "policy_version_id": policy_version_id}
         ).scalar_one_or_none()
     request = _to_request(request_row)
-    return _Locked(grant, request, request_row.correlation_id, policy_status, order, approval)
+    in_scope = subject_in_scope(connection, request)  # after the pause point, like the rest
+    return _Locked(
+        grant, request, request_row.correlation_id, policy_status, order, approval, in_scope
+    )
 
 
 def _audit(
@@ -333,7 +358,12 @@ def _execute_grant(connection: Connection, grant_id: uuid.UUID) -> ExecutionOutc
         return ExecutionOutcome(grant_id, None, None, ReasonCode.GRANT_NOT_USABLE, decided=False)
 
     decision = decide_execution(
-        locked.grant, locked.request, locked.policy_status, locked.order, locked.approval
+        locked.grant,
+        locked.request,
+        locked.policy_status,
+        locked.order,
+        locked.approval,
+        subject_in_scope=locked.subject_in_scope,
     )
     request = locked.request
     if isinstance(decision, Refuse):

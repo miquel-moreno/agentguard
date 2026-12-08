@@ -87,7 +87,9 @@ def _meta() -> tuple[uuid.UUID, str]:
 
 def test_no_matching_rule_is_deny_with_meta() -> None:
     decision = evaluate(DEMO, META, refund(4999), OUT_OF_SCOPE)
-    assert decision == Decision("deny", "NO_MATCHING_RULE", None, *_meta())
+    # TASK-015 (H03): an out-of-scope call is now denied by the non-configurable guard
+    # before any rule; only the reason code changed (was NO_MATCHING_RULE).
+    assert decision == Decision("deny", "RESOURCE_OUT_OF_SCOPE", None, *_meta())
 
 
 # --- precedence and first-match reporting ------------------------------------------------
@@ -185,7 +187,9 @@ def test_fact_conditions(facts: Facts, effect: str) -> None:
 def test_truthy_non_bool_facts_do_not_satisfy_conditions() -> None:
     document = policy(rule("facts", "allow", {"type": "subject_in_scope"}))
     facts = Facts(subject_in_scope=cast(bool, 1), resource_tenant_matches=cast(bool, 1))
-    assert evaluate(document, META, refund(1), facts).reason_code == "NO_MATCHING_RULE"
+    # TASK-015 (H03): non-bool facts are out of scope for the guard too; only the reason
+    # code changed (was NO_MATCHING_RULE).
+    assert evaluate(document, META, refund(1), facts).reason_code == "RESOURCE_OUT_OF_SCOPE"
 
 
 # --- fail closed --------------------------------------------------------------------------

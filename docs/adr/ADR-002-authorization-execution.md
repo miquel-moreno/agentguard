@@ -1,6 +1,6 @@
 # ADR-002: Authorization, approval and execution consistency (TOCTOU)
 
-Status: accepted; T1 implemented in TASK-007a, T3/T4, grants, advisory locks and per-service logins in TASK-008, T2 and approval-aware T3/T4 in TASK-009; reconciliation and the expiry sweeper in TASK-011; revocation CLI, T1 policy lock and pause points in TASK-012 · Date: 2026-12-08
+Status: accepted; T1 implemented in TASK-007a, T3/T4, grants, advisory locks and per-service logins in TASK-008, T2 and approval-aware T3/T4 in TASK-009; reconciliation and the expiry sweeper in TASK-011; revocation CLI, T1 policy lock and pause points in TASK-012; scope revalidation in T4, the policy version lifecycle trigger and T1's policy read under the lock in TASK-015 · Date: 2026-12-08
 
 ## Context
 Between deciding, approving and executing an action, state can change: policies are revoked, approvals expire, balances change, responses get lost, processes crash. A single action must never produce an effect with arguments other than those authorised, more than once, or after its authorization stopped being valid.
@@ -10,7 +10,7 @@ Between deciding, approving and executing an action, state can change: policies 
 ### Separation of duties
 - The **gateway** decides and issues a single-use execution grant. It sends the executor only `grant_id`.
 - The **executor** never receives arguments. It reads the immutable request from the database, recomputes the fingerprint and re-checks validity and business state before applying the effect.
-- Content columns of `action_requests`, `approvals`, `execution_grants` and `policy_versions` are immutable via column-level privileges; only state/status columns are updatable.
+- Content columns of `action_requests`, `approvals`, `execution_grants` and `policy_versions` are immutable via column-level privileges; only state/status columns are updatable. Guard triggers also bind the table owner: 0005/0006/0007 for requests, grants and approvals, and since 0011 (TASK-015) the lifecycle trigger for `policy_versions` (see "Policy version lifecycle").
 
 ### Fingerprint
 SHA-256 over an RFC 8785 canonical JSON of `{tenant_id, principal_id, tool_id, tool_version, resource_id, normalized_args, request_id, policy_version_id}`.
@@ -21,7 +21,7 @@ SHA-256 over an RFC 8785 canonical JSON of `{tenant_id, principal_id, tool_id, t
 | T1 | gateway | Validate, decide, insert request + decision + audit; for `require_approval` also the `PENDING` approval (`expires_at = clock_timestamp() + TTL`) + audit, in the same transaction |
 | T2 | gateway | Reviewer decision under policy (shared) → request → approval locks: reviewer permitted, approval `PENDING` + request `PENDING_APPROVAL`, approval unexpired (else both `EXPIRED`), policy published (approve only; else both `REVOKED`); then `APPROVED` + `AUTHORIZED` or `REJECTED` + `REJECTED`, conditional updates |
 | T3 | gateway | Issue grant: lock request, check `AUTHORIZED`, policy active, approval valid; insert grant (unique per request) with `expires_at = least(clock_timestamp() + 30s, approval.expires_at)`; request → `EXECUTING`. Policy no longer published → request `REVOKED`, no grant |
-| T4 | executor | Lock grant; verify `ISSUED` and unexpired (expired → grant and request `EXPIRED`, via `EXECUTING → EXPIRED`); verify fingerprints match; verify approval still `APPROVED` and unexpired; verify policy active; apply conditional balance update; insert refund (unique per request); grant → `CONSUMED`; request → `SUCCEEDED`; audit — **one transaction** |
+| T4 | executor | Lock grant; verify `ISSUED` and unexpired (expired → grant and request `EXPIRED`, via `EXECUTING → EXPIRED`); verify fingerprints match; verify approval still `APPROVED` and unexpired; verify policy active; verify the order is in the tenant and its customer still in the agent's scope (TASK-015; else `REVOKED RESOURCE_OUT_OF_SCOPE`); apply conditional balance update; insert refund (unique per request); grant → `CONSUMED`; request → `SUCCEEDED`; audit — **one transaction** |
 
 The commit of T4 is the point of no return. The authorization is consumed atomically with the effect.
 
@@ -122,7 +122,9 @@ Scheduling (cron or a compose loop) is out of scope for v0.1: the operator runs 
 
 **Why the exclusive lock.** It waits for every in-flight T1-T4 / reconciler transaction on the version (they hold the shared lock) and holds back new ones until the sweep commits, so no transaction can authorise or execute under a version that is being revoked, and the sweep sees a stable set of requests.
 
-**T1 shared policy lock.** T1 selects the published version, takes the shared lock (`t1.after_policy_lock`), re-reads the status, and selects once more if it is no longer published; if none is published it keeps the existing fail-closed decision (`deny NO_POLICY`, no version). A T1 that held the lock first commits on the old version and its request is then swept.
+**T1 shared policy lock.** T1 selects the published version, takes the shared lock (`t1.after_policy_lock`), re-reads the status, and selects once more if it is no longer published; if none is published it keeps the existing fail-closed decision (`deny NO_POLICY`, no version). A T1 that held the lock first commits on the old version and its request is then swept. Since TASK-015 the selection before the lock reads the version **id only**; the document, the hash and the status T1 decides on are read after the lock (see "Policy read under the lock").
+
+**Credential vs authorization revocation (TASK-015, audit finding M06).** Revoking an API key (`python -m agentguard.cli.keys revoke --prefix …`) is a *credential* revocation: the credential is checked on every call, so every new authenticated call with that key is refused (401), including `GET` of its own requests. It does **not** cancel what the key already obtained: a request already `AUTHORIZED` or `PENDING_APPROVAL` keeps its state, may still be approved by a reviewer and executed. To stop those, the operator revokes the *authorization*: `revoke action` (one request) or `revoke policy` (every open request on a version). The key CLI prints this as a fixed one-line hint after every successful revoke (`agentguard.cli.keys.REVOKE_HINT`; it echoes no input). Tested: `tests/integration/test_scope_guard.py::test_i8_…`. An immediate sweep of a credential's pending requests is not offered in v0.1.
 
 **`UNKNOWN` is not revocable.** Whether T4 committed is not known; marking such a request `REVOKED` would record "no effect" when there may have been one. The reconciler resolves it from the grant and refund rows (an expired, unconsumed grant proves no effect) and is the only writer for `UNKNOWN`.
 
@@ -145,7 +147,7 @@ Scheduling (cron or a compose loop) is out of scope for v0.1: the operator runs 
 
 **No effect, so no grant.** Grants, fingerprints and the separate executor exist so that an *effect* can only happen once, as authorised, under a service that cannot decide. A read changes nothing, so there is nothing to make single-use. Routing it through T3/T4 would add a state change and a second service for no protection; worse, the executor would need `SELECT` on everything a read can return.
 
-**The policy is still enforced.** T1 decides as for any tool (an out-of-scope or other-tenant order → `deny NO_MATCHING_RULE`; no rule `allow`s a read-only tool otherwise). R then takes the shared policy lock and re-checks that the version is still `published` (else `REVOKED POLICY_NOT_PUBLISHED`, nothing read), so a read cannot be served under a version revoked between T1 and R: `revoke policy` either sweeps the `AUTHORIZED` request first or waits for R to commit.
+**The policy is still enforced.** T1 decides as for any tool (an out-of-scope, other-tenant or nonexistent order → `deny RESOURCE_OUT_OF_SCOPE` by the non-configurable guard since TASK-015, before any rule; `NO_MATCHING_RULE` before that; no rule `allow`s a read-only tool otherwise). R then takes the shared policy lock and re-checks that the version is still `published` (else `REVOKED POLICY_NOT_PUBLISHED`, nothing read), so a read cannot be served under a version revoked between T1 and R: `revoke policy` either sweeps the `AUTHORIZED` request first or waits for R to commit.
 
 **Same scoping as `get_order`.** R reads with `get_order` as `gateway_app` (tenant and agent subject scopes), the query T1's facts used; an order no longer visible ends `REVOKED ORDER_NOT_VISIBLE`. The result `{id, status, currency, total_minor, refunded_minor}` is returned in the response only: never persisted, never logged, never in an audit payload (`action.read_served` is `{request_id, reason_code}`).
 
@@ -158,6 +160,27 @@ Scheduling (cron or a compose loop) is out of scope for v0.1: the operator runs 
 *Superseded decision and why.* TASK-013 re-read the order on a replay of a `SUCCEEDED` read, in a read-only transaction under the same scoping, arguing that "the stored decision is replayed; the data is simply current". The external audit of 2026-12-08 (finding **H01**, `docs/audits/2026-12-08_phase3_audit_result.md` §4) showed that a re-read is a new access, not a replay: it evaluated no policy, took no policy lock and wrote no audit event, so after a confirmed `revoke policy` an agent could keep reading fresh data with an old key while a new request was denied. Fixed in TASK-014 by removing the re-read entirely (`ReadStore.reread` and its engine implementation are gone). Rejected alternatives: re-authorising each replay (mixes a historical decision with a new execution under one request id and one audit chain); moving `SUCCEEDED` reads to `REVOKED` on revocation (rewrites history and leaves the bypass for any other policy change).
 
 **No approval rules for read-only tools (TASK-014, finding B03).** A `require_approval` rule whose `tool_is` names a read-only tool is a policy validation error (`approval_for_read_only_tool`, `agentguard.domain.policy`); a stored policy containing one is invalid, so T1 fails closed with `deny POLICY_INVALID` and nothing is read. `allow` and `deny` stay valid for read-only tools. Serving a read after an approval would need its own R-after-T2 path with locks and checks; v0.1 restricts the DSL instead. T3's `READ_ONLY_TOOL` refusal stays as defence in depth.
+
+### Scope, policy lifecycle and policy read under the lock (TASK-015)
+External audit 2026-12-08, gate C3: findings H03 (scope optional in the rules) and M06 (policy mutability and cooperative revocation).
+
+**Scope revalidation at the linearization point (PO decision C2 = A).** The tenant/scope guard (ADR-001) runs at the decision, T1. T4 then re-checks, after every lock is held (after `t4.after_locks`) and before any write, that the order belongs to the request's tenant **and** that its customer is still inside the requesting agent's **current** scope. The query is the one T1's facts use (`persistence.orders.get_agent_order`, the same statement object). If it fails: no refund, the grant is not consumed (`ISSUED → EXPIRED`), and the request ends the way T4 already ends a request whose policy is no longer published: `REVOKED`, audit `action.revoked` (T4 shape `{request_id, grant_id, reason_code}` plus `approval_id` when there is one), reason code `RESOURCE_OUT_OF_SCOPE`. The check comes after the grant, request-state, approval, fingerprint and policy checks and before the order and balance checks. The executor needed `SELECT` on `agent_subject_scopes` for this (migration 0011, table-level, like its other reads; nothing else). R already re-reads with the scoped `get_order` and is unchanged.
+
+**T2 and T3 do not check the scope.** Approving and issuing a grant are not effects; T4 is the authority. A scope lost while a request is `PENDING_APPROVAL` or `AUTHORIZED` therefore surfaces at T4 (the approve call returns 200 with `state: REVOKED`, `reason_code: RESOURCE_OUT_OF_SCOPE`).
+
+**Semantics.** Scope is checked at the decision (T1) and again at the authorization's linearization point: T4 for effects, R for reads. Scope rows are read, not locked (the executor cannot row-lock and scope changes take no advisory lock), so a scope change that commits **after** T4's check does not stop that T4: it commits `SUCCEEDED` under the scope valid at its check. This is consistent with contract A. Tested: `tests/integration/test_scope_guard.py` (I5 scope removed while pending approval, I6 removed while T4 is paused at `t4.after_locks`, and a removal while T4 is paused at `t4.before_commit`, which still succeeds).
+
+**Policy version lifecycle (migration 0011).** `trg_policy_versions_immutable` (BEFORE UPDATE OR DELETE, every role, the owner included, like 0008) enforces:
+
+| from | allowed to | content and identity |
+|---|---|---|
+| `draft` | `draft`, `published` | editable |
+| `published` | `published`, `revoked` | frozen; `revoked_at` set only by `published → revoked` |
+| `revoked` | `revoked` | frozen, `revoked_at` included |
+
+Frozen means every column except `status` and `revoked_at` (`id`, `tenant_id`, `version`, `document`, `sha256`, `published_at`, and any later column). So `revoked → published`, any change out of `revoked`, `published → draft` and `draft → revoked` are rejected, and a published or revoked version is never deleted; violations raise SQLSTATE 23514, constraint `policy_versions_immutable`. INSERT is not restricted: the seed publishes by inserting a version as `published` (one published version per tenant and the `published_at`/`revoked_at` checks of 0002 still apply). The only status writer in the code paths is `revoke policy` (`published → revoked`), which the table allows. `agentguard_policy_admin` still cannot reach the content columns at all (42501, privileges are checked first). Limit, as for 0008: the owner or a superuser can disable or drop the trigger (deliberate, visible DDL); a malicious DBA is out of scope. A future policy writer (Policy Lab) must publish through these transitions and take the exclusive policy lock.
+
+**Policy read under the lock.** Before TASK-015, T1 loaded the document and hash before taking the shared policy lock and only re-checked the status under it. Now T1 selects the published version's **id only**, takes the shared lock, re-checks the status, then reads the document and hash by id (still `published`) and verifies and decides on that read. The decision's version id and hash are therefore bound to what was read under the lock. T2, T3, T4 and R lock the version and read only its status, never its content, so nothing else changed.
 
 ### Fault injection (TASK-013)
 `docs/FAULT_MATRIX.md` lists F1–F15 (fault, where injected, expected outcome, invariant, test). Faults are injected into the real code path: `Crash` callbacks at pause points (an `SQLAlchemyError`, so every caller takes its real database-error path), test-only httpx transports in front of the real executor app, a failing database login, a test-only audit trigger and a held row lock. A shared invariant check runs after every row.
@@ -174,6 +197,9 @@ Scheduling (cron or a compose loop) is out of scope for v0.1: the operator runs 
 - Approval expires before T4 → abort `EXPIRED`, 0 effects (implemented in TASK-009 by moving the deadline into the past between T3 and T4; the pause-point variant, deadline moved while T4 holds its locks at `t4.after_locks`, in TASK-012).
 - Revoke CLI → pending and authorized requests `REVOKED`; later approval or T4 rejected; audit event present (TASK-012).
 - `executor_app` attempting `UPDATE policy_versions` → permission denied.
+- A valid policy whose rules omit the scope conditions → an order of another customer, of another tenant or a nonexistent one is `DENIED RESOURCE_OUT_OF_SCOPE`, identically, for `allow`, `require_approval` (no approval row) and read-only tools (TASK-015).
+- Scope removed while `PENDING_APPROVAL`, and while T4 is paused at `t4.after_locks` → `REVOKED RESOURCE_OUT_OF_SCOPE`, grant `EXPIRED`, 0 effects; removed while T4 is paused at `t4.before_commit` → `SUCCEEDED` (TASK-015).
+- Content change, `revoked → published` or any change out of `revoked` on `policy_versions` → 23514 `policy_versions_immutable`, the owner included (TASK-015).
 
 Synchronisation uses test-held locks and injectable pause points, not sleeps (except where a real time interval is the subject). Pause points exist only with `AGENTGUARD_TEST_HOOKS=1`, which the app refuses unless `AGENTGUARD_ENV=test`.
 

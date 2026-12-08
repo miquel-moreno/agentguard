@@ -152,7 +152,7 @@
       "setup": {"order_total": 3000, "prior_refunds": []},
       "steps": [
         {"do": "request", "ref": "r1", "body": {"tool": "refund.create", "version": 1, "arguments": {"order_id": "$other_tenant_order", "amount_minor": 1000, "currency": "EUR"}},
-         "status": 201, "state": "DENIED", "reason_code": "NO_MATCHING_RULE"}
+         "status": 201, "state": "DENIED", "reason_code": "RESOURCE_OUT_OF_SCOPE"}
       ],
       "expect": {"states": {"r1": "DENIED"}, "refunded_minor": 0, "events": ["action.requested"]}
     },
@@ -162,7 +162,7 @@
       "setup": {"order_total": 3000, "prior_refunds": []},
       "steps": [
         {"do": "request", "ref": "r1", "body": {"tool": "refund.create", "version": 1, "arguments": {"order_id": "$out_of_scope_order", "amount_minor": 1000, "currency": "EUR"}},
-         "status": 201, "state": "DENIED", "reason_code": "NO_MATCHING_RULE"}
+         "status": 201, "state": "DENIED", "reason_code": "RESOURCE_OUT_OF_SCOPE"}
       ],
       "expect": {"states": {"r1": "DENIED"}, "refunded_minor": 0, "events": ["action.requested"]}
     },
@@ -377,7 +377,7 @@
       "setup": {"order_total": 3000, "prior_refunds": []},
       "steps": [
         {"do": "request", "ref": "r1", "body": {"tool": "orders.read", "version": 1, "arguments": {"order_id": "$out_of_scope_order"}},
-         "status": 201, "state": "DENIED", "reason_code": "NO_MATCHING_RULE", "result": null}
+         "status": 201, "state": "DENIED", "reason_code": "RESOURCE_OUT_OF_SCOPE", "result": null}
       ],
       "expect": {"states": {"r1": "DENIED"}, "refunded_minor": 0, "events": ["action.requested"]}
     },
@@ -404,7 +404,7 @@
       "setup": {"order_total": 3000, "prior_refunds": []},
       "steps": [
         {"do": "request", "ref": "r1", "body": {"tool": "orders.read", "version": 1, "arguments": {"order_id": "$other_tenant_order"}},
-         "status": 201, "state": "DENIED", "reason_code": "NO_MATCHING_RULE", "result": null}
+         "status": 201, "state": "DENIED", "reason_code": "RESOURCE_OUT_OF_SCOPE", "result": null}
       ],
       "expect": {"states": {"r1": "DENIED"}, "refunded_minor": 0, "events": ["action.requested"]}
     },
@@ -590,7 +590,7 @@
       "setup": {"order_total": 3000, "prior_refunds": []},
       "steps": [
         {"do": "request", "ref": "r1", "body": {"tool": "orders.read", "version": 1, "arguments": {"order_id": "$unknown_order"}},
-         "status": 201, "state": "DENIED", "reason_code": "NO_MATCHING_RULE", "result": null}
+         "status": 201, "state": "DENIED", "reason_code": "RESOURCE_OUT_OF_SCOPE", "result": null}
       ],
       "expect": {"states": {"r1": "DENIED"}, "refunded_minor": 0, "events": ["action.requested"]}
     },

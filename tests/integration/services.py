@@ -11,7 +11,9 @@
   make_reviewer adds a reviewer with the given tool permissions (TASK-009).
 """
 
+import dataclasses
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from pydantic import SecretStr
@@ -20,7 +22,8 @@ from sqlalchemy.engine import make_url
 
 from agentguard.auth.principal import Principal, PrincipalType
 from agentguard.domain.actions import ActionState
-from agentguard.domain.canonical import canonical_text, sha256_hex
+from agentguard.domain.canonical import JsonValue, canonical_text, sha256_hex
+from agentguard.domain.revocation import PolicyResult, RevocationReason
 from agentguard.domain.tools import ToolCall, validate_tool_call
 from agentguard.executor.client import (
     ExecutionResult,
@@ -28,6 +31,7 @@ from agentguard.executor.client import (
     UnavailableCode,
 )
 from agentguard.executor.service import EngineExecutionStore
+from agentguard.persistence.revocation import revoke_policy
 from agentguard.seed import DEMO_POLICY_DOCUMENT
 
 
@@ -73,8 +77,15 @@ class Tenant:
     total_minor: int
 
 
-def make_tenant(admin: Engine, total_minor: int = 3_000) -> Tenant:
-    """Commit a fresh, isolated tenant (needs tool_definitions, i.e. the module seed)."""
+def make_tenant(
+    admin: Engine, total_minor: int = 3_000, document: Mapping[str, JsonValue] | None = None
+) -> Tenant:
+    """Commit a fresh, isolated tenant (needs tool_definitions, i.e. the module seed).
+
+    Its policy version 1 is published with `document` (default: the demo policy), the
+    way the seed publishes (TASK-015 uses it for policies that omit the scope conditions).
+    """
+    policy: dict[str, JsonValue] = dict(DEMO_POLICY_DOCUMENT if document is None else document)
     slug = f"t-{uuid.uuid4().hex[:12]}"
     tenant_id, agent_id, customer_id, policy_id, order_id = (uuid.uuid4() for _ in range(5))
     with admin.begin() as connection:
@@ -85,8 +96,8 @@ def make_tenant(admin: Engine, total_minor: int = 3_000) -> Tenant:
             "customer_id": customer_id,
             "policy_id": policy_id,
             "order_id": order_id,
-            "document": canonical_text(DEMO_POLICY_DOCUMENT),
-            "sha256": sha256_hex(DEMO_POLICY_DOCUMENT),
+            "document": canonical_text(policy),
+            "sha256": sha256_hex(policy),
             "total_minor": total_minor,
         }
         for statement in (
@@ -106,6 +117,42 @@ def make_tenant(admin: Engine, total_minor: int = 3_000) -> Tenant:
             connection.execute(text(statement), params)
     agent = Principal(tenant_id, slug, PrincipalType.AGENT, agent_id, "agent")
     return Tenant(slug, tenant_id, agent, policy_id, order_id, total_minor)
+
+
+def publish_next_version(
+    admin: Engine, tenant: Tenant, document: Mapping[str, JsonValue]
+) -> Tenant:
+    """Publish `document` as the tenant's next policy version through the allowed
+    lifecycle (0011, TASK-015): the real revocation of the current version
+    (`persistence.revocation.revoke_policy`), then the seed's publish path (INSERT as
+    `published`). Returns the tenant with its new `policy_id`."""
+    result = revoke_policy(
+        admin,
+        tenant_slug=tenant.slug,
+        policy_version_id=tenant.policy_id,
+        reason=RevocationReason.OPERATOR_REQUEST,
+        operator="ops.alice",
+        dry_run=False,
+    )
+    assert result is not None and result.policy is PolicyResult.REVOKED
+    policy_id = uuid.uuid4()
+    with admin.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO policy_versions "
+                "(id, tenant_id, version, status, document, sha256, published_at) "
+                "SELECT :id, :tenant_id, max(version) + 1, 'published', "
+                "CAST(:document AS jsonb), :sha256, clock_timestamp() "
+                "FROM policy_versions WHERE tenant_id = :tenant_id"
+            ),
+            {
+                "id": policy_id,
+                "tenant_id": tenant.tenant_id,
+                "document": canonical_text(dict(document)),
+                "sha256": sha256_hex(dict(document)),
+            },
+        )
+    return dataclasses.replace(tenant, policy_id=policy_id)
 
 
 def refund_call(order_id: uuid.UUID, amount_minor: int, currency: str = "EUR") -> ToolCall:

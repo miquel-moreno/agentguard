@@ -28,7 +28,6 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Engine, create_engine, text
 
 from agentguard.domain.actions import ActionState
-from agentguard.domain.canonical import canonical_text, sha256_hex
 from agentguard.domain.execution import ReasonCode
 from agentguard.domain.tools import validate_tool_call
 from agentguard.persistence.actions import StoredAction, submit_action
@@ -54,7 +53,12 @@ from tests.integration.revocation_support import (
     state,
     t4,
 )
-from tests.integration.services import InProcessExecutor, Tenant, make_tenant
+from tests.integration.services import (
+    InProcessExecutor,
+    Tenant,
+    make_tenant,
+    publish_next_version,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -322,18 +326,11 @@ def test_i5_a_published_policy_requiring_approval_for_a_read_fails_closed(
         assert isinstance(rule, dict)
         if rule["id"] == "orders-read-in-scope":
             rule["effect"] = "require_approval"
-    with module_engine.begin() as connection:  # published, hash consistent, rule invalid
-        connection.execute(
-            text(
-                "UPDATE policy_versions SET document = CAST(:document AS jsonb), "
-                "sha256 = :sha256 WHERE id = :p"
-            ),
-            {
-                "document": canonical_text(document),
-                "sha256": sha256_hex(document),
-                "p": tenant.policy_id,
-            },
-        )
+    # Published, hash consistent, rule invalid. Since 0011 (TASK-015) a published version
+    # is immutable, so the document is published as the next version through the allowed
+    # lifecycle (real revocation of v1, then the seed's publish path); `tenant` now names
+    # that version, the one T1 decides under.
+    tenant = publish_next_version(module_engine, tenant, document)
 
     response = _post(client, key, read_body(tenant.order_id), "read-invalid-policy")
 
@@ -367,7 +364,7 @@ def test_an_out_of_scope_read_is_denied_with_a_null_result(
     assert response.status_code == 201
     body = response.json()
     assert (body["state"], body["result"]) == ("DENIED", None)
-    assert body["decision"]["reason_code"] == "NO_MATCHING_RULE"
+    assert body["decision"]["reason_code"] == "RESOURCE_OUT_OF_SCOPE"  # TASK-015 guard
     assert str(other.total_minor) not in response.text
     replay = _post(client, key, read_body(other.order_id), "read-other")
     assert (replay.status_code, replay.json()["result"]) == (200, None)

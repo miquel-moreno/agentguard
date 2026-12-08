@@ -37,6 +37,7 @@ from agentguard.persistence.actions import ActionStore, EngineActionStore
 from agentguard.persistence.reconcile import ReconcileOutcome, run_reconciliation
 from agentguard.testing import hooks
 from agentguard.testing.hooks import Crash
+from tests.integration.dbutil import tamper_published_policy
 from tests.integration.faults import (
     WRONG_TOKEN,
     ExecutorBridge,
@@ -530,9 +531,12 @@ def test_f9_a_tampered_policy_denies_with_an_integrity_error(
     tenant: Tenant,
     agent_key: str,
 ) -> None:
+    # Deliberate out-of-protocol corruption: the 0011 lifecycle trigger forbids it, so it
+    # is disabled for this one statement inside this admin transaction (TASK-015).
     with module_engine.begin() as connection:
-        connection.execute(
-            text("UPDATE policy_versions SET sha256 = repeat('0', 64) WHERE id = :p"),
+        tamper_published_policy(
+            connection,
+            "UPDATE policy_versions SET sha256 = repeat('0', 64) WHERE id = :p",
             {"p": tenant.policy_id},
         )
     executor = InProcessExecutor(executor_engine)

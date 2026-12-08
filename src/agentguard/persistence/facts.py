@@ -2,6 +2,10 @@
 
 Both facts are booleans derived from tenant-filtered queries, so they reveal nothing
 about other tenants: an order of another tenant and a nonexistent order look the same.
+
+Since TASK-015 the evaluator requires both before any rule (deny
+`RESOURCE_OUT_OF_SCOPE` otherwise), and T4 re-runs the same scoped query
+(`persistence.orders.get_agent_order`) after its locks.
 """
 
 from sqlalchemy import Connection

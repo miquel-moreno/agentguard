@@ -47,13 +47,24 @@ def get_order(connection: Connection, principal: Principal, order_id: uuid.UUID)
     """Return the order if `principal` may see it, else None (map None to 404)."""
     if principal.principal_type is not PrincipalType.AGENT:
         return get_tenant_order(connection, principal.tenant_id, order_id)
+    return get_agent_order(connection, principal.tenant_id, principal.principal_id, order_id)
+
+
+def get_agent_order(
+    connection: Connection, tenant_id: uuid.UUID, agent_id: uuid.UUID, order_id: uuid.UUID
+) -> Order | None:
+    """Return the order if it is in `tenant_id` and its customer is in the scope of agent
+    `agent_id`, else None.
+
+    The one scope query: T1's facts (`get_order` -> `persistence.facts`) and T4's scope
+    re-check (`executor.service.subject_in_scope`, TASK-015) both run this statement, so
+    the decision and its revalidation can never disagree about what "in scope" means.
+    The ids must come from an authenticated principal or a stored request, never from a
+    request body.
+    """
     result = connection.execute(
         _SELECT_ORDER_FOR_AGENT,
-        {
-            "tenant_id": principal.tenant_id,
-            "order_id": order_id,
-            "agent_id": principal.principal_id,
-        },
+        {"tenant_id": tenant_id, "order_id": order_id, "agent_id": agent_id},
     )
     return _to_order(result.one_or_none())
 

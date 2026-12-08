@@ -12,6 +12,13 @@ only (TASK-014, finding B03 of the external audit 2026-12-08): an approved read 
 coherent way to be served in v0.1, so such a rule is a validation error
 (`approval_for_read_only_tool`) and a stored policy containing one is invalid
 (`POLICY_INVALID`, fail closed).
+
+Tenant and scope are not configurable (TASK-015, finding H03): the evaluator denies a
+call whose resource is outside the caller's tenant or whose subject is outside the
+agent's scope **before** any rule is looked at (`RESOURCE_OUT_OF_SCOPE`, reserved
+below), so no policy can widen them. The `subject_in_scope` and
+`resource_tenant_matches` conditions stay valid for compatibility but are redundant: by
+the time a rule is evaluated both facts are already true.
 """
 
 from typing import Annotated, Literal, Self
@@ -46,6 +53,7 @@ SYSTEM_REASON_CODES = frozenset(
         "NO_POLICY",
         "POLICY_INVALID",
         "POLICY_INTEGRITY_ERROR",
+        "RESOURCE_OUT_OF_SCOPE",  # the tenant/scope guard (TASK-015)
     }
 )
 
@@ -90,6 +98,8 @@ class CurrencyEq(_Strict):
     value: Currency
 
 
+# Redundant since TASK-015 (always true when a rule is evaluated: the guard runs first);
+# kept so that existing documents, including the seeded demo policy, stay valid.
 class SubjectInScope(_Strict):
     type: Literal["subject_in_scope"]
 

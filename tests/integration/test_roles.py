@@ -73,6 +73,8 @@ _EXPECTED_TABLE_GRANTS = (
         # revocation (0009): resolve the tenant, lock and expire the grant.
         ("tenants", POLICY_ADMIN, "SELECT"),
         ("execution_grants", POLICY_ADMIN, "SELECT"),
+        # T4 scope re-check (0011, TASK-015): the query of the T1 facts reads the scopes.
+        ("agent_subject_scopes", EXECUTOR, "SELECT"),
     }
     | {("audit_events_id_seq", role, "USAGE") for role in APP_ROLES}
 )
@@ -194,6 +196,11 @@ _ALLOWED = [
         EXECUTOR, "SELECT count(*) FROM execution_grants", id="executor-select-execution_grants"
     ),
     pytest.param(EXECUTOR, "SELECT count(*) FROM approvals", id="executor-select-approvals"),
+    pytest.param(
+        EXECUTOR,
+        "SELECT count(*) FROM agent_subject_scopes",
+        id="executor-select-agent_subject_scopes",  # 0011 (TASK-015)
+    ),
     pytest.param(
         POLICY_ADMIN, "SELECT count(*) FROM approvals", id="policy_admin-select-approvals"
     ),

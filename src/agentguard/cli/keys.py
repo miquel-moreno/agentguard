@@ -9,6 +9,12 @@ so it can be captured with `$(...)`. Only the prefix and sha256 hash are stored;
 cannot be shown again. Issue and revoke each write an audit event with
 actor_type=operator-cli whose payload holds neither the key nor its hash.
 
+Revoking a key is a credential revocation, not an authorization revocation (ADR-002,
+"Revocation"; TASK-015): every later call with the key is refused (the credential is
+checked on each call), but requests the key already got authorized or pending approval
+are not cancelled. `revoke` says so on stderr with the fixed line `REVOKE_HINT`, which
+never echoes any input.
+
 Connects with AGENTGUARD_ADMIN_DATABASE_URL (the migration owner): the service logins
 cannot write api_credentials (gateway_app may only SELECT it). A dedicated operator
 role is a follow-up.
@@ -34,6 +40,13 @@ ACTOR_TYPE = "operator-cli"
 ACTOR_ID = "agentguard.cli.keys"
 EVENT_ISSUED = "api_credential.issued"
 EVENT_REVOKED = "api_credential.revoked"
+
+# Printed after every successful `revoke`; a constant, so it can never echo input.
+REVOKE_HINT = (
+    "note: this blocks new calls with the key only; requests already authorized or "
+    "pending approval are not cancelled (use agentguard.cli.revoke action or "
+    "revoke policy to stop them)"
+)
 
 
 class KeyCommandError(Exception):
@@ -220,6 +233,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: no credential with prefix {args.prefix}", file=sys.stderr)
         return 1
     print(f"{result}: {args.prefix}", file=sys.stderr)
+    print(REVOKE_HINT, file=sys.stderr)
     return 0
 
 

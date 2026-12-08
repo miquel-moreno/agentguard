@@ -64,6 +64,8 @@ class FakeConnection:
         reselected: object | None = None,
     ) -> None:
         self.policy_rows = [policy_row, reselected]
+        self.selected: Any = None  # the row of the last selection (TASK-015: its content
+        # is read again by id, under the lock, with _SELECT_POLICY_CONTENT)
         self.selections = 0
         self.statuses = list(statuses)
         self.locked: list[int] = []
@@ -77,6 +79,7 @@ class FakeConnection:
             assert params == {"tenant_id": TENANT}
             row = self.policy_rows[min(self.selections, 1)]
             self.selections += 1
+            self.selected = row
             return FakeResult(row)
         if statement is locks._LOCK_SHARED:
             assert params["namespace"] == locks.POLICY_LOCK_NAMESPACE
@@ -85,6 +88,9 @@ class FakeConnection:
         assert params["tenant_id"] == TENANT
         if statement is policies._POLICY_STATUS:
             return FakeResult(self.statuses.pop(0) if self.statuses else "published")
+        if statement is policies._SELECT_POLICY_CONTENT:
+            assert params["policy_version_id"] == self.selected.id
+            return FakeResult(self.selected)
         if statement is orders._SELECT_ORDER_FOR_AGENT:
             visible = self.scoped
         elif statement is orders._SELECT_ORDER_FOR_TENANT:
@@ -224,10 +230,11 @@ def test_reviewer_is_never_in_scope() -> None:
         (refund(IN_SCOPE_ORDER, 4_999), ("allow", "REFUND_WITHIN_AUTO_LIMIT")),
         (refund(IN_SCOPE_ORDER, 12_000), ("require_approval", "REFUND_NEEDS_APPROVAL")),
         (refund(IN_SCOPE_ORDER, 20_001), ("deny", "REFUND_ABOVE_APPROVAL_LIMIT")),
-        (refund(UNSCOPED_ORDER, 4_999), ("deny", "NO_MATCHING_RULE")),
-        (refund(FOREIGN_ORDER, 4_999), ("deny", "NO_MATCHING_RULE")),
+        # Out of scope: denied by the guard (TASK-015); was NO_MATCHING_RULE.
+        (refund(UNSCOPED_ORDER, 4_999), ("deny", "RESOURCE_OUT_OF_SCOPE")),
+        (refund(FOREIGN_ORDER, 4_999), ("deny", "RESOURCE_OUT_OF_SCOPE")),
         (read(IN_SCOPE_ORDER), ("allow", "ORDER_READ_IN_SCOPE")),
-        (read(FOREIGN_ORDER), ("deny", "NO_MATCHING_RULE")),
+        (read(FOREIGN_ORDER), ("deny", "RESOURCE_OUT_OF_SCOPE")),
     ],
 )
 def test_decide(call: ToolCall, expected: tuple[str, str]) -> None:

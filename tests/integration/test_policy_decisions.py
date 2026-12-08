@@ -23,7 +23,12 @@ from agentguard.persistence.policies import (
     load_published_policy,
 )
 from agentguard.seed import DEMO_POLICY_DOCUMENT, seed_id
-from tests.integration.dbutil import GATEWAY, POLICY_ADMIN, set_local_role
+from tests.integration.dbutil import (
+    GATEWAY,
+    POLICY_ADMIN,
+    set_local_role,
+    tamper_published_policy,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -132,8 +137,10 @@ def test_no_policy_after_revoking(db: Connection) -> None:
 
 
 def test_integrity_error_after_tampering_the_stored_hash(db: Connection) -> None:
-    db.execute(
-        text("UPDATE policy_versions SET sha256 = repeat('0', 64) WHERE tenant_id = :tenant_id"),
+    # Deliberate out-of-protocol corruption (0011 trigger disabled for it, TASK-015).
+    tamper_published_policy(
+        db,
+        "UPDATE policy_versions SET sha256 = repeat('0', 64) WHERE tenant_id = :tenant_id",
         {"tenant_id": ACME},
     )
     set_local_role(db, GATEWAY)
@@ -144,12 +151,12 @@ def test_integrity_error_after_tampering_the_stored_hash(db: Connection) -> None
 
 
 def test_integrity_error_after_tampering_the_document(db: Connection) -> None:
-    db.execute(
-        text(
-            "UPDATE policy_versions "
-            "SET document = jsonb_set(document, '{rules,0,conditions,1,value}', '2000000') "
-            "WHERE tenant_id = :tenant_id"
-        ),
+    # Deliberate out-of-protocol corruption (0011 trigger disabled for it, TASK-015).
+    tamper_published_policy(
+        db,
+        "UPDATE policy_versions "
+        "SET document = jsonb_set(document, '{rules,0,conditions,1,value}', '2000000') "
+        "WHERE tenant_id = :tenant_id",
         {"tenant_id": ACME},
     )
     set_local_role(db, GATEWAY)
@@ -219,15 +226,16 @@ def test_facts_for_acme_and_globex_orders(db: Connection) -> None:
             refund(ACME_ORDER, 20_001),
             ("deny", "REFUND_ABOVE_APPROVAL_LIMIT", "refund-deny-above-approval-limit"),
         ),
-        (ACME_AGENT, refund(GLOBEX_ORDER, 4_999), ("deny", "NO_MATCHING_RULE", None)),
+        # Out of scope: the guard (TASK-015) denies; was NO_MATCHING_RULE.
+        (ACME_AGENT, refund(GLOBEX_ORDER, 4_999), ("deny", "RESOURCE_OUT_OF_SCOPE", None)),
         (ACME_AGENT, read(ACME_ORDER), ("allow", "ORDER_READ_IN_SCOPE", "orders-read-in-scope")),
-        (ACME_AGENT, read(GLOBEX_ORDER), ("deny", "NO_MATCHING_RULE", None)),
+        (ACME_AGENT, read(GLOBEX_ORDER), ("deny", "RESOURCE_OUT_OF_SCOPE", None)),
         (
             GLOBEX_AGENT,
             read(GLOBEX_ORDER),
             ("allow", "ORDER_READ_IN_SCOPE", "orders-read-in-scope"),
         ),
-        (GLOBEX_AGENT, refund(ACME_ORDER, 1), ("deny", "NO_MATCHING_RULE", None)),
+        (GLOBEX_AGENT, refund(ACME_ORDER, 1), ("deny", "RESOURCE_OUT_OF_SCOPE", None)),
     ],
 )
 def test_decide_under_gateway_role(
@@ -248,7 +256,8 @@ def test_decide_out_of_scope_order_is_denied(db: Connection) -> None:
 
     for call in (read(unscoped), refund(unscoped, 1)):
         decision = decide(db, ACME_AGENT, call)
-        assert (decision.effect, decision.reason_code) == ("deny", "NO_MATCHING_RULE")
+        # The guard (TASK-015); was NO_MATCHING_RULE.
+        assert (decision.effect, decision.reason_code) == ("deny", "RESOURCE_OUT_OF_SCOPE")
 
 
 def test_decide_without_policy_is_no_policy(db: Connection) -> None:
@@ -261,8 +270,10 @@ def test_decide_without_policy_is_no_policy(db: Connection) -> None:
 
 
 def test_decide_with_tampered_policy_is_integrity_error(db: Connection) -> None:
-    db.execute(
-        text("UPDATE policy_versions SET sha256 = repeat('0', 64) WHERE tenant_id = :tenant_id"),
+    # Deliberate out-of-protocol corruption (0011 trigger disabled for it, TASK-015).
+    tamper_published_policy(
+        db,
+        "UPDATE policy_versions SET sha256 = repeat('0', 64) WHERE tenant_id = :tenant_id",
         {"tenant_id": ACME},
     )
     set_local_role(db, GATEWAY)

@@ -96,6 +96,28 @@ def set_local_role(connection: Connection, role: str) -> None:
     connection.execute(text(f"SET LOCAL ROLE {role}"))
 
 
+POLICY_LIFECYCLE_TRIGGER = "trg_policy_versions_immutable"
+
+
+def tamper_published_policy(connection: Connection, sql: str, params: Mapping[str, object]) -> None:
+    """Corrupt a published policy version outside the protocol, on purpose (superuser).
+
+    Since 0011 (TASK-015) the lifecycle trigger rejects any content change of a
+    published version, for every role including the owner. Tests that simulate such a
+    corruption (F9, tampered hash or document) disable that trigger for this one
+    statement inside the caller's own transaction and re-enable it before returning;
+    the DDL is transactional, so the trigger is back for everyone when it commits or
+    rolls back. Nothing else may use this.
+    """
+    connection.execute(
+        text(f"ALTER TABLE policy_versions DISABLE TRIGGER {POLICY_LIFECYCLE_TRIGGER}")
+    )
+    connection.execute(text(sql), dict(params))
+    connection.execute(
+        text(f"ALTER TABLE policy_versions ENABLE TRIGGER {POLICY_LIFECYCLE_TRIGGER}")
+    )
+
+
 def expect_sqlstate(
     connection: Connection,
     sql: str,

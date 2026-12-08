@@ -17,6 +17,10 @@ T2 (ADR-002), one transaction on one connection:
    back and the store re-reads and reports the current state. Nothing ever overwrites
    a final state.
 
+T2 does not re-check the requesting agent's scope (TASK-015): approving is not an
+effect; T4, the linearization point, re-checks tenant and scope after its locks (a scope
+lost meanwhile: REVOKED RESOURCE_OUT_OF_SCOPE, no refund, grant never consumed).
+
 Audit events carry the action request's correlation id, so one id follows the whole
 chain (requested -> approval_requested -> approved -> grant_issued -> executed). The
 reviewer id and the reviewer call's own correlation id go into the payload. Payloads

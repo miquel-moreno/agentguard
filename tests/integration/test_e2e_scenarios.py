@@ -29,6 +29,7 @@ from agentguard.cli import reconcile as reconcile_cli
 from agentguard.cli import revoke as revoke_cli
 from agentguard.executor.client import ExecutionResult, UnavailableCode
 from agentguard.persistence.grants import EngineGrantStore, GrantIssued
+from tests.integration.dbutil import tamper_published_policy
 from tests.integration.faults import api_key, bearer, gateway
 from tests.integration.invariants import assert_global_invariants
 from tests.integration.revocation_support import (
@@ -326,9 +327,12 @@ def _expire_grant(world: World, step: dict[str, Any]) -> None:
 
 
 def _tamper_policy(world: World, step: dict[str, Any]) -> None:
+    # Deliberate out-of-protocol corruption: the 0011 lifecycle trigger forbids it, so it
+    # is disabled for this one statement inside this admin transaction (TASK-015).
     with world.admin.begin() as connection:
-        connection.execute(
-            text("UPDATE policy_versions SET sha256 = repeat('0', 64) WHERE id = :p"),
+        tamper_published_policy(
+            connection,
+            "UPDATE policy_versions SET sha256 = repeat('0', 64) WHERE id = :p",
             {"p": world.tenant.policy_id},
         )
 

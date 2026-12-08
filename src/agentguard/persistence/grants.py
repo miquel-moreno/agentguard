@@ -25,6 +25,11 @@ AUTHORIZED request:
 T3 never changes an approval: an APPROVED approval stays APPROVED (it is used at most
 once because the request leaves AUTHORIZED and a request has at most one grant).
 
+T3 does not re-check the agent's scope (TASK-015): a grant is not an effect, and T4,
+the linearization point, re-checks tenant and scope after its locks with the query of
+the T1 facts. A scope lost before T4 ends the request REVOKED RESOURCE_OUT_OF_SCOPE
+there, with the grant expired, never consumed.
+
 `mark_outcome_unknown` is a conditional `UPDATE … SET state = 'UNKNOWN' WHERE state =
 'EXECUTING'`: if T4 already committed a final state, zero rows change and the actual
 state is read back instead. A final state is never overwritten.

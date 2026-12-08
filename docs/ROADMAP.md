@@ -9,7 +9,7 @@ Updated: 2026-12-08. Source of truth for phase status; task details live in `doc
 | 2 Vertical slice | Schema and roles, API-key auth and tenant isolation, policy evaluator, action requests, separate executor with single-use grants, human approvals, correlated append-only audit | Done when TASK-010 passes |
 | 3 Security hardening | Reconciliation of UNKNOWN and expiry sweeper (T-011); revocation CLI and race tests with pause points (T-012); fault-injection matrix and hand-written scenario fixtures (T-013); read-only tools bypass the executor | Implemented — external audit 2026-12-08 on `82b59b1`: **NO APTO**, remediation open |
 | **Checkpoint: independent external audit** | See below | Held 2026-12-08 on `82b59b1`: **NO APTO** |
-| **3R Audit remediation (in progress)** | Gates C1–C8 of the audit (see "Phase 3R gates"), including private CI (T-002, gate C8, moved here from Phase 4), reproducibility and a real two-process smoke | In progress: C1 (TASK-014) |
+| **3R Audit remediation (in progress)** | Gates C1–C8 of the audit (see "Phase 3R gates"), including private CI (T-002, gate C8, moved here from Phase 4), reproducibility and a real two-process smoke | In progress: C1 PASS (TASK-014); C3 in progress (TASK-015) |
 | 4 Real agent + v0.1 | Real Claude agent example in `examples/` (including adversarial prompts), README quickstart, v0.1 release | **Blocked** (see the checkpoint) |
 | v0.2 | Policy lab (publish/simulate/diff), minimal reviewer UI, audit hash chain | Later |
 
@@ -47,9 +47,9 @@ Gates from §8 of the audit result. A gate is PASS only with evidence on an iden
 
 | Gate | Findings | Planned task | Status |
 |---|---|---|---|
-| C1 | H01 (+ B03) | TASK-014 | In progress (TASK-014) |
+| C1 | H01 (+ B03) | TASK-014 | **PASS** — commit `371bd120a6a0e5a4cf2106531b042f484072ea91` (TASK-014) |
 | C2 | H02 + B04 | TASK-016 | OPEN |
-| C3 | H03 + M06 | TASK-015 | OPEN |
+| C3 | H03 + M06 | TASK-015 | In progress (TASK-015) |
 | C4 | M01 + M05 | TASK-017 | OPEN |
 | C5 | M02 | TASK-018 | OPEN |
 | C6 | M03 + M04 | TASK-019 | OPEN |

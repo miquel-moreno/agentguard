@@ -1,6 +1,15 @@
 """Deterministic policy evaluator (ADR-001). Pure: no I/O, no clock, no randomness.
 
-A rule matches when every one of its conditions holds. Precedence:
+Before any rule, a non-configurable guard (TASK-015, external audit finding H03): unless
+the resource belongs to the caller's tenant **and** its subject is inside the agent's
+scope (both facts exactly `True`), the decision is deny, `RESOURCE_OUT_OF_SCOPE`, no
+rule id. One reason code for both causes and for a nonexistent resource, so the
+decision never reveals which check failed or whether the resource exists. No policy can
+widen this; the code is reserved (`agentguard.domain.policy.SYSTEM_REASON_CODES`). It
+applies to every tool and effect, and `evaluate` is the only entry point (T1 reaches it
+through `persistence.policies.decide`).
+
+Then a rule matches when every one of its conditions holds. Precedence:
 
 1. any matching `deny`             -> deny
 2. else any matching `require_approval` -> require_approval
@@ -39,6 +48,7 @@ logger = get_logger(__name__)
 NO_MATCHING_RULE = "NO_MATCHING_RULE"
 EVALUATION_ERROR = "EVALUATION_ERROR"
 POLICY_INVALID = "POLICY_INVALID"
+RESOURCE_OUT_OF_SCOPE = "RESOURCE_OUT_OF_SCOPE"
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +104,7 @@ def _holds(condition: Condition, call: ToolCall, facts: Facts) -> bool:
             return amount is not None and amount <= limit
         case CurrencyEq(value=currency):
             return _currency(call) == currency
+        # Redundant since TASK-015 (the guard in `evaluate` already required both).
         case SubjectInScope():
             return facts.subject_in_scope is True
         case ResourceTenantMatches():
@@ -135,9 +146,18 @@ def _evaluate(document: PolicyDocument, meta: PolicyMeta, call: ToolCall, facts:
     return deny(NO_MATCHING_RULE, meta.policy_version_id, meta.policy_sha256)
 
 
+def _within_tenant_and_scope(facts: Facts) -> bool:
+    # `is True`: a truthy non-bool fact never passes (fail closed).
+    return facts.resource_tenant_matches is True and facts.subject_in_scope is True
+
+
 def evaluate(document: PolicyDocument, meta: PolicyMeta, call: ToolCall, facts: Facts) -> Decision:
-    """Decide `call` under `document`. Never raises; fails closed with EVALUATION_ERROR."""
+    """Decide `call` under `document`: the tenant/scope guard, then the rules.
+
+    Never raises; fails closed with EVALUATION_ERROR."""
     try:
+        if not _within_tenant_and_scope(facts):
+            return deny(RESOURCE_OUT_OF_SCOPE, meta.policy_version_id, meta.policy_sha256)
         return _evaluate(document, meta, call, facts)
     except Exception as exc:
         logger.error("policy evaluation failed: %s", type(exc).__name__)

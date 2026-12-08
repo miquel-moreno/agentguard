@@ -86,7 +86,8 @@ def _decide(
     order: LockedOrder | None = ORDER_ROW,
     approval: LockedApproval | None = None,
 ) -> object:
-    return decide_execution(grant, request, policy_status, order, approval)
+    # In scope: the T4 scope re-check (TASK-015) is exercised in tests/unit/test_scope_guard.py.
+    return decide_execution(grant, request, policy_status, order, approval, subject_in_scope=True)
 
 
 def test_all_checks_pass_applies_the_stored_refund() -> None:

@@ -18,8 +18,14 @@ this order and the first failure wins:
    - anything else: `FAILED` (fail closed);
 3. the fingerprint recomputed from the stored row equals both the request's
    `args_fingerprint` and the grant's fingerprint (else `FAILED`, integrity error);
-4. the policy version is still `published` (else `REVOKED`);
-5. the tool has an executor handler (an effectful tool without one: `FAILED
+4. the policy version is still `published` (else `REVOKED POLICY_NOT_PUBLISHED`);
+5. the resource still belongs to the request's tenant and its subject is still inside
+   the requesting agent's **current** scope, re-read after every lock is held with the
+   query the T1 facts use (else `REVOKED RESOURCE_OUT_OF_SCOPE`: the same terminal
+   state and audit event as 4; TASK-015, contract C2 = A). T4 is the authorization's
+   linearization point: a scope change committed before this read stops the effect,
+   one committed after it does not;
+6. the tool has an executor handler (an effectful tool without one: `FAILED
    UNSUPPORTED_TOOL`), the order exists in the request's tenant, the
    currencies match and the refundable balance suffices (else `FAILED`).
 
@@ -67,6 +73,7 @@ class ReasonCode(StrEnum):
     APPROVAL_INTEGRITY_ERROR = "APPROVAL_INTEGRITY_ERROR"
     INTEGRITY_ERROR = "INTEGRITY_ERROR"
     POLICY_NOT_PUBLISHED = "POLICY_NOT_PUBLISHED"
+    RESOURCE_OUT_OF_SCOPE = "RESOURCE_OUT_OF_SCOPE"
     UNSUPPORTED_TOOL = "UNSUPPORTED_TOOL"
     ORDER_NOT_FOUND = "ORDER_NOT_FOUND"
     CURRENCY_MISMATCH = "CURRENCY_MISMATCH"
@@ -197,11 +204,14 @@ def decide_execution(
     policy_status: str | None,
     order: LockedOrder | None,
     approval: LockedApproval | None = None,
+    *,
+    subject_in_scope: bool,
 ) -> ExecutionDecision:
     """What T4 must do with these locked rows (see the module docstring).
 
     `approval` is the request's approval (None if it has none); it is only consulted for
-    `require_approval` requests, for which None fails closed.
+    `require_approval` requests, for which None fails closed. `subject_in_scope` is the
+    scope re-check read after the locks (keyword-only, no default: never assumed).
     """
     if grant.status is not GrantStatus.ISSUED:
         return Refuse(ReasonCode.GRANT_NOT_USABLE)
@@ -223,6 +233,8 @@ def decide_execution(
 
     if policy_status != "published":
         return Conclude(ActionState.REVOKED, ReasonCode.POLICY_NOT_PUBLISHED)
+    if subject_in_scope is not True:
+        return Conclude(ActionState.REVOKED, ReasonCode.RESOURCE_OUT_OF_SCOPE)
 
     args = call.args
     if not isinstance(args, RefundCreateArgsV1):
