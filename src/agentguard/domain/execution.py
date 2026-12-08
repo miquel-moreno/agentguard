@@ -7,8 +7,14 @@ this order and the first failure wins:
 
 1. the grant is `ISSUED` (else: refuse, change nothing) and unexpired (else: grant and
    request `EXPIRED`);
-2. the request is `EXECUTING` (else: refuse, change nothing) with `effect = 'allow'`
-   (else `FAILED`: approvals do not exist yet, so anything else fails closed);
+2. the request is `EXECUTING` (else: refuse, change nothing), and authorized by its
+   effect:
+   - `allow`: nothing more to check here;
+   - `require_approval`: its approval exists and is `APPROVED` (else `FAILED`,
+     integrity error: an EXECUTING request cannot legitimately lack one) and its
+     deadline has not passed (else `EXPIRED`; the approval itself stays `APPROVED`
+     with a past deadline, the executor never changes approvals);
+   - anything else: `FAILED` (fail closed);
 3. the fingerprint recomputed from the stored row equals both the request's
    `args_fingerprint` and the grant's fingerprint (else `FAILED`, integrity error);
 4. the policy version is still `published` (else `REVOKED`);
@@ -25,6 +31,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from agentguard.domain.actions import ActionState, args_fingerprint, normalized_args, resource_id
+from agentguard.domain.approvals import ApprovalStatus
 from agentguard.domain.canonical import NonCanonicalValueError, canonical_text
 from agentguard.domain.strict_json import StrictJsonError, parse_strict_json
 from agentguard.domain.tools import (
@@ -53,6 +60,8 @@ class ReasonCode(StrEnum):
     # Conclusions without an effect.
     GRANT_EXPIRED = "GRANT_EXPIRED"
     APPROVAL_REQUIRED = "APPROVAL_REQUIRED"
+    APPROVAL_EXPIRED = "APPROVAL_EXPIRED"
+    APPROVAL_INTEGRITY_ERROR = "APPROVAL_INTEGRITY_ERROR"
     INTEGRITY_ERROR = "INTEGRITY_ERROR"
     POLICY_NOT_PUBLISHED = "POLICY_NOT_PUBLISHED"
     UNSUPPORTED_TOOL = "UNSUPPORTED_TOOL"
@@ -84,6 +93,16 @@ class LockedRequest:
     state: ActionState
     effect: str
     policy_version_id: uuid.UUID | None
+
+
+@dataclass(frozen=True, slots=True)
+class LockedApproval:
+    """The request's approval, read while the request row is locked (every writer of an
+    approval locks its request first, so it cannot change during T4)."""
+
+    id: uuid.UUID
+    status: ApprovalStatus
+    unexpired: bool  # expires_at > clock_timestamp(), evaluated after all locks
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,21 +173,42 @@ def verified_call(request: LockedRequest, grant_fingerprint: str) -> ToolCall | 
     return call if matches_request and matches_grant else None
 
 
+def _authorization_failure(
+    request: LockedRequest, approval: LockedApproval | None
+) -> Conclude | None:
+    """Why the request's effect does not (or no longer) authorize it, or None."""
+    if request.effect == "allow":
+        return None
+    if request.effect != "require_approval":
+        return Conclude(ActionState.FAILED, ReasonCode.APPROVAL_REQUIRED)
+    if approval is None or approval.status is not ApprovalStatus.APPROVED:
+        return Conclude(ActionState.FAILED, ReasonCode.APPROVAL_INTEGRITY_ERROR)
+    if not approval.unexpired:
+        return Conclude(ActionState.EXPIRED, ReasonCode.APPROVAL_EXPIRED)
+    return None
+
+
 def decide_execution(
     grant: LockedGrant,
     request: LockedRequest,
     policy_status: str | None,
     order: LockedOrder | None,
+    approval: LockedApproval | None = None,
 ) -> ExecutionDecision:
-    """What T4 must do with these locked rows (see the module docstring)."""
+    """What T4 must do with these locked rows (see the module docstring).
+
+    `approval` is the request's approval (None if it has none); it is only consulted for
+    `require_approval` requests, for which None fails closed.
+    """
     if grant.status is not GrantStatus.ISSUED:
         return Refuse(ReasonCode.GRANT_NOT_USABLE)
     if not grant.unexpired:
         return Conclude(ActionState.EXPIRED, ReasonCode.GRANT_EXPIRED)
     if request.state is not ActionState.EXECUTING:
         return Refuse(ReasonCode.REQUEST_NOT_EXECUTING)
-    if request.effect != "allow":
-        return Conclude(ActionState.FAILED, ReasonCode.APPROVAL_REQUIRED)
+    failure = _authorization_failure(request, approval)
+    if failure is not None:
+        return failure
 
     call = verified_call(request, grant.fingerprint)
     if call is None:

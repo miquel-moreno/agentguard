@@ -5,13 +5,19 @@
 1. read the grant without a lock (only to learn its tenant and request), then the
    request's `policy_version_id` (immutable);
 2. take the locks in the global order: shared policy advisory lock -> request row ->
-   grant row -> order row, each `FOR UPDATE`;
-3. re-read the grant's status and expiry with `clock_timestamp()` now that every lock
-   is held, and let `agentguard.domain.execution.decide_execution` decide;
+   (approval) -> grant row -> order row, each `FOR UPDATE`. The executor has SELECT
+   only on `approvals` (it may never change one, and FOR UPDATE / FOR SHARE would need
+   UPDATE), so the approval is not row-locked: it is protected by the request row lock,
+   because every writer of an approval (T2, T3, revocation, the sweeper) locks the
+   request first;
+3. re-read the grant's status and expiry, and the approval's status and deadline
+   (`require_approval` only), with `clock_timestamp()` now that every lock is held,
+   and let `agentguard.domain.execution.decide_execution` decide;
 4. apply the decision:
    - refuse: nothing changes except a `action.execution_refused` audit event;
    - conclude: grant -> EXPIRED, request -> the concluded state (when the state machine
-     allows it from the current state), audit event; no effect;
+     allows it from the current state), audit event; no effect. An expired approval
+     stays APPROVED (with its past deadline): the executor never updates approvals;
    - refund: conditional balance update (zero rows -> conclude FAILED with
      INSUFFICIENT_REFUNDABLE_BALANCE), refund row, grant -> CONSUMED, request ->
      SUCCEEDED, audit `action.executed`.
@@ -29,11 +35,13 @@ from typing import Any, Protocol
 from sqlalchemy import Connection, Engine, Row, text
 
 from agentguard.domain.actions import ActionState, can_transition
+from agentguard.domain.approvals import ApprovalStatus
 from agentguard.domain.canonical import JsonValue, canonical_text
 from agentguard.domain.execution import (
     ApplyRefund,
     Conclude,
     GrantStatus,
+    LockedApproval,
     LockedGrant,
     LockedOrder,
     LockedRequest,
@@ -55,7 +63,9 @@ EVENT_FAILED = "action.failed"
 
 _CONCLUSION_EVENTS = {
     ReasonCode.GRANT_EXPIRED: EVENT_EXPIRED,
+    ReasonCode.APPROVAL_EXPIRED: EVENT_EXPIRED,
     ReasonCode.INTEGRITY_ERROR: EVENT_INTEGRITY_ERROR,
+    ReasonCode.APPROVAL_INTEGRITY_ERROR: EVENT_INTEGRITY_ERROR,
     ReasonCode.POLICY_NOT_PUBLISHED: EVENT_REVOKED,
 }
 
@@ -92,6 +102,10 @@ _CHECK_GRANT = text(
     "SELECT id, tenant_id, action_request_id, fingerprint, status, "
     "expires_at > clock_timestamp() AS unexpired "
     "FROM execution_grants WHERE id = :grant_id"
+)
+_CHECK_APPROVAL = text(
+    "SELECT id, status, expires_at > clock_timestamp() AS unexpired "
+    "FROM approvals WHERE tenant_id = :tenant_id AND action_request_id = :id"
 )
 _POLICY_STATUS = text(
     "SELECT status FROM policy_versions WHERE tenant_id = :tenant_id AND id = :policy_version_id"
@@ -137,6 +151,7 @@ class _Locked:
     correlation_id: uuid.UUID
     policy_status: str | None
     order: LockedOrder | None
+    approval: LockedApproval | None
 
 
 def _to_request(row: Row[Any]) -> LockedRequest:
@@ -190,13 +205,22 @@ def _lock_and_read(connection: Connection, grant_id: uuid.UUID) -> _Locked | Non
         status=GrantStatus(grant_row.status),
         unexpired=bool(grant_row.unexpired),
     )
+    approval: LockedApproval | None = None
+    if request_row.effect == "require_approval":
+        approval_row = connection.execute(_CHECK_APPROVAL, keys).one_or_none()
+        if approval_row is not None:
+            approval = LockedApproval(
+                id=approval_row.id,
+                status=ApprovalStatus(approval_row.status),
+                unexpired=bool(approval_row.unexpired),
+            )
     policy_status: str | None = None
     if policy_version_id is not None:
         policy_status = connection.execute(
             _POLICY_STATUS, {"tenant_id": tenant_id, "policy_version_id": policy_version_id}
         ).scalar_one_or_none()
     request = _to_request(request_row)
-    return _Locked(grant, request, request_row.correlation_id, policy_status, order)
+    return _Locked(grant, request, request_row.correlation_id, policy_status, order, approval)
 
 
 def _audit(
@@ -242,7 +266,10 @@ def _conclude(connection: Connection, locked: _Locked, decision: Conclude) -> Ac
         )
         state = decision.state
     event = _CONCLUSION_EVENTS.get(decision.reason, EVENT_FAILED)
-    _audit(connection, locked, event, decision.reason)
+    extra: dict[str, JsonValue] = {}
+    if locked.approval is not None:
+        extra["approval_id"] = str(locked.approval.id)
+    _audit(connection, locked, event, decision.reason, extra)
     return state
 
 
@@ -294,7 +321,9 @@ def execute_grant(connection: Connection, grant_id: uuid.UUID) -> ExecutionOutco
     if locked is None:
         return ExecutionOutcome(grant_id, None, None, ReasonCode.GRANT_NOT_USABLE, decided=False)
 
-    decision = decide_execution(locked.grant, locked.request, locked.policy_status, locked.order)
+    decision = decide_execution(
+        locked.grant, locked.request, locked.policy_status, locked.order, locked.approval
+    )
     request = locked.request
     if isinstance(decision, Refuse):
         _audit(connection, locked, EVENT_REFUSED, decision.reason)

@@ -16,9 +16,10 @@ Updated: 2026-12-08
 
 - TASK-008 separate executor, execution grants, per-service DB users — implemented, `make verify` green; integration tests pending owner run (`ag-check review 008`, then `sudo docker compose down -v`, then `ag-check test 008`). Migration 0006 (`execution_grants` with guard trigger, refunds → requests FK, `EXECUTING → EXPIRED`, exact grants), `python -m agentguard.cli.db bootstrap-logins` (`gateway_app`, `executor_app`), policy advisory locks, gateway T3 + executor dispatch with conditional `UNKNOWN`, executor service `agentguard.executor.main` (one route, service token, T4 in one transaction). Compose: `migrate` one-shot, `executor` without ports, `backend` internal network. `httpx` moved from dev to runtime dependencies.
 
+- TASK-009 human approvals — implemented, `make verify` green; integration tests pending owner run (`ag-check review 009`, then `sudo docker compose down -v`, then `ag-check test 009`). Migration 0007 `approvals` (one per `require_approval` request, created in T1's transaction; status guard trigger; no free text; backfill of pre-migration `PENDING_APPROVAL` rows with an already expired approval; gateway `UPDATE (status, reviewer_id, decided_at)`, executor `SELECT` only, policy_admin `UPDATE (status)`). `AGENTGUARD_APPROVAL_TTL_SECONDS` (default 900, 60–86400, else the app refuses to start). Reviewer API `GET /v1/approvals`, `GET /v1/approvals/{id}`, `POST …/approve`, `POST …/reject` (T2, same lock order as T3/T4; an approve is executed before the response). T3 caps the grant at the approval deadline; T4 re-checks the approval (expired → `EXPIRED`; missing/not `APPROVED` → `FAILED` integrity error); the executor never changes approvals.
+
 ## Next
-- T-009 approvals (T2; T3/T4 approval checks).
-- T-011 reconciliation of `UNKNOWN` and expired `ISSUED` grants.
+- T-011 reconciliation of `UNKNOWN` and expired `ISSUED` grants; expiry sweeper for `PENDING` approvals past their deadline (until then they stay `PENDING` / `PENDING_APPROVAL` until touched).
 - T-012 revocation CLI (exclusive policy lock is ready in `persistence.locks`).
 - T-002 CI on GitHub Actions (needs the GitHub repository and a corrected git author email).
 - A dedicated operator role for key issue/revoke (CLIs use the migration owner today).

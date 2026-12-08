@@ -8,8 +8,14 @@ Secrets have no defaults here: the executor token and the login passwords must c
 from the environment. They are `SecretStr`, so they never appear in a repr or a log.
 """
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from agentguard.domain.approvals import (
+    DEFAULT_APPROVAL_TTL_SECONDS,
+    MAX_APPROVAL_TTL_SECONDS,
+    MIN_APPROVAL_TTL_SECONDS,
+)
 
 # Local-development placeholder only (nothing listens there in the sandbox); real
 # deployments set both URLs.
@@ -31,6 +37,15 @@ class Settings(BaseSettings):
     executor_timeout_seconds: float = 5.0
     # Shared service token (gateway sends it, executor checks it). Required by both.
     executor_token: SecretStr | None = None
+
+    # Deadline of a new approval (T1), counted from its creation. It bounds the effect,
+    # not only the review: T3 caps the grant at it and T4 re-checks it. Out of range ->
+    # Settings() raises, so the app refuses to start.
+    approval_ttl_seconds: int = Field(
+        default=DEFAULT_APPROVAL_TTL_SECONDS,
+        ge=MIN_APPROVAL_TTL_SECONDS,
+        le=MAX_APPROVAL_TTL_SECONDS,
+    )
 
     # Read only by `python -m agentguard.cli.db bootstrap-logins`.
     gateway_db_password: SecretStr | None = None

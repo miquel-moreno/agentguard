@@ -5,7 +5,7 @@ executor must not have. Instead every transaction whose outcome depends on a pol
 version still being `published` takes a transaction-level advisory lock keyed by that
 version:
 
-- shared: grant issuance (T3), execution (T4), approvals later (T2);
+- shared: reviewer decisions (T2), grant issuance (T3), execution (T4);
 - exclusive: revocation (T-012), the only code path that changes a policy's status.
 
 Shared holders never block each other; revocation waits for every in-flight T3/T4 on
@@ -13,8 +13,8 @@ that version and blocks new ones until it commits. Locks are released at commit 
 rollback (`pg_advisory_xact_lock*`), never explicitly.
 
 Advisory locks are cooperative: they protect only code that takes them. Lock order
-everywhere: policy lock -> `action_requests` row -> `execution_grants` row -> `orders`
-row.
+everywhere: policy lock -> `action_requests` row -> `approvals` row -> `execution_grants`
+row -> `orders` row. (The executor only reads the approval, under the request lock.)
 
 Keys are the two-int form (namespace, key). The namespace is a fixed constant so these
 locks cannot collide with any other advisory lock use; the key is the first 32 bits of

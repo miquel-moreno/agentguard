@@ -11,7 +11,10 @@ Transaction T1 (ADR-002), all on one connection inside the caller's transaction:
    insert waited for it): the freshly computed decision is discarded, never stored or
    returned, and the winner's row is handled as a replay;
 4. insert the `action.requested` audit event (no argument values);
-5. the caller commits.
+5. `require_approval` only: insert the PENDING approval (`expires_at = clock_timestamp()
+   + approval TTL`) and its `action.approval_requested` audit event, in the same
+   transaction, so a request never exists without its approval or vice versa;
+6. the caller commits.
 
 Database errors propagate unchanged: nothing is committed and the API answers 503.
 Every query filters by the tenant and agent taken from the authenticated principal.
@@ -32,6 +35,7 @@ from agentguard.domain.actions import (
     request_hash,
     resource_id,
 )
+from agentguard.domain.approvals import DEFAULT_APPROVAL_TTL_SECONDS
 from agentguard.domain.canonical import JsonValue, canonical_text
 from agentguard.domain.policy import Effect
 from agentguard.domain.tools import ToolCall
@@ -39,6 +43,9 @@ from agentguard.persistence.policies import decide
 
 AUDIT_ACTOR_TYPE = "agent"
 EVENT_REQUESTED = "action.requested"
+EVENT_APPROVAL_REQUESTED = "action.approval_requested"
+SERVICE_ACTOR_TYPE = "service"
+SERVICE_ACTOR_ID = "gateway"
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +105,15 @@ _INSERT = text(
     "request_hash"
 )
 
+# One clock reading for both timestamps.
+_INSERT_APPROVAL = text(
+    "INSERT INTO approvals (tenant_id, action_request_id, status, created_at, expires_at) "
+    "SELECT :tenant_id, :request_id, 'PENDING', c.created_at, "
+    "c.created_at + make_interval(secs => CAST(:ttl_seconds AS double precision)) "
+    "FROM (SELECT clock_timestamp() AS created_at) AS c "
+    "RETURNING id, expires_at"
+)
+
 _INSERT_AUDIT = text(
     "INSERT INTO audit_events "
     "(tenant_id, actor_type, actor_id, event_type, correlation_id, payload) "
@@ -144,16 +160,61 @@ def _find_by_key(
     return None if row is None else _to_action(row)
 
 
+def _audit(
+    connection: Connection,
+    tenant_id: uuid.UUID,
+    actor: tuple[str, str],
+    event_type: str,
+    correlation_id: uuid.UUID,
+    payload: dict[str, JsonValue],
+) -> None:
+    connection.execute(
+        _INSERT_AUDIT,
+        {
+            "tenant_id": tenant_id,
+            "actor_type": actor[0],
+            "actor_id": actor[1],
+            "event_type": event_type,
+            "correlation_id": correlation_id,
+            "payload": canonical_text(payload),
+        },
+    )
+
+
+def _request_approval(
+    connection: Connection, action: StoredAction, tenant_id: uuid.UUID, ttl_seconds: int
+) -> None:
+    approval = connection.execute(
+        _INSERT_APPROVAL,
+        {"tenant_id": tenant_id, "request_id": action.id, "ttl_seconds": ttl_seconds},
+    ).one()
+    _audit(
+        connection,
+        tenant_id,
+        (SERVICE_ACTOR_TYPE, SERVICE_ACTOR_ID),
+        EVENT_APPROVAL_REQUESTED,
+        action.correlation_id,
+        {
+            "request_id": str(action.id),
+            "approval_id": str(approval.id),
+            "expires_at": approval.expires_at.isoformat(),
+        },
+    )
+
+
 def submit_action(
     connection: Connection,
     principal: Principal,
     call: ToolCall,
     idempotency_key: str,
     correlation_id: uuid.UUID,
+    approval_ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
 ) -> SubmitResult:
     """Run T1 on `connection` (the caller owns the transaction and commits it).
 
     Raises IdempotencyConflictError if the key was used for a different request.
+    `approval_ttl_seconds` is the deadline of the approval a `require_approval` decision
+    creates (bounds are enforced by Settings, not here).
     """
     _require_agent(principal)
     args = normalized_args(call)
@@ -214,17 +275,16 @@ def submit_action(
         "effect": action.effect,
         "reason_code": action.reason_code,
     }
-    connection.execute(
-        _INSERT_AUDIT,
-        {
-            "tenant_id": principal.tenant_id,
-            "actor_type": AUDIT_ACTOR_TYPE,
-            "actor_id": str(principal.principal_id),
-            "event_type": EVENT_REQUESTED,
-            "correlation_id": correlation_id,
-            "payload": canonical_text(payload),
-        },
+    _audit(
+        connection,
+        principal.tenant_id,
+        (AUDIT_ACTOR_TYPE, str(principal.principal_id)),
+        EVENT_REQUESTED,
+        correlation_id,
+        payload,
     )
+    if action.effect == "require_approval":
+        _request_approval(connection, action, principal.tenant_id, approval_ttl_seconds)
     return SubmitResult(action, created=True)
 
 
@@ -255,8 +315,11 @@ class ActionStore(Protocol):
 
 
 class EngineActionStore:
-    def __init__(self, engine: Engine) -> None:
+    def __init__(
+        self, engine: Engine, approval_ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS
+    ) -> None:
         self._engine = engine
+        self._approval_ttl_seconds = approval_ttl_seconds
 
     def submit(
         self,
@@ -266,7 +329,14 @@ class EngineActionStore:
         correlation_id: uuid.UUID,
     ) -> SubmitResult:
         with self._engine.begin() as connection:
-            return submit_action(connection, principal, call, idempotency_key, correlation_id)
+            return submit_action(
+                connection,
+                principal,
+                call,
+                idempotency_key,
+                correlation_id,
+                self._approval_ttl_seconds,
+            )
 
     def get(self, principal: Principal, action_id: uuid.UUID) -> StoredAction | None:
         with self._engine.connect() as connection:

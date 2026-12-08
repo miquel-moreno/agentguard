@@ -1,7 +1,8 @@
 """DB-free tests of the T4 decision logic (agentguard.domain.execution).
 
 Snapshots stand in for the rows the executor locks; every check of ADR-002 T4 is
-exercised in isolation and in its precedence order.
+exercised in isolation and in its precedence order, including the approval checks for
+`require_approval` requests (TASK-009).
 """
 
 import dataclasses
@@ -12,10 +13,12 @@ from typing import Any
 import pytest
 
 from agentguard.domain.actions import ActionState, args_fingerprint
+from agentguard.domain.approvals import ApprovalStatus
 from agentguard.domain.execution import (
     ApplyRefund,
     Conclude,
     GrantStatus,
+    LockedApproval,
     LockedGrant,
     LockedOrder,
     LockedRequest,
@@ -30,6 +33,7 @@ AGENT = uuid.UUID("00000000-0000-4000-8000-00000000000b")
 REQUEST = uuid.UUID("00000000-0000-4000-8000-00000000000c")
 POLICY = uuid.UUID("00000000-0000-4000-8000-00000000000d")
 GRANT = uuid.UUID("00000000-0000-4000-8000-00000000000e")
+APPROVAL = uuid.UUID("00000000-0000-4000-8000-00000000000f")
 ORDER = uuid.UUID("3f1e2d4c-5b6a-4978-8a9b-0c1d2e3f4a5b")
 ARGS_TEXT = f'{{"amount_minor":1000,"currency":"EUR","order_id":"{ORDER}"}}'
 
@@ -80,8 +84,9 @@ def _decide(
     request: LockedRequest = REQUEST_ROW,
     policy_status: str | None = "published",
     order: LockedOrder | None = ORDER_ROW,
+    approval: LockedApproval | None = None,
 ) -> object:
-    return decide_execution(grant, request, policy_status, order)
+    return decide_execution(grant, request, policy_status, order, approval)
 
 
 def test_all_checks_pass_applies_the_stored_refund() -> None:
@@ -121,10 +126,80 @@ def test_request_not_executing_is_refused(state: ActionState) -> None:
     assert _decide(request=request) == Refuse(ReasonCode.REQUEST_NOT_EXECUTING)
 
 
-@pytest.mark.parametrize("effect", ["require_approval", "deny"])
-def test_anything_but_allow_fails_closed(effect: str) -> None:
+@pytest.mark.parametrize("effect", ["deny", "bogus"])
+def test_anything_but_allow_or_an_approval_fails_closed(effect: str) -> None:
     request = dataclasses.replace(REQUEST_ROW, effect=effect)
-    assert _decide(request=request) == Conclude(ActionState.FAILED, ReasonCode.APPROVAL_REQUIRED)
+    approval = APPROVAL_ROW  # an approval never authorizes another effect
+    assert _decide(request=request, approval=approval) == Conclude(
+        ActionState.FAILED, ReasonCode.APPROVAL_REQUIRED
+    )
+
+
+# --- require_approval (TASK-009) ----------------------------------------------------------
+
+APPROVAL_ROW = LockedApproval(id=APPROVAL, status=ApprovalStatus.APPROVED, unexpired=True)
+NEEDS_APPROVAL = dataclasses.replace(REQUEST_ROW, effect="require_approval")
+APPROVAL_INTEGRITY = Conclude(ActionState.FAILED, ReasonCode.APPROVAL_INTEGRITY_ERROR)
+
+
+def test_approved_unexpired_approval_applies_the_refund() -> None:
+    assert _decide(request=NEEDS_APPROVAL, approval=APPROVAL_ROW) == ApplyRefund(ORDER, 1000, "EUR")
+
+
+def test_allow_does_not_need_an_approval() -> None:
+    assert _decide(approval=None) == ApplyRefund(ORDER, 1000, "EUR")
+
+
+def test_missing_approval_is_an_integrity_failure() -> None:
+    assert _decide(request=NEEDS_APPROVAL, approval=None) == APPROVAL_INTEGRITY
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        ApprovalStatus.PENDING,
+        ApprovalStatus.REJECTED,
+        ApprovalStatus.EXPIRED,
+        ApprovalStatus.REVOKED,
+    ],
+)
+def test_approval_not_approved_is_an_integrity_failure(status: ApprovalStatus) -> None:
+    approval = dataclasses.replace(APPROVAL_ROW, status=status)
+    assert _decide(request=NEEDS_APPROVAL, approval=approval) == APPROVAL_INTEGRITY
+
+
+def test_approval_past_its_deadline_expires_the_request() -> None:
+    approval = dataclasses.replace(APPROVAL_ROW, unexpired=False)
+    assert _decide(request=NEEDS_APPROVAL, approval=approval) == Conclude(
+        ActionState.EXPIRED, ReasonCode.APPROVAL_EXPIRED
+    )
+
+
+def test_approval_is_checked_before_integrity_policy_and_balance() -> None:
+    approval = dataclasses.replace(APPROVAL_ROW, unexpired=False)
+    request = dataclasses.replace(NEEDS_APPROVAL, args_fingerprint="0" * 64)
+    order = dataclasses.replace(ORDER_ROW, refunded_minor=3000)
+    assert _decide(
+        request=request, approval=approval, policy_status="revoked", order=order
+    ) == Conclude(ActionState.EXPIRED, ReasonCode.APPROVAL_EXPIRED)
+
+
+def test_grant_checks_come_before_the_approval() -> None:
+    grant = dataclasses.replace(GRANT_ROW, unexpired=False)
+    assert _decide(grant=grant, request=NEEDS_APPROVAL, approval=None) == Conclude(
+        ActionState.EXPIRED, ReasonCode.GRANT_EXPIRED
+    )
+    used = dataclasses.replace(GRANT_ROW, status=GrantStatus.CONSUMED)
+    assert _decide(grant=used, request=NEEDS_APPROVAL, approval=None) == Refuse(
+        ReasonCode.GRANT_NOT_USABLE
+    )
+
+
+def test_approved_request_still_needs_the_balance() -> None:
+    order = dataclasses.replace(ORDER_ROW, refunded_minor=2500)
+    assert _decide(request=NEEDS_APPROVAL, approval=APPROVAL_ROW, order=order) == Conclude(
+        ActionState.FAILED, ReasonCode.INSUFFICIENT_REFUNDABLE_BALANCE
+    )
 
 
 INTEGRITY = Conclude(ActionState.FAILED, ReasonCode.INTEGRITY_ERROR)

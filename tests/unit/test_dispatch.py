@@ -10,7 +10,7 @@ import uuid
 import pytest
 from sqlalchemy.exc import OperationalError
 
-from agentguard.api.dispatch import Dispatcher
+from agentguard.api.dispatch import DISPATCH_FAILED, Dispatched, Dispatcher
 from agentguard.domain.actions import FINAL_STATES, ActionState
 from agentguard.executor.client import (
     ExecutionResult,
@@ -179,3 +179,41 @@ def test_result_for_another_request_is_treated_as_unknown(
 
     assert result.state is ActionState.UNKNOWN
     assert grants.unknown_causes == ["INVALID_RESPONSE"]
+
+
+# --- run(): state and reason code (used by POST /v1/approvals/{id}/approve) ---------------
+
+
+def _run(grants: FakeGrants, executor: FakeExecutor) -> Dispatched:
+    return Dispatcher(grants, executor).run(TENANT, ACTION)
+
+
+def test_run_reports_the_executor_reason(grants: FakeGrants, executor: FakeExecutor) -> None:
+    result = _run(grants, executor)
+    assert (result.action.state, result.reason_code) == (ActionState.SUCCEEDED, "EXECUTED")
+
+
+def test_run_reports_the_t3_refusal_reason(grants: FakeGrants, executor: FakeExecutor) -> None:
+    grants.issue_result = GrantRefused(ActionState.EXPIRED, "APPROVAL_NOT_VALID")
+    result = _run(grants, executor)
+    assert (result.action.state, result.reason_code) == (ActionState.EXPIRED, "APPROVAL_NOT_VALID")
+    assert executor.calls == []
+
+
+def test_run_reports_dispatch_failed_on_a_t3_database_error(
+    grants: FakeGrants, executor: FakeExecutor
+) -> None:
+    grants.fail_issue = True
+    result = _run(grants, executor)
+    assert (result.action.state, result.reason_code) == (ActionState.AUTHORIZED, DISPATCH_FAILED)
+
+
+def test_run_reports_the_unavailability_cause(grants: FakeGrants, executor: FakeExecutor) -> None:
+    executor.commit_state = None
+    executor.error = UnavailableCode.TIMEOUT
+    result = _run(grants, executor)
+    assert (result.action.state, result.reason_code) == (ActionState.UNKNOWN, "TIMEOUT")
+
+
+def test_dispatch_is_run_without_the_reason(grants: FakeGrants, executor: FakeExecutor) -> None:
+    assert _dispatch(grants, executor) == _run(FakeGrants(), FakeExecutor(FakeGrants())).action

@@ -1,17 +1,28 @@
 """Gateway side of execution: grant issuance (T3) and recording an unknown outcome.
 
-T3 (ADR-002), one transaction, run after T1 committed an AUTHORIZED request:
+T3 (ADR-002), one transaction, run after T1 (allow) or T2 (approved) committed an
+AUTHORIZED request:
 
 1. read the request's `policy_version_id` (immutable, no lock needed);
-2. shared policy advisory lock, then `SELECT … FOR UPDATE` the request (lock order);
-3. the request must still be AUTHORIZED with effect `allow` (approvals arrive in T-009:
-   until then nothing else gets a grant), else no grant and nothing changes;
-4. the policy version must still be `published`, else the request becomes REVOKED
-   (audit `action.revoked`) and no grant is issued;
-5. insert the grant: fingerprint = the request's `args_fingerprint`, `expires_at =
-   clock_timestamp() + 30 s`; request AUTHORIZED -> EXECUTING; audit
-   `action.grant_issued`;
-6. the caller commits, and only then sends the executor the grant id.
+2. locks in the global order: shared policy advisory lock -> `SELECT … FOR UPDATE` the
+   request -> (effect `require_approval`) `SELECT … FOR UPDATE` its approval;
+3. read `clock_timestamp()` (and the approval's status and deadline, the policy
+   status) now that every lock is held, and let
+   `agentguard.domain.approvals.decide_grant` decide:
+   - request no longer AUTHORIZED, or an effect other than allow/require_approval:
+     no grant, nothing changes;
+   - require_approval whose approval is not APPROVED or has passed its deadline: the
+     request becomes EXPIRED (audit `action.expired`), no grant;
+   - policy version no longer `published`: the request becomes REVOKED (audit
+     `action.revoked`), no grant;
+   - otherwise insert the grant (fingerprint = the request's `args_fingerprint`,
+     `issued_at` = that clock reading, `expires_at = least(issued_at + 30 s,
+     approval.expires_at)`), request AUTHORIZED -> EXECUTING, audit
+     `action.grant_issued`;
+4. the caller commits, and only then sends the executor the grant id.
+
+T3 never changes an approval: an APPROVED approval stays APPROVED (it is used at most
+once because the request leaves AUTHORIZED and a request has at most one grant).
 
 `mark_outcome_unknown` is a conditional `UPDATE … SET state = 'UNKNOWN' WHERE state =
 'EXECUTING'`: if T4 already committed a final state, zero rows change and the actual
@@ -25,20 +36,33 @@ from typing import Protocol
 from sqlalchemy import Connection, Engine, text
 
 from agentguard.domain.actions import ActionState
+from agentguard.domain.approvals import (
+    GRANT_TTL,
+    ApprovalStatus,
+    EndWithoutGrant,
+    GrantReason,
+    LockedApprovalForGrant,
+    RefuseGrant,
+    decide_grant,
+)
 from agentguard.domain.canonical import JsonValue, canonical_text
 from agentguard.persistence.locks import lock_policy_shared
 
-GRANT_TTL_SECONDS = 30
+GRANT_TTL_SECONDS = int(GRANT_TTL.total_seconds())
 
 ACTOR_TYPE = "service"
 ACTOR_ID = "gateway"
 EVENT_GRANT_ISSUED = "action.grant_issued"
 EVENT_OUTCOME_UNKNOWN = "action.outcome_unknown"
 EVENT_REVOKED = "action.revoked"
+EVENT_EXPIRED = "action.expired"
 
-REASON_NOT_AUTHORIZED = "NOT_AUTHORIZED"
-REASON_APPROVAL_REQUIRED = "APPROVAL_REQUIRED"
-REASON_POLICY_NOT_PUBLISHED = "POLICY_NOT_PUBLISHED"
+REASON_NOT_AUTHORIZED = GrantReason.NOT_AUTHORIZED.value
+REASON_APPROVAL_REQUIRED = GrantReason.APPROVAL_REQUIRED.value
+REASON_APPROVAL_NOT_VALID = GrantReason.APPROVAL_NOT_VALID.value
+REASON_POLICY_NOT_PUBLISHED = GrantReason.POLICY_NOT_PUBLISHED.value
+
+_END_EVENTS = {ActionState.EXPIRED: EVENT_EXPIRED, ActionState.REVOKED: EVENT_REVOKED}
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,16 +83,22 @@ _LOCK_REQUEST = text(
     "SELECT state, effect, policy_version_id, args_fingerprint, correlation_id "
     "FROM action_requests WHERE tenant_id = :tenant_id AND id = :id FOR UPDATE"
 )
+_LOCK_APPROVAL = text(
+    "SELECT id FROM approvals WHERE tenant_id = :tenant_id AND action_request_id = :id FOR UPDATE"
+)
+# Separate statements after the locks, so every value is read at this instant.
+_READ_APPROVAL = text(
+    "SELECT status, expires_at FROM approvals "
+    "WHERE tenant_id = :tenant_id AND action_request_id = :id"
+)
+_CLOCK = text("SELECT clock_timestamp()")
 _POLICY_STATUS = text(
     "SELECT status FROM policy_versions WHERE tenant_id = :tenant_id AND id = :policy_version_id"
 )
-# One clock reading for both timestamps.
 _INSERT_GRANT = text(
     "INSERT INTO execution_grants "
     "(tenant_id, action_request_id, fingerprint, status, issued_at, expires_at) "
-    "SELECT :tenant_id, :id, :fingerprint, 'ISSUED', c.issued_at, "
-    "c.issued_at + make_interval(secs => CAST(:ttl_seconds AS double precision)) "
-    "FROM (SELECT clock_timestamp() AS issued_at) AS c "
+    "VALUES (:tenant_id, :id, :fingerprint, 'ISSUED', :issued_at, :expires_at) "
     "RETURNING id"
 )
 _SET_STATE = text(
@@ -129,35 +159,55 @@ def _set_state(
         raise RuntimeError("conditional state update under lock did not hit one row")
 
 
+def _locked_approval(
+    connection: Connection, keys: dict[str, object]
+) -> LockedApprovalForGrant | None:
+    if connection.execute(_LOCK_APPROVAL, keys).one_or_none() is None:
+        return None
+    row = connection.execute(_READ_APPROVAL, keys).one()
+    return LockedApprovalForGrant(ApprovalStatus(row.status), row.expires_at)
+
+
 def issue_grant(
     connection: Connection, tenant_id: uuid.UUID, request_id: uuid.UUID
 ) -> GrantIssued | GrantRefused:
     """Run T3 on `connection` (the caller owns the transaction and commits it)."""
-    keys = {"tenant_id": tenant_id, "id": request_id}
+    keys: dict[str, object] = {"tenant_id": tenant_id, "id": request_id}
     policy_version_id: uuid.UUID | None = connection.execute(_READ_POLICY_ID, keys).scalar_one()
     if policy_version_id is not None:
         lock_policy_shared(connection, policy_version_id)
     row = connection.execute(_LOCK_REQUEST, keys).one()
     state = ActionState(row.state)
-
-    if state is not ActionState.AUTHORIZED:
+    if state is not ActionState.AUTHORIZED:  # nothing else to read
         return GrantRefused(state, REASON_NOT_AUTHORIZED)
-    if row.effect != "allow" or policy_version_id is None:
-        return GrantRefused(state, REASON_APPROVAL_REQUIRED)
 
-    policy_status = connection.execute(
-        _POLICY_STATUS, {"tenant_id": tenant_id, "policy_version_id": policy_version_id}
-    ).scalar_one_or_none()
-    if policy_status != "published":
-        _set_state(connection, tenant_id, request_id, state, ActionState.REVOKED)
+    approval = _locked_approval(connection, keys) if row.effect == "require_approval" else None
+    now = connection.execute(_CLOCK).scalar_one()
+    policy_status: str | None = None
+    if policy_version_id is not None:
+        policy_status = connection.execute(
+            _POLICY_STATUS, {"tenant_id": tenant_id, "policy_version_id": policy_version_id}
+        ).scalar_one_or_none()
+
+    decision = decide_grant(
+        request_state=state,
+        effect=str(row.effect),
+        policy_status=policy_status,
+        approval=approval,
+        now=now,
+    )
+    if isinstance(decision, RefuseGrant):
+        return GrantRefused(state, decision.reason.value)
+    if isinstance(decision, EndWithoutGrant):
+        _set_state(connection, tenant_id, request_id, state, decision.state)
         _audit(
             connection,
             tenant_id,
-            EVENT_REVOKED,
+            _END_EVENTS[decision.state],
             row.correlation_id,
-            {"request_id": str(request_id), "reason_code": REASON_POLICY_NOT_PUBLISHED},
+            {"request_id": str(request_id), "reason_code": decision.reason.value},
         )
-        return GrantRefused(ActionState.REVOKED, REASON_POLICY_NOT_PUBLISHED)
+        return GrantRefused(decision.state, decision.reason.value)
 
     grant_id: uuid.UUID = connection.execute(
         _INSERT_GRANT,
@@ -165,7 +215,8 @@ def issue_grant(
             "tenant_id": tenant_id,
             "id": request_id,
             "fingerprint": str(row.args_fingerprint),
-            "ttl_seconds": GRANT_TTL_SECONDS,
+            "issued_at": decision.issued_at,
+            "expires_at": decision.expires_at,
         },
     ).scalar_one()
     _set_state(connection, tenant_id, request_id, state, ActionState.EXECUTING)

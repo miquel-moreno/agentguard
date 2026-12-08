@@ -7,7 +7,8 @@
   `executor_app` engine; it can simulate a timeout before T4 or a lost response after
   T4 committed.
 - make_tenant creates a fresh tenant (agent, in-scope customer, published demo policy,
-  one order) so tests that commit refunds or revoke policies never affect each other.
+  one order) so tests that commit refunds or revoke policies never affect each other;
+  make_reviewer adds a reviewer with the given tool permissions (TASK-009).
 """
 
 import uuid
@@ -118,3 +119,24 @@ def request_state(connection: Connection, request_id: uuid.UUID) -> ActionState:
         text("SELECT state FROM action_requests WHERE id = :id"), {"id": request_id}
     ).scalar_one()
     return ActionState(state)
+
+
+def make_reviewer(
+    admin: Engine, tenant: Tenant, name: str, tools: tuple[str, ...] = ("refund.create",)
+) -> Principal:
+    """Commit a reviewer in `tenant`, permitted for `tools`."""
+    reviewer_id = uuid.uuid4()
+    with admin.begin() as connection:
+        connection.execute(
+            text("INSERT INTO reviewer_principals (id, tenant_id, name) VALUES (:id, :t, :name)"),
+            {"id": reviewer_id, "t": tenant.tenant_id, "name": name},
+        )
+        for tool_id in tools:
+            connection.execute(
+                text(
+                    "INSERT INTO reviewer_tool_permissions (tenant_id, reviewer_id, tool_id) "
+                    "VALUES (:t, :r, :tool)"
+                ),
+                {"t": tenant.tenant_id, "r": reviewer_id, "tool": tool_id},
+            )
+    return Principal(tenant.tenant_id, tenant.slug, PrincipalType.REVIEWER, reviewer_id, name)

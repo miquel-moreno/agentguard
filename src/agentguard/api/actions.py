@@ -16,6 +16,8 @@ request input (only fixed text, machine codes and field locations):
    INVALID_REQUEST);
 5. registered tool (422 UNKNOWN_TOOL) and strictly valid arguments (422 INVALID_ARGS);
 6. transaction T1 in the store: replay (200) / conflict (409) / decide + insert (201);
+   a `require_approval` decision also inserts its PENDING approval in the same
+   transaction (TASK-009; reviewers decide it through api.approvals);
    database errors become 503 through the global handler, with nothing recorded;
 7. new AUTHORIZED request only: dispatch (T3 + executor call), never failing the
    response once T1 has committed.
@@ -34,6 +36,7 @@ from agentguard.api.dispatch import ActionDispatcher, Dispatcher
 from agentguard.api.problems import ProblemError
 from agentguard.auth.dependencies import require_agent
 from agentguard.auth.principal import Principal
+from agentguard.config import Settings
 from agentguard.domain.actions import ActionState
 from agentguard.domain.canonical import JsonValue
 from agentguard.domain.strict_json import StrictJsonError, StrictJsonErrorCode, parse_strict_json
@@ -158,7 +161,8 @@ def not_found() -> ProblemError:
 
 def get_action_store(request: Request) -> ActionStore:
     engine: Engine = request.app.state.engine
-    return EngineActionStore(engine)
+    settings: Settings = request.app.state.settings
+    return EngineActionStore(engine, settings.approval_ttl_seconds)
 
 
 def get_dispatcher(request: Request) -> ActionDispatcher:

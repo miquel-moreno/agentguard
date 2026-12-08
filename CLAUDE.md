@@ -13,6 +13,7 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
 - Operator CLIs run in the one-shot `migrate` container (admin URL):
   `sudo docker compose run --rm migrate python -m agentguard.seed`,
   `sudo docker compose run --rm migrate python -m agentguard.cli.keys issue --tenant acme --agent support-bot`,
+  reviewer key: `sudo docker compose run --rm migrate python -m agentguard.cli.keys issue --tenant acme --reviewer reviewer-alice`,
   `sudo docker compose run --rm migrate python -m agentguard.cli.db bootstrap-logins`.
 
 ## Services and settings
@@ -21,14 +22,20 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
 - `AGENTGUARD_DATABASE_URL` = the service's own login; `AGENTGUARD_ADMIN_DATABASE_URL` =
   migration owner (migrations, seed, CLIs). `AGENTGUARD_EXECUTOR_TOKEN` (≥ 32 chars) is
   required by both services; `AGENTGUARD_GATEWAY_DB_PASSWORD` / `AGENTGUARD_EXECUTOR_DB_PASSWORD`
-  by `bootstrap-logins`. No secret defaults in code; fake dev defaults only in `compose.yaml`.
+  by `bootstrap-logins`. `AGENTGUARD_APPROVAL_TTL_SECONDS` (default 900, 60–86400, else
+  startup fails) is an approval's deadline for the effect to commit. No secret defaults in code; fake dev defaults only in `compose.yaml`.
 
 ## Endpoints
 - `GET /healthz` — liveness, never touches the DB.
 - `GET /readyz` — `SELECT 1`; 503 `application/problem+json` when the DB is unreachable.
 - `GET /v1/whoami` — the authenticated principal.
 - `POST /v1/actions` (Idempotency-Key) — decide, persist; a new `allow` is executed before
-  the response (final state reported); `GET /v1/actions/{id}`.
+  the response (final state reported); `require_approval` creates a PENDING approval in the
+  same transaction; `GET /v1/actions/{id}`.
+- Reviewer keys only (agent keys → 403): `GET /v1/approvals?status=&limit=&after=`,
+  `GET /v1/approvals/{id}` (arguments = stored canonical form), `POST /v1/approvals/{id}/approve`
+  (T2, then executed before the response) and `/reject` (body empty or `{}`). Other tenant,
+  unknown id or tool not permitted → identical 404.
 - Executor only: `POST /internal/v1/executions` `{"grant_id"}` with the service token.
 
 ## Invariants
