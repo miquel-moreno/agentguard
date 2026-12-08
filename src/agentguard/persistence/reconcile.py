@@ -62,6 +62,7 @@ from agentguard.domain.reconcile import (
     decide_reconciliation,
 )
 from agentguard.persistence.locks import lock_policy_shared
+from agentguard.testing.hooks import RECONCILE_AFTER_LOCKS, pause_point
 
 ACTOR_TYPE = "service"
 ACTOR_ID = "reconciler"
@@ -385,6 +386,7 @@ def _reconcile_locked(
     request = connection.execute(_LOCK_REQUEST, keys).one()
     approval_row = connection.execute(_LOCK_APPROVAL, keys).one_or_none()
     grant_row = connection.execute(_LOCK_GRANT, keys).one_or_none()
+    pause_point(RECONCILE_AFTER_LOCKS)
 
     now: datetime.datetime = connection.execute(_CLOCK).scalar_one()
     refund_exists = bool(connection.execute(_REFUND_EXISTS, keys).scalar_one())

@@ -8,6 +8,8 @@ Secrets have no defaults here: the executor token and the login passwords must c
 from the environment. They are `SecretStr`, so they never appear in a repr or a log.
 """
 
+from typing import Literal
+
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -66,9 +68,33 @@ class Settings(BaseSettings):
     gateway_db_password: SecretStr | None = None
     executor_db_password: SecretStr | None = None
 
+    # Deployment environment. Only `test` may enable the test pause points.
+    env: Literal["dev", "test", "prod"] = "dev"
+    # AGENTGUARD_TEST_HOOKS=1 allows installing pause points (`agentguard.testing.hooks`).
+    # With any env other than `test`, the gateway, the executor and every CLI refuse to
+    # start (`refuse_test_hooks_outside_test`).
+    test_hooks: bool = False
+
 
 class ConfigurationError(RuntimeError):
     """A required setting is missing or invalid. The message never contains its value."""
+
+
+TEST_HOOKS_OUTSIDE_TEST_MESSAGE = "AGENTGUARD_TEST_HOOKS=1 is only allowed with AGENTGUARD_ENV=test"
+
+
+def pause_points_permitted(settings: Settings) -> bool:
+    """True iff pause points may be installed: test hooks on and the `test` env."""
+    return settings.test_hooks and settings.env == "test"
+
+
+def refuse_test_hooks_outside_test(settings: Settings) -> None:
+    """ConfigurationError (fixed message) if test hooks are on outside the `test` env.
+
+    Called at startup by the gateway, the executor and every operator CLI.
+    """
+    if settings.test_hooks and settings.env != "test":
+        raise ConfigurationError(TEST_HOOKS_OUTSIDE_TEST_MESSAGE)
 
 
 def require_executor_token(settings: Settings) -> SecretStr:

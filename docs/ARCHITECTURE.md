@@ -29,7 +29,7 @@ flowchart LR
 | gateway (FastAPI) | AuthN, tenant resolution, schema validation, policy decision, approvals, grant issuance, audit | login `gateway_app` (member of `agentguard_gateway`), service token to call the executor |
 | executor (`agentguard.executor.main`) | Performs the effect in one transaction after independently re-checking the authorization and business state | login `executor_app` (member of `agentguard_executor`), the same service token to check callers |
 | PostgreSQL | Source of truth; enforces immutability, uniqueness and role privileges | — |
-| operator CLI | Minimal admin actions in v0.1: service logins (`agentguard.cli.db bootstrap-logins`), API key issue/revoke (`agentguard.cli.keys`), audit trace (`agentguard.cli.audit trace`, read-only), reconciliation (`agentguard.cli.reconcile run`, TASK-011), policy/action revocation (T-012) | the migration owner's connection (`AGENTGUARD_ADMIN_DATABASE_URL`); the reconciler drops to `agentguard_gateway` in every transaction; `agentguard_policy_admin` for revocation later; a dedicated operator role is a follow-up |
+| operator CLI | Minimal admin actions in v0.1: service logins (`agentguard.cli.db bootstrap-logins`), API key issue/revoke (`agentguard.cli.keys`), audit trace (`agentguard.cli.audit trace`, read-only), reconciliation (`agentguard.cli.reconcile run`, TASK-011), policy/action revocation (`agentguard.cli.revoke`, TASK-012) | the migration owner's connection (`AGENTGUARD_ADMIN_DATABASE_URL`); the reconciler drops to `agentguard_gateway` and the revocation to `agentguard_policy_admin` in every transaction; a dedicated operator login is a follow-up |
 
 The gateway and executor share one codebase and image (modular monolith) but run as separate processes with separate database logins (`AGENTGUARD_DATABASE_URL` is each service's own login; migrations, seed and operator CLIs use `AGENTGUARD_ADMIN_DATABASE_URL`). The executor publishes no port and sits only on the internal Compose network `backend` (`internal: true`); only the gateway also joins `frontend` to publish `127.0.0.1:8000`. The executor's protection is its service token (checked with `hmac.compare_digest`, the app refuses to start without one of at least 32 characters) plus the validity of the grant it is given; the network isolation is defence in depth and is not relied on.
 
@@ -52,6 +52,7 @@ src/agentguard/
   persistence/  SQLAlchemy models, repositories, transactions
   executor/     executor service entrypoint and refund handler
   cli/          operator commands
+  testing/      pause points for deterministic race tests (inert unless env=test + hooks)
 ```
 Pure domain code has no I/O and is unit-tested without a database.
 
@@ -74,6 +75,15 @@ See ADR-002 for the exact checks, locks and transactions.
 - Grace: `AGENTGUARD_RECONCILE_GRACE_SECONDS` (default 60, 0–3600, out of range → settings fail), `--grace-seconds` overrides it; approval deadlines get no grace.
 - Output: one JSON line per candidate `{request_id, tenant, from_state, to_state, result, reason_code}` (`result` `resolved` / `skipped` / `anomaly`; skips say `NOT_DUE`, `NOT_RECONCILABLE`, `RACED` or `LOCKED`), then `{resolved, skipped, anomalies, dry_run}`. Exit 0 no anomalies, 3 anomalies, 2 unknown tenant or invalid arguments/settings (fixed message, no echo), 1 database error.
 - Scheduling (cron or a compose loop) is out of scope for v0.1: the operator runs it, or the demo runs it before showing results. Until it runs, a stuck request keeps its state (an expired `PENDING` approval is already unusable and hidden from reviewers).
+
+## Revocation
+`python -m agentguard.cli.revoke` (TASK-012), owner-run in the `migrate` container (admin URL), every transaction as `agentguard_policy_admin` with `lock_timeout = 5s`:
+- `policy --tenant <slug> --version <uuid>`: exclusive policy lock → version `published → revoked` → every non-final request on it in id order (request → approval → grant locks) → one `policy.revoked` event; one transaction.
+- `action --tenant <slug> --request <uuid>`: shared policy lock → request → approval → grant → the rule.
+- Both take `--reason-code OPERATOR_REQUEST|SECURITY_INCIDENT|POLICY_ERROR|CUSTOMER_REQUEST`, `--operator <name>` (`^[a-z0-9._-]{1,64}$`, recorded as the audit actor id) and `[--dry-run]` (decides under the same locks, writes nothing).
+- Rule: `PENDING_APPROVAL` → approval and request `REVOKED`; `AUTHORIZED` → approval `APPROVED → REVOKED` (if any), request `REVOKED`; `EXECUTING` → grant `ISSUED → EXPIRED`, approval `REVOKED` (if any), request `REVOKED`; `UNKNOWN` (left to the reconciler), final states and inconsistent rows (`anomaly`) → nothing. One `action.revoked` per changed request.
+- Output: one JSON line per request `{request_id, from_state, to_state, result}` (`revoked`, `unknown_not_revocable`, `anomaly`; `already_final` for `action`), then a summary (`{policy, requests_revoked, not_revoked, anomalies, dry_run}`, without `policy` for `action`). Exit 0 done, 4 nothing to revoke (policy already revoked or a draft, request final/`UNKNOWN`/anomalous), 2 unknown tenant/version/request or invalid arguments/settings (fixed message, no echo), 1 database error or lock timeout (nothing committed).
+- After `revoke policy`, new requests of the tenant get the fail-closed decision (`deny NO_POLICY`) until another version is published.
 
 ## State machine
 ```
@@ -106,7 +116,7 @@ Canonical JSON is RFC 8785 (JCS), implemented in `agentguard.domain.canonical` f
 
 Key constraints: unique `(tenant_id, agent_id, idempotency_key)` on `action_requests`; unique `refunds.action_request_id`; unique `execution_grants.action_request_id`; unique `approvals.action_request_id`; `CHECK (refunded_minor <= total_minor)`; composite foreign keys carry `tenant_id`.
 
-Policy advisory locks (`agentguard.persistence.locks`): `pg_advisory_xact_lock_shared` / `pg_advisory_xact_lock` on `(0x41475056, first 32 bits of the policy version id)`, shared in T2/T3/T4, exclusive in revocation. Lock order everywhere: policy lock → `action_requests` row → `approvals` row → `execution_grants` row → `orders` row. The executor has `SELECT` only on `approvals` (row locks would need `UPDATE`), so in T4 it reads the approval without a row lock while it holds the request lock; every writer of an approval (T2, T3, revocation, the reconciler) locks the request first, so the approval cannot change during T4. Service logins set `lock_timeout = 5s`.
+Policy advisory locks (`agentguard.persistence.locks`): `pg_advisory_xact_lock_shared` / `pg_advisory_xact_lock` on `(0x41475056, first 32 bits of the policy version id)`, shared in T1/T2/T3/T4, the reconciler and `revoke action`, exclusive in `revoke policy` (T1: select the published version, lock, re-read its status, select once more if it changed; none published → `deny NO_POLICY`). Lock order everywhere: policy lock → `action_requests` row → `approvals` row → `execution_grants` row → `orders` row. The executor has `SELECT` only on `approvals` (row locks would need `UPDATE`), so in T4 it reads the approval without a row lock while it holds the request lock; every writer of an approval (T2, T3, revocation, the reconciler) locks the request first, so the approval cannot change during T4. Service logins set `lock_timeout = 5s`.
 
 ## Audit trail
 `audit_events` (0002, append-only since 0008) is the record from which an operator reconstructs any action request's history. Every state change of a request is written in the same transaction as exactly one audit event, and the events of one request carry one correlation id (the request's, from T1 on; the reviewer call's own id and the reviewer id go into the T2 payload). Payloads hold ids, reason codes, tool id/version and the decision effect only: never argument values, API keys, key hashes, tokens or passwords.
@@ -122,7 +132,8 @@ Catalogue (`agentguard.domain.audit.CATALOGUE`, the single authoritative list; a
 | `action.grant_issued` | service (gateway) | `EXECUTING` | T3 |
 | `action.executed` | service (executor) | `SUCCEEDED` | T4 |
 | `action.expired` | service | `EXPIRED` | T3 (approval no longer valid), T4 (grant or approval expired), reconciler (stuck execution: T4 shape; abandoned dispatch: T3 shape) |
-| `action.revoked` | service | `REVOKED` | T2, T3, T4 (policy no longer published) |
+| `action.revoked` | service; operator-cli | `REVOKED` | T2, T3, T4 (policy no longer published); revoke CLI (shape `{request_id, reason_code, revocation}`, `revocation` = `policy` / `action`, actor id = the operator) |
+| `policy.revoked` | operator-cli | not a request event (no correlation id) | `revoke policy` (`{policy_version_id, reason_code, requests_revoked}`) |
 | `action.failed` / `action.integrity_error` | service (executor) | `FAILED` | T4 |
 | `action.outcome_unknown` | service (gateway) | `UNKNOWN` | executor unreachable / unknown answer |
 | `action.execution_refused` | service (executor) | unchanged | T4 refusal (grant not usable, request not `EXECUTING`) |
@@ -144,7 +155,7 @@ The application roles are `NOLOGIN` group roles created by migration 0003 (grant
 | `migrator` | DDL (migrations only) | Used by any running service |
 | `agentguard_gateway` | Read identity/tools/policies/orders/grants/refunds/approvals and `api_credentials` (SELECT only); insert requests (with their decision), approvals, grants, audit; update only state/status columns (`action_requests`: `state`, `updated_at`; `execution_grants`: `status`; `approvals`: `status`, `reviewer_id`, `decided_at`) | Update orders, insert refunds, write `api_credentials`, change request, approval (`expires_at`, request, tenant) or grant content, delete anything, update or delete audit events, update policy status |
 | `agentguard_executor` | Read requests, approvals, grants, policies, orders, refunds; update grant `status`/`consumed_at`, request state (`state`, `updated_at`), `orders.refunded_minor`; insert refunds and audit | Change policies, approvals, request or grant content; insert or delete requests or grants; read `api_credentials` |
-| `agentguard_policy_admin` | Update `policy_versions.status`; read requests and update their `state`/`updated_at` (revocation); read approvals and update their `status` (revocation, T-012); insert audit | Anything effectful; insert, change or delete requests; read `api_credentials` |
+| `agentguard_policy_admin` | Read policies and update `policy_versions.status`/`revoked_at`; read requests and update their `state`/`updated_at`; read approvals and update their `status`; read tenants and grants and update grant `status` (0009, TASK-012); insert audit. Used only by the revoke CLI (`SET LOCAL ROLE`) | Insert refunds, write orders, read or write `api_credentials`, change policy documents, insert grants, change grant content (`consumed_at`, `expires_at`, fingerprint), delete anything |
 
 Grants not yet in place for tables that arrive later (approvals, grants) are added by the migration that creates each table; `action_requests` grants come with 0005. Immutable request content (arguments, fingerprint, policy version) is protected by column-level privileges.
 

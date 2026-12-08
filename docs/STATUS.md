@@ -2,7 +2,7 @@
 
 Updated: 2026-12-08
 
-Phase status lives in `docs/ROADMAP.md`. Phase 2 (vertical slice) is complete in code with TASK-010; it is done once TASK-010's owner run passes. Phase 3 (security hardening) is in progress: T-011 is done in code, pending its owner run.
+Phase status lives in `docs/ROADMAP.md`. Phase 2 (vertical slice) is complete in code with TASK-010; it is done once TASK-010's owner run passes. Phase 3 (security hardening) is in progress: T-011 and T-012 are done in code, pending their owner runs.
 
 ## Done
 - TASK-001 bootstrap — PASS. FastAPI app with `/healthz` and `/readyz`, Alembic baseline, Docker Compose (db unpublished, app on 127.0.0.1), `make verify`, unit and integration tests passing, clean-clone check passing.
@@ -24,8 +24,9 @@ Phase status lives in `docs/ROADMAP.md`. Phase 2 (vertical slice) is complete in
 
 - TASK-011 (Phase 3) reconciler for stuck requests and overdue approvals — implemented, `make verify` green, no migration; integration tests pending owner run (`ag-check review 011`, then `sudo docker compose down -v`, then `ag-check test 011`). Pure decision `agentguard.domain.reconcile` (cases R1–R6: `UNKNOWN`/`EXECUTING` with an expired `ISSUED` grant and no refund → `EXPIRED` `RECONCILED_NO_EFFECT`; `AUTHORIZED` without a grant → `EXPIRED` `DISPATCH_ABANDONED`; overdue `PENDING` approval → approval and request `EXPIRED` `APPROVAL_DEADLINE_PASSED`; refund without success or grant in the wrong state → anomaly, nothing changes). `agentguard.persistence.reconcile`: one transaction per candidate as `agentguard_gateway` with `lock_timeout = 5s`, lock order policy → request → approval → grant, conditional updates, one audit event (actor `service`/`reconciler`); lock failures → `LOCKED`, state moved → `RACED`. Operator CLI `python -m agentguard.cli.reconcile run [--tenant] [--limit] [--grace-seconds] [--dry-run]` (exit 0 / 3 anomalies / 2 unknown tenant or invalid input / 1 database error). `AGENTGUARD_RECONCILE_GRACE_SECONDS` (default 60, 0–3600). New catalogued payload shape `action.approval_expired` `{request_id, approval_id, reason_code}`. Scheduling is out of scope for v0.1 (operator-run).
 
+- TASK-012 (Phase 3) revocation, T1 policy lock and deterministic race tests — implemented, `make verify` green; integration tests pending owner run (`ag-check review 012`, then `sudo docker compose down -v`, then `ag-check test 012`). Migration 0009 (`agentguard_policy_admin`: `SELECT` on `tenants`, `SELECT` and `UPDATE (status)` on `execution_grants`; nothing effectful). Pure rule `agentguard.domain.revocation`, `agentguard.persistence.revocation` (every transaction `SET LOCAL ROLE agentguard_policy_admin`, `lock_timeout = 5s`; `revoke policy` under the exclusive policy lock in one transaction, `revoke action` under the shared one; `UNKNOWN` left to the reconciler). Operator CLI `python -m agentguard.cli.revoke policy|action … --reason-code … --operator … [--dry-run]` (exit 0 / 4 nothing to revoke / 2 unknown target or invalid input / 1 database error). New event `policy.revoked`; `action.revoked` gains actor `operator-cli` with `{request_id, reason_code, revocation}`. T1 now takes the shared policy lock and re-selects once if the version was revoked meanwhile (fail-closed `NO_POLICY` otherwise). Pause points `agentguard.testing.hooks` (eight points; only with `AGENTGUARD_TEST_HOOKS=1` and `AGENTGUARD_ENV=test`, new setting `env` default `dev`; the gateway, executor and every CLI refuse to start otherwise). Integration race tests (`test_revocation.py`) and a seeded 200-iteration stress test (`test_revocation_stress.py`, `AGENTGUARD_STRESS_ITERATIONS`, `AGENTGUARD_STRESS_SEED`).
+
 ## Next (Phase 3, security hardening — see `docs/ROADMAP.md`)
-- T-012 revocation CLI (exclusive policy lock is ready in `persistence.locks`) and race tests with pause points (`AGENTGUARD_TEST_HOOKS`).
 - T-013 fault-injection matrix and hand-written scenario fixtures.
 - Read-only tools (`orders.read`) bypass the executor.
 - Then the mandatory independent external audit checkpoint before Phase 4 (T-002 CI on GitHub Actions moves to Phase 4; it needs the GitHub repository and a corrected git author email).
@@ -34,6 +35,7 @@ Phase status lives in `docs/ROADMAP.md`. Phase 2 (vertical slice) is complete in
 ## Known follow-ups
 - Replace `httpx` test client dependency per Starlette deprecation warning.
 - Set `path_separator = os` in `alembic.ini` (Alembic deprecation warning).
-- Test pause points (`AGENTGUARD_TEST_HOOKS`) from ADR-002 are not implemented; the TASK-008 race tests use barriers and committed setup instead.
+- The TASK-008 to TASK-011 race tests still use barriers and committed setup; they could move to the TASK-012 pause points.
+- A dedicated `agentguard_policy_admin` login (today the revoke CLI connects as the migration owner and drops to the role with `SET LOCAL ROLE`).
 - `orders.read` allow requests are dispatched and end `FAILED UNSUPPORTED_TOOL` (no executor handler); Phase 3 makes read-only tools bypass the executor.
 - Audit trail: no hash chain or external anchor yet (v0.2); a database superuser can still disable the append-only triggers.

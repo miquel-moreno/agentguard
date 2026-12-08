@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 from sqlalchemy import Connection, TextClause, text
 
+from agentguard.cli.startup import refuse_unsafe_test_hooks
 from agentguard.config import Settings
 from agentguard.db import build_admin_engine
 from agentguard.domain.canonical import JsonValue, sha256_hex
@@ -330,7 +331,9 @@ def apply_seed(connection: Connection) -> dict[str, int]:
 
 
 def main() -> int:
-    engine = build_admin_engine(Settings())
+    settings = Settings()
+    refuse_unsafe_test_hooks(settings)
+    engine = build_admin_engine(settings)
     try:
         with engine.begin() as connection:
             inserted = apply_seed(connection)

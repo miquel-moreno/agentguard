@@ -1,6 +1,6 @@
 # ADR-002: Authorization, approval and execution consistency (TOCTOU)
 
-Status: accepted; T1 implemented in TASK-007a, T3/T4, grants, advisory locks and per-service logins in TASK-008, T2 and approval-aware T3/T4 in TASK-009; reconciliation and the expiry sweeper in TASK-011; revocation CLI (T-012) pending · Date: 2026-12-08
+Status: accepted; T1 implemented in TASK-007a, T3/T4, grants, advisory locks and per-service logins in TASK-008, T2 and approval-aware T3/T4 in TASK-009; reconciliation and the expiry sweeper in TASK-011; revocation CLI, T1 policy lock and pause points in TASK-012 · Date: 2026-12-08
 
 ## Context
 Between deciding, approving and executing an action, state can change: policies are revoked, approvals expire, balances change, responses get lost, processes crash. A single action must never produce an effect with arguments other than those authorised, more than once, or after its authorization stopped being valid.
@@ -32,7 +32,7 @@ The commit of T4 is the point of no return. The authorization is consumed atomic
 4. **Policy locking without extra privileges.** Row-locking `policy_versions` with `FOR SHARE` would require granting UPDATE on that table (to be confirmed for the pinned PostgreSQL version). Instead, use transaction-level advisory locks keyed by `policy_version_id`: shared in T2/T3/T4, exclusive in revocation. Only `policy_admin` may update policy status, and its only code path takes the exclusive lock. Advisory locks are cooperative; this is documented.
 5. **No overwrite of final states.** Every change is `UPDATE … WHERE id=? AND state = ANY(allowed_from)`; zero rows → re-read and return the actual state. A trigger rejects transitions outside the state machine. `UNKNOWN` is only reachable from `EXECUTING`, so a late timeout never overwrites `SUCCEEDED`.
 6. **Approval expiry.** `approvals.expires_at` is the deadline for execution to commit, not only for the decision. T4 re-checks it in addition to the grant expiry. After `APPROVED` the only allowed transition is `REVOKED`.
-7. **Revocation in v0.1.** CLI only: `agentguard admin revoke-policy --tenant <t> --version <v> --reason <text>` and `agentguard admin revoke-action --id <id> --reason <text>`, using `policy_admin`. Takes the exclusive advisory lock, moves pending/authorized/unconsumed requests to `REVOKED`, writes an audit event with `actor=operator-cli`.
+7. **Revocation in v0.1.** CLI only (implemented in TASK-012, see "Revocation (TASK-012)"): `python -m agentguard.cli.revoke policy --tenant <t> --version <uuid>` and `… action --tenant <t> --request <uuid>`, each with `--reason-code` (a fixed code, never free text), `--operator` and `[--dry-run]`, running as `agentguard_policy_admin`. `revoke policy` takes the exclusive advisory lock, revokes the version and moves every revocable request on it to `REVOKED` in one transaction; `revoke action` takes the shared lock and revokes one request. Every change is audited with actor `operator-cli`.
 
 ### Concurrency outcome for a revocation racing T4
 Exactly one of: revocation commits first → T4 sees revoked policy → `REVOKED`, no effect; or T4 commits first → `SUCCEEDED`, one effect, recorded under the policy valid at that instant.
@@ -98,17 +98,59 @@ A lock timeout, deadlock or serialization failure rolls the candidate back and r
 
 Scheduling (cron or a compose loop) is out of scope for v0.1: the operator runs the CLI, or the demo runs it before showing results.
 
+### Revocation (TASK-012)
+`agentguard.persistence.revocation`, with the pure rule in `agentguard.domain.revocation`. Every transaction starts with `SET LOCAL ROLE agentguard_policy_admin` and `SET LOCAL lock_timeout = '5s'`.
+
+**Per-request rule** (decided under the locks; one `action.revoked` event per changed request, actor `operator-cli`, actor id = `--operator`, the request's `correlation_id`, payload `{request_id, reason_code, revocation}` with `revocation` = `policy` | `action`):
+
+| Request state | Approval | Grant | Change |
+|---|---|---|---|
+| `PENDING_APPROVAL` | `PENDING` | none | approval → `REVOKED`, request → `REVOKED` |
+| `AUTHORIZED` | none or `APPROVED` | none | approval `APPROVED` → `REVOKED` (if any), request → `REVOKED` |
+| `EXECUTING` | none or `APPROVED` | `ISSUED` | grant → `EXPIRED`, approval → `REVOKED` (if any), request → `REVOKED` |
+| `UNKNOWN` | any | any | nothing (`unknown_not_revocable`) |
+| final | any | any | nothing (`already_final`) |
+| anything else (e.g. `EXECUTING` without an `ISSUED` grant, `RECEIVED`) | | | nothing (`anomaly`) |
+
+**`revoke policy`**, one transaction: resolve the tenant and version (unknown → exit 2) → exclusive advisory lock → re-read the status (`revoked` → `already_revoked`, `draft` → `not_published`; exit 4, nothing written) → version `published` → `revoked` (`revoked_at = clock_timestamp()`) → every non-final request on the version in id order (lock request → approval → grant, apply the rule) → one `policy.revoked` event (actor `operator-cli`, no correlation id, payload `{policy_version_id, reason_code, requests_revoked}`) → commit. A version with no open request is still revoked (exit 0).
+
+**`revoke action`**: resolve → shared lock on the request's version (if any) → request → approval → grant → rule → commit. Exit 4 when nothing changes (`UNKNOWN`, final, anomaly).
+
+**Exit codes**: 0 done; 4 nothing to revoke; 2 unknown target or invalid input (fixed message, the input is never echoed); 1 database error, including a lock timeout (nothing committed). `--dry-run` decides under the same locks and rolls back.
+
+**Grants (migration 0009).** `agentguard_policy_admin` gains `SELECT` on `tenants` (resolve the slug), `SELECT` and `UPDATE (status)` on `execution_grants` (`FOR UPDATE` needs an `UPDATE` privilege; `ISSUED → EXPIRED`). Nothing on `refunds`, `orders` writes or `api_credentials`, and no `DELETE`: a revocation cannot cause an effect (tested: 42501 inside a revocation transaction).
+
+**Why the exclusive lock.** It waits for every in-flight T1-T4 / reconciler transaction on the version (they hold the shared lock) and holds back new ones until the sweep commits, so no transaction can authorise or execute under a version that is being revoked, and the sweep sees a stable set of requests.
+
+**T1 shared policy lock.** T1 selects the published version, takes the shared lock (`t1.after_policy_lock`), re-reads the status, and selects once more if it is no longer published; if none is published it keeps the existing fail-closed decision (`deny NO_POLICY`, no version). A T1 that held the lock first commits on the old version and its request is then swept.
+
+**`UNKNOWN` is not revocable.** Whether T4 committed is not known; marking such a request `REVOKED` would record "no effect" when there may have been one. The reconciler resolves it from the grant and refund rows (an expired, unconsumed grant proves no effect) and is the only writer for `UNKNOWN`.
+
+**A `REVOKED` approval seen by T4** stays `FAILED APPROVAL_INTEGRITY_ERROR`, as before. Revocation always expires the `ISSUED` grant in the same transaction as it revokes an `APPROVED` approval, so T4 is refused (`GRANT_NOT_USABLE`) before it reads the approval; T4 can only see a `REVOKED` approval with an `ISSUED` grant if the data was changed outside the code paths, which is an integrity error, not a revocation.
+
+**T2 after a sweep.** The sweep revokes `PENDING` approvals, so a later approve gets 409 `APPROVAL_NOT_PENDING` (approval `REVOKED`). T2's own `POLICY_REVOKED` result now only occurs for a version revoked without the sweep (a direct status update).
+
+**Pause points** (`agentguard.testing.hooks`): `t1.after_policy_lock`, `t2.after_locks`, `t3.after_locks`, `t4.after_locks`, `t4.before_commit`, `reconcile.after_locks`, `revoke.after_policy_lock`, `revoke.after_sweep`. `pause_point(name)` costs one attribute check when nothing is installed. Callbacks can be installed only with `AGENTGUARD_TEST_HOOKS=1` and `AGENTGUARD_ENV=test` (`env`: `dev` | `test` | `prod`, default `dev`); the gateway, the executor and every CLI refuse to start with the hooks flag outside `test`, with a fixed message. A test `Gate` holds a transaction at a point until released and fails after a timeout (10 s by default), so a stuck test fails fast instead of hanging. The integration fixtures set both variables with monkeypatch; compose is unchanged.
+
+**Race outcomes as tested** (`tests/integration/test_revocation.py`, owner-run):
+- vs T4, T4 first (paused at `t4.before_commit`): the revocation waits (seen in `pg_stat_activity`); T4 commits `SUCCEEDED` with one refund; the policy is then revoked and the other requests revoked.
+- vs T4, revocation first (paused at `revoke.after_sweep`): T4 waits; then it is refused, grant `EXPIRED`, no refund, request `REVOKED`.
+- vs T2, T2 first: T2 commits `APPROVED`; its T3 queues behind the waiting exclusive lock, so the sweep revokes the request and the approval; the approve returns 200 with state `REVOKED`, no grant. Revocation first: 409 `APPROVAL_NOT_PENDING`.
+- vs T1, T1 first: the request commits on the old version and is swept. Revocation first: T1 re-selects and denies `NO_POLICY`.
+- vs the reconciler (both orders): exactly one of them changes the request; the other skips (`RACED`) or finds it final.
+- 200-iteration seeded stress (`tests/integration/test_revocation_stress.py`): no `40P01`, at most one refund per request, balances consistent, `CONSUMED` ⇔ `SUCCEEDED`, no `ISSUED` grant on a final request, every chain verifies; lock timeouts are counted, not failures.
+
 ## Required deterministic tests
-- T4 blocked by a test-held lock past `expires_at` → aborts `EXPIRED`, 0 effects.
+- T4 blocked by a test-held lock past `expires_at` → aborts `EXPIRED`, 0 effects (TASK-012).
 - Reconciler racing T4 on the same request (a test-held request lock released under both) → exactly one changes the state, 0 effects for an expired grant, the other reports `RACED`/`LOCKED` or a refusal (TASK-011, for `EXECUTING` and `UNKNOWN`).
 - Reconciler expires first → late T4 is refused, 0 effects (TASK-011).
 - Lost response after T4 committed → the reconciler finds nothing to do, `SUCCEEDED` stays (TASK-011).
-- 200-iteration stress mixing T4, approval, revocation and reconciler → no SQLSTATE `40P01`; invariants hold.
-- Revocation vs T4 behind a barrier → exactly one of the two outcomes above.
+- 200-iteration stress mixing T4, approval, revocation and reconciler → no SQLSTATE `40P01`; invariants hold (TASK-012).
+- Revocation vs T4 with pause points → exactly one of the two outcomes above (TASK-012, both orders).
 - Executor commits, response dropped, gateway timeout handler runs → state remains `SUCCEEDED`.
 - Direct illegal transition (`SUCCEEDED → UNKNOWN`) → rejected by trigger.
-- Approval expires before T4 → abort `EXPIRED`, 0 effects (implemented in TASK-009 by moving the deadline into the past between T3 and T4; a test-held-lock variant needs the pause points).
-- Revoke CLI → pending and authorized requests `REVOKED`; later approval or T4 rejected; audit event present.
+- Approval expires before T4 → abort `EXPIRED`, 0 effects (implemented in TASK-009 by moving the deadline into the past between T3 and T4; the pause-point variant, deadline moved while T4 holds its locks at `t4.after_locks`, in TASK-012).
+- Revoke CLI → pending and authorized requests `REVOKED`; later approval or T4 rejected; audit event present (TASK-012).
 - `executor_app` attempting `UPDATE policy_versions` → permission denied.
 
 Synchronisation uses test-held locks and injectable pause points, not sleeps (except where a real time interval is the subject). Pause points exist only with `AGENTGUARD_TEST_HOOKS=1`, which the app refuses unless `AGENTGUARD_ENV=test`.

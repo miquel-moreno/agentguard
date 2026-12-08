@@ -52,6 +52,8 @@ class EventType(StrEnum):
     # API credentials (operator CLI; no correlation id, not part of a request chain).
     CREDENTIAL_ISSUED = "api_credential.issued"
     CREDENTIAL_REVOKED = "api_credential.revoked"
+    # Policy versions (revocation CLI; no correlation id, not part of a request chain).
+    POLICY_REVOKED = "policy.revoked"
 
 
 class Initial(Enum):
@@ -105,6 +107,8 @@ _T4_APPROVAL = _T4 | {"approval_id"}
 # Its other events reuse the T4 shape (stuck execution) and the gateway shape (abandoned
 # dispatch) of `action.expired`.
 _RECONCILER_APPROVAL = _keys("request_id", "approval_id", "reason_code")
+# Revocation CLI (persistence.revocation): `revocation` is "policy" or "action".
+_OPERATOR_REVOCATION = _keys("request_id", "reason_code", "revocation")
 
 _SPECS = (
     EventSpec(
@@ -132,9 +136,13 @@ _SPECS = (
     # T3 (approval not valid), T4 (grant or approval expired) or the reconciler (stuck
     # execution: T4 shape; abandoned dispatch: gateway shape).
     EventSpec(EventType.EXPIRED, _SERVICE, (_GATEWAY_END, _T4, _T4_APPROVAL), ActionState.EXPIRED),
-    # T2 (policy revoked before approve), T3 or T4 (policy no longer published).
+    # T2 (policy revoked before approve), T3 or T4 (policy no longer published), or the
+    # revocation CLI (operator-cli, actor id = the operator's name).
     EventSpec(
-        EventType.REVOKED, _SERVICE, (_T2, _GATEWAY_END, _T4, _T4_APPROVAL), ActionState.REVOKED
+        EventType.REVOKED,
+        frozenset({ActorType.SERVICE, ActorType.OPERATOR_CLI}),
+        (_T2, _GATEWAY_END, _T4, _T4_APPROVAL, _OPERATOR_REVOCATION),
+        ActionState.REVOKED,
     ),
     EventSpec(EventType.FAILED, _SERVICE, (_T4, _T4_APPROVAL), ActionState.FAILED),
     EventSpec(EventType.INTEGRITY_ERROR, _SERVICE, (_T4, _T4_APPROVAL), ActionState.FAILED),
@@ -152,6 +160,13 @@ _SPECS = (
         EventType.CREDENTIAL_REVOKED,
         frozenset({ActorType.OPERATOR_CLI}),
         (_keys("credential_id", "key_prefix", "principal_type", "principal_id"),),
+        None,
+        request_scoped=False,
+    ),
+    EventSpec(
+        EventType.POLICY_REVOKED,
+        frozenset({ActorType.OPERATOR_CLI}),
+        (_keys("policy_version_id", "reason_code", "requests_revoked"),),
         None,
         request_scoped=False,
     ),

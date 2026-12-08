@@ -26,6 +26,7 @@ from sqlalchemy import Connection, text
 
 from agentguard.auth.keys import ApiKey, generate_key, hash_key, is_valid_prefix
 from agentguard.auth.principal import PrincipalType
+from agentguard.cli.startup import refuse_unsafe_test_hooks
 from agentguard.config import Settings
 from agentguard.db import build_admin_engine
 
@@ -181,8 +182,8 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _run(args: argparse.Namespace) -> IssuedKey | RevokeOutcome:
-    engine = build_admin_engine(Settings())
+def _run(args: argparse.Namespace, settings: Settings) -> IssuedKey | RevokeOutcome:
+    engine = build_admin_engine(settings)
     try:
         with engine.begin() as connection:
             if args.command == "issue":
@@ -198,8 +199,10 @@ def _run(args: argparse.Namespace) -> IssuedKey | RevokeOutcome:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    settings = Settings()
+    refuse_unsafe_test_hooks(settings)
     try:
-        result = _run(args)
+        result = _run(args, settings)
     except KeyCommandError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

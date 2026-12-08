@@ -19,7 +19,11 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   `sudo docker compose run --rm migrate python -m agentguard.cli.audit trace --tenant acme --request <uuid>`
   (or `--correlation <uuid>`),
   reconciler (one pass, never creates an effect; exit 0 ok, 3 anomalies, 2 invalid/unknown tenant):
-  `sudo docker compose run --rm migrate python -m agentguard.cli.reconcile run [--tenant acme] [--limit N] [--grace-seconds S] [--dry-run]`.
+  `sudo docker compose run --rm migrate python -m agentguard.cli.reconcile run [--tenant acme] [--limit N] [--grace-seconds S] [--dry-run]`,
+  revocation (as `agentguard_policy_admin`; exit 0 done, 4 nothing to revoke, 2 unknown target/invalid,
+  1 database error or lock timeout; reason codes OPERATOR_REQUEST | SECURITY_INCIDENT | POLICY_ERROR | CUSTOMER_REQUEST):
+  `sudo docker compose run --rm migrate python -m agentguard.cli.revoke policy --tenant acme --version <uuid> --reason-code SECURITY_INCIDENT --operator alice [--dry-run]`,
+  `sudo docker compose run --rm migrate python -m agentguard.cli.revoke action --tenant acme --request <uuid> --reason-code CUSTOMER_REQUEST --operator alice [--dry-run]`.
 
 ## Services and settings
 - `app` (gateway, `agentguard.main:create_app`) connects as `gateway_app`; `executor`
@@ -30,7 +34,10 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   by `bootstrap-logins`. `AGENTGUARD_APPROVAL_TTL_SECONDS` (default 900, 60–86400, else
   startup fails) is an approval's deadline for the effect to commit. `AGENTGUARD_RECONCILE_GRACE_SECONDS`
 (default 60, 0–3600, else settings fail) is the reconciler's grace after a grant expiry or an
-undispatched `AUTHORIZED` request. No secret defaults in code; fake dev defaults only in `compose.yaml`.
+undispatched `AUTHORIZED` request. `AGENTGUARD_ENV` (`dev` | `test` | `prod`, default `dev`);
+`AGENTGUARD_TEST_HOOKS=1` (pause points, `agentguard.testing.hooks`) only with `AGENTGUARD_ENV=test`,
+else the gateway, executor and every CLI refuse to start; integration tests set both via monkeypatch.
+No secret defaults in code; fake dev defaults only in `compose.yaml`.
 
 ## Endpoints
 - `GET /healthz` — liveness, never touches the DB.

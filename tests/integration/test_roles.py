@@ -70,6 +70,9 @@ _EXPECTED_TABLE_GRANTS = (
         ("approvals", GATEWAY, "INSERT"),
         ("approvals", EXECUTOR, "SELECT"),
         ("approvals", POLICY_ADMIN, "SELECT"),
+        # revocation (0009): resolve the tenant, lock and expire the grant.
+        ("tenants", POLICY_ADMIN, "SELECT"),
+        ("execution_grants", POLICY_ADMIN, "SELECT"),
     }
     | {("audit_events_id_seq", role, "USAGE") for role in APP_ROLES}
 )
@@ -84,6 +87,7 @@ _EXPECTED_COLUMN_GRANTS = {
     ("approvals", "reviewer_id", GATEWAY, "UPDATE"),
     ("approvals", "decided_at", GATEWAY, "UPDATE"),
     ("approvals", "status", POLICY_ADMIN, "UPDATE"),
+    ("execution_grants", "status", POLICY_ADMIN, "UPDATE"),  # 0009
 } | {
     ("action_requests", column, role, "UPDATE")
     for column in ("state", "updated_at")
@@ -195,6 +199,17 @@ _ALLOWED = [
     ),
     pytest.param(POLICY_ADMIN, _REVOKE_POLICY, id="policy_admin-update-status"),
     pytest.param(POLICY_ADMIN, _INSERT_AUDIT, id="policy_admin-insert-audit"),
+    # revocation (0009)
+    pytest.param(
+        POLICY_ADMIN,
+        "SELECT count(*) FROM tenants WHERE id = :tenant_id",
+        id="policy_admin-select-tenants",
+    ),
+    pytest.param(
+        POLICY_ADMIN,
+        "SELECT count(*) FROM execution_grants",
+        id="policy_admin-select-execution_grants",
+    ),
 ]
 
 # (role, statement) pairs that must fail with insufficient_privilege.
@@ -310,11 +325,26 @@ _DENIED = [
         "UPDATE execution_grants SET consumed_at = clock_timestamp()",
         id="gateway-update-execution_grants-consumed_at",
     ),
+    # policy_admin (0009) may read grants and change their status only; never insert
+    # one, never read or write refunds, orders or credentials.
+    *(
+        pytest.param(POLICY_ADMIN, sql, id=f"policy_admin-update-execution_grants-{sql.split()[3]}")
+        for sql in (
+            "UPDATE execution_grants SET consumed_at = clock_timestamp()",
+            "UPDATE execution_grants SET expires_at = clock_timestamp()",
+            "UPDATE execution_grants SET fingerprint = repeat('0', 64)",
+        )
+    ),
     pytest.param(
         POLICY_ADMIN,
-        "SELECT count(*) FROM execution_grants",
-        id="policy_admin-select-execution_grants",
+        "INSERT INTO execution_grants (tenant_id, action_request_id, fingerprint, status, "
+        "expires_at) VALUES (:tenant_id, :request_id, repeat('0', 64), 'ISSUED', "
+        "clock_timestamp() + interval '1 minute')",
+        id="policy_admin-insert-execution_grants",
     ),
+    pytest.param(POLICY_ADMIN, _INSERT_REFUND, id="policy_admin-insert-refunds"),
+    pytest.param(POLICY_ADMIN, "UPDATE tenants SET name = 'x'", id="policy_admin-update-tenants"),
+    pytest.param(POLICY_ADMIN, "DELETE FROM tenants", id="policy_admin-delete-tenants"),
     pytest.param(POLICY_ADMIN, "SELECT count(*) FROM refunds", id="policy_admin-select-refunds"),
     # approvals (0007): nobody deletes; content columns are immutable for everyone; the
     # executor only reads; policy_admin may change status only; only the gateway inserts.

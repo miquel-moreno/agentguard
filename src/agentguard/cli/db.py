@@ -34,6 +34,7 @@ from pydantic import SecretStr
 from sqlalchemy import Connection
 from sqlalchemy.exc import SQLAlchemyError
 
+from agentguard.cli.startup import refuse_unsafe_test_hooks
 from agentguard.config import Settings
 from agentguard.db import build_admin_engine
 
@@ -138,6 +139,7 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     _parser().parse_args(argv)  # bootstrap-logins is the only command
     settings = Settings()
+    refuse_unsafe_test_hooks(settings)
     try:
         passwords = required_passwords(settings)
         engine = build_admin_engine(settings)

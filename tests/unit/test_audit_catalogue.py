@@ -25,9 +25,11 @@ from agentguard.domain.audit import (
     forbidden_keys,
 )
 from agentguard.domain.reconcile import Resolve, ResolveReason
+from agentguard.domain.revocation import RevocationReason, RevocationScope
 from agentguard.persistence import approvals as approvals_module
 from agentguard.persistence import grants as grants_module
 from agentguard.persistence import reconcile as reconcile_module
+from agentguard.persistence import revocation as revocation_module
 
 SRC = Path(agentguard.__file__).resolve().parent
 CATALOGUE_MODULE = SRC / "domain" / "audit.py"
@@ -94,6 +96,7 @@ def test_the_scan_finds_the_known_emitters() -> None:
         "persistence/approvals.py",
         "persistence/grants.py",
         "persistence/reconcile.py",
+        "persistence/revocation.py",
         "executor/service.py",
         "cli/keys.py",
     }
@@ -217,6 +220,7 @@ def test_state_changes_of_the_catalogue() -> None:
         "action.execution_refused": None,
         "api_credential.issued": None,
         "api_credential.revoked": None,
+        "policy.revoked": None,
     }
 
 
@@ -256,6 +260,38 @@ def test_reconciler_payload_shapes_are_catalogued() -> None:
         assert frozenset(payload) in spec.payload_shapes
         assert forbidden_keys(payload) == frozenset()
         assert ActorType(reconcile_module.ACTOR_TYPE) in spec.actor_types
+
+
+def test_revocation_events_are_catalogued() -> None:
+    request, version = uuid.uuid4(), uuid.uuid4()
+    revoked = CATALOGUE["action.revoked"]
+    assert ActorType(revocation_module.ACTOR_TYPE) is ActorType.OPERATOR_CLI
+    assert ActorType.OPERATOR_CLI in revoked.actor_types
+    assert ActorType.SERVICE in revoked.actor_types  # T2, T3, T4 unchanged
+    for scope in RevocationScope:
+        payload = revocation_module.action_payload(
+            request, RevocationReason.SECURITY_INCIDENT, scope
+        )
+        assert payload["revocation"] in {"policy", "action"}
+        assert frozenset(payload) in revoked.payload_shapes
+        assert forbidden_keys(payload) == frozenset()
+    assert frozenset({"request_id", "reason_code", "revocation"}) in revoked.payload_shapes
+    assert revoked.leads_to is ActionState.REVOKED
+
+    policy = CATALOGUE["policy.revoked"]
+    assert policy.actor_types == {ActorType.OPERATOR_CLI}
+    assert policy.request_scoped is False
+    assert policy.leads_to is None
+    payload = revocation_module.policy_payload(version, RevocationReason.POLICY_ERROR, 3)
+    assert payload == {
+        "policy_version_id": str(version),
+        "reason_code": "POLICY_ERROR",
+        "requests_revoked": 3,
+    }
+    assert policy.payload_shapes == (frozenset(payload),)
+    assert forbidden_keys(payload) == frozenset()
+    assert revocation_module.EVENT_POLICY_REVOKED == "policy.revoked"
+    assert revocation_module.EVENT_ACTION_REVOKED == "action.revoked"
 
 
 def test_reconciler_shapes_in_the_catalogue() -> None:

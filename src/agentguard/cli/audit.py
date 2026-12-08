@@ -32,6 +32,7 @@ from typing import Any
 from sqlalchemy import Connection, Engine, Row, text
 from sqlalchemy.exc import SQLAlchemyError
 
+from agentguard.cli.startup import refuse_unsafe_test_hooks
 from agentguard.config import Settings
 from agentguard.db import build_admin_engine
 from agentguard.domain.actions import ActionState
@@ -204,9 +205,11 @@ def run(engine: Engine, args: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None, *, engine: Engine | None = None) -> int:
     """`engine` replaces the admin engine (tests); argparse errors exit with 2."""
     args = parser().parse_args(argv)
+    settings = Settings()
+    refuse_unsafe_test_hooks(settings)
     if engine is not None:
         return run(engine, args)
-    admin = build_admin_engine(Settings())
+    admin = build_admin_engine(settings)
     try:
         return run(admin, args)
     finally:

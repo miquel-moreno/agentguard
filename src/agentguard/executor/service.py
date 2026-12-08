@@ -50,6 +50,7 @@ from agentguard.domain.execution import (
     decide_execution,
 )
 from agentguard.persistence.locks import lock_policy_shared
+from agentguard.testing.hooks import T4_AFTER_LOCKS, T4_BEFORE_COMMIT, pause_point
 
 ACTOR_TYPE = "service"
 ACTOR_ID = "executor"
@@ -195,6 +196,7 @@ def _lock_and_read(connection: Connection, grant_id: uuid.UUID) -> _Locked | Non
                 total_minor=int(order_row.total_minor),
                 refunded_minor=int(order_row.refunded_minor),
             )
+    pause_point(T4_AFTER_LOCKS)
 
     grant_row = connection.execute(_CHECK_GRANT, {"grant_id": grant_id}).one()
     grant = LockedGrant(
@@ -316,7 +318,16 @@ def _apply_refund(
 
 
 def execute_grant(connection: Connection, grant_id: uuid.UUID) -> ExecutionOutcome:
-    """Run T4 for `grant_id` on `connection`; the caller owns and commits the transaction."""
+    """Run T4 for `grant_id` on `connection`; the caller owns and commits the transaction.
+
+    `t4.before_commit` is reached after every write, with every lock still held.
+    """
+    outcome = _execute_grant(connection, grant_id)
+    pause_point(T4_BEFORE_COMMIT)
+    return outcome
+
+
+def _execute_grant(connection: Connection, grant_id: uuid.UUID) -> ExecutionOutcome:
     locked = _lock_and_read(connection, grant_id)
     if locked is None:
         return ExecutionOutcome(grant_id, None, None, ReasonCode.GRANT_NOT_USABLE, decided=False)

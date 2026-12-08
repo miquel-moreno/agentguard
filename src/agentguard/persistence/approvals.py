@@ -50,6 +50,7 @@ from agentguard.domain.approvals import (
 from agentguard.domain.canonical import JsonValue, canonical_text
 from agentguard.persistence.actions import StoredAction
 from agentguard.persistence.locks import lock_policy_shared
+from agentguard.testing.hooks import T2_AFTER_LOCKS, pause_point
 
 REVIEWER_ACTOR_TYPE = "reviewer"
 SERVICE_ACTOR = ("service", "gateway")
@@ -310,6 +311,7 @@ def review_approval(
     ).one()
     keys = {"tenant_id": tenant_id, "approval_id": approval_id}
     connection.execute(_LOCK_APPROVAL, keys).one()
+    pause_point(T2_AFTER_LOCKS)
 
     approval_row = connection.execute(_CHECK_APPROVAL, keys).one()
     permitted = bool(

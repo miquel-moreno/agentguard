@@ -35,7 +35,7 @@ from sqlalchemy import Engine
 
 from agentguard.api.correlation import CorrelationIdMiddleware
 from agentguard.api.problems import ProblemError, install_problem_handlers
-from agentguard.config import Settings, require_executor_token
+from agentguard.config import Settings, refuse_test_hooks_outside_test, require_executor_token
 from agentguard.correlation import get_logger
 from agentguard.db import build_engine
 from agentguard.domain.strict_json import StrictJsonError, parse_strict_json
@@ -131,6 +131,7 @@ def execute(
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     resolved = settings if settings is not None else Settings()
+    refuse_test_hooks_outside_test(resolved)  # pause points only ever in AGENTGUARD_ENV=test
     token = require_executor_token(resolved)  # refuse to start without a usable token
     engine = build_engine(resolved)
 

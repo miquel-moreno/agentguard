@@ -17,15 +17,17 @@ from agentguard.auth.principal import Principal, PrincipalType
 from agentguard.domain.canonical import sha256_hex
 from agentguard.domain.evaluator import Decision, Facts
 from agentguard.domain.tools import ToolCall, validate_tool_call
-from agentguard.persistence import orders, policies
+from agentguard.persistence import locks, orders, policies
 from agentguard.persistence.facts import gather_facts
 from agentguard.persistence.policies import (
     PolicyUnavailable,
     PublishedPolicy,
     decide,
+    load_locked_policy,
     load_published_policy,
 )
 from agentguard.seed import DEMO_POLICY_DOCUMENT
+from agentguard.testing import hooks
 
 TENANT = uuid.UUID("00000000-0000-4000-8000-00000000000a")
 AGENT = Principal(TENANT, "acme", PrincipalType.AGENT, uuid.uuid4(), "support-bot")
@@ -45,12 +47,26 @@ class FakeResult:
     def one_or_none(self) -> object | None:
         return self._row
 
+    def scalar_one_or_none(self) -> object | None:
+        return self._row
+
 
 class FakeConnection:
-    """Answers the policy query with `policy_row` and order queries from two id sets."""
+    """Answers the policy query with `policy_row` (or, given `reselected`, that row on
+    the second selection), the status read under the lock from `statuses` (default
+    always `published`), and order queries from two id sets. Records the locks."""
 
-    def __init__(self, policy_row: object | None = None) -> None:
-        self.policy_row = policy_row
+    def __init__(
+        self,
+        policy_row: object | None = None,
+        *,
+        statuses: tuple[str, ...] = (),
+        reselected: object | None = None,
+    ) -> None:
+        self.policy_rows = [policy_row, reselected]
+        self.selections = 0
+        self.statuses = list(statuses)
+        self.locked: list[int] = []
         self.scoped = {IN_SCOPE_ORDER}
         self.in_tenant = {IN_SCOPE_ORDER, UNSCOPED_ORDER}
         self.statements: list[object] = []
@@ -59,8 +75,16 @@ class FakeConnection:
         self.statements.append(statement)
         if statement is policies._SELECT_PUBLISHED_POLICY:
             assert params == {"tenant_id": TENANT}
-            return FakeResult(self.policy_row)
+            row = self.policy_rows[min(self.selections, 1)]
+            self.selections += 1
+            return FakeResult(row)
+        if statement is locks._LOCK_SHARED:
+            assert params["namespace"] == locks.POLICY_LOCK_NAMESPACE
+            self.locked.append(params["key"])
+            return FakeResult(None)
         assert params["tenant_id"] == TENANT
+        if statement is policies._POLICY_STATUS:
+            return FakeResult(self.statuses.pop(0) if self.statuses else "published")
         if statement is orders._SELECT_ORDER_FOR_AGENT:
             visible = self.scoped
         elif statement is orders._SELECT_ORDER_FOR_TENANT:
@@ -85,13 +109,15 @@ class FakeConnection:
         return cast(Connection, self)
 
 
-def policy_row(document_text: str, sha256: str) -> SimpleNamespace:
-    return SimpleNamespace(id=VERSION_ID, document_text=document_text, sha256=sha256)
+def policy_row(
+    document_text: str, sha256: str, version_id: uuid.UUID = VERSION_ID
+) -> SimpleNamespace:
+    return SimpleNamespace(id=version_id, document_text=document_text, sha256=sha256)
 
 
-def demo_row() -> SimpleNamespace:
+def demo_row(version_id: uuid.UUID = VERSION_ID) -> SimpleNamespace:
     # Key order and whitespace differ from canonical form, as JSONB text output does.
-    return policy_row(json.dumps(DEMO_POLICY_DOCUMENT, indent=1), DEMO_SHA)
+    return policy_row(json.dumps(DEMO_POLICY_DOCUMENT, indent=1), DEMO_SHA, version_id)
 
 
 def refund(order_id: uuid.UUID, amount: int = 4_999) -> ToolCall:
@@ -221,3 +247,62 @@ def test_decide_with_tampered_policy_denies_even_a_small_refund() -> None:
     row = policy_row(json.dumps(DEMO_POLICY_DOCUMENT), "0" * 64)
     decision = decide(FakeConnection(row).as_connection(), AGENT, refund(IN_SCOPE_ORDER, 1))
     assert decision == Decision("deny", "POLICY_INTEGRITY_ERROR", None, VERSION_ID, None)
+
+
+# --- T1 holds the shared policy lock (TASK-012) -------------------------------------------
+
+OTHER_VERSION = uuid.UUID("00000000-0000-4000-8000-0000000000b2")
+
+
+def test_t1_locks_the_selected_version_then_rereads_its_status() -> None:
+    connection = FakeConnection(demo_row())
+    decision = decide(connection.as_connection(), AGENT, refund(IN_SCOPE_ORDER))
+    assert decision.policy_version_id == VERSION_ID
+    assert connection.locked == [locks.policy_lock_key(VERSION_ID)]
+    # Order: select -> shared lock -> status under the lock -> facts.
+    assert connection.statements[:3] == [
+        policies._SELECT_PUBLISHED_POLICY,
+        locks._LOCK_SHARED,
+        policies._POLICY_STATUS,
+    ]
+
+
+def test_t1_reselects_once_when_the_version_was_revoked_meanwhile() -> None:
+    connection = FakeConnection(
+        demo_row(), statuses=("revoked", "published"), reselected=demo_row(OTHER_VERSION)
+    )
+    decision = decide(connection.as_connection(), AGENT, refund(IN_SCOPE_ORDER))
+    assert (decision.effect, decision.policy_version_id) == ("allow", OTHER_VERSION)
+    assert connection.selections == 2
+    assert connection.locked == [
+        locks.policy_lock_key(VERSION_ID),
+        locks.policy_lock_key(OTHER_VERSION),
+    ]
+
+
+def test_t1_fails_closed_when_no_version_is_published_after_the_revocation() -> None:
+    connection = FakeConnection(demo_row(), statuses=("revoked",), reselected=None)
+    decision = decide(connection.as_connection(), AGENT, refund(IN_SCOPE_ORDER))
+    assert decision == Decision("deny", "NO_POLICY", None, None, None)
+    assert connection.selections == 2
+    assert orders._SELECT_ORDER_FOR_AGENT not in connection.statements
+
+
+def test_t1_selects_at_most_twice_then_fails_closed() -> None:
+    connection = FakeConnection(
+        demo_row(), statuses=("revoked", "revoked"), reselected=demo_row(OTHER_VERSION)
+    )
+    loaded = load_locked_policy(connection.as_connection(), TENANT)
+    assert loaded == PolicyUnavailable("NO_POLICY", None, None)
+    assert connection.selections == 2
+    assert len(connection.locked) == 2
+
+
+def test_t1_reaches_its_pause_point_after_the_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENTGUARD_ENV", "test")
+    monkeypatch.setenv("AGENTGUARD_TEST_HOOKS", "1")
+    connection = FakeConnection(demo_row())
+    seen: list[int] = []
+    with hooks.installed({hooks.T1_AFTER_POLICY_LOCK: lambda: seen.append(len(connection.locked))}):
+        decide(connection.as_connection(), AGENT, refund(IN_SCOPE_ORDER))
+    assert seen == [1]  # reached once, with the lock already taken

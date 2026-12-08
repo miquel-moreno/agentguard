@@ -47,6 +47,7 @@ from agentguard.domain.approvals import (
 )
 from agentguard.domain.canonical import JsonValue, canonical_text
 from agentguard.persistence.locks import lock_policy_shared
+from agentguard.testing.hooks import T3_AFTER_LOCKS, pause_point
 
 GRANT_TTL_SECONDS = int(GRANT_TTL.total_seconds())
 
@@ -178,10 +179,12 @@ def issue_grant(
         lock_policy_shared(connection, policy_version_id)
     row = connection.execute(_LOCK_REQUEST, keys).one()
     state = ActionState(row.state)
+    needs_approval = state is ActionState.AUTHORIZED and row.effect == "require_approval"
+    approval = _locked_approval(connection, keys) if needs_approval else None
+    pause_point(T3_AFTER_LOCKS)
     if state is not ActionState.AUTHORIZED:  # nothing else to read
         return GrantRefused(state, REASON_NOT_AUTHORIZED)
 
-    approval = _locked_approval(connection, keys) if row.effect == "require_approval" else None
     now = connection.execute(_CLOCK).scalar_one()
     policy_status: str | None = None
     if policy_version_id is not None:

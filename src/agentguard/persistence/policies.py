@@ -11,6 +11,10 @@ Every failure to obtain a trustworthy, valid policy is a deny (T12, fail closed)
 
 Database errors are not turned into decisions: they propagate, no decision exists, and
 the caller (T-007) answers 503 without any effect.
+
+Since TASK-012, `decide` (T1) holds the version's shared advisory lock from the
+selection to the end of T1 (`load_locked_policy`), like T2-T4, so a request can never
+be committed on a version after the revocation's sweep of that version.
 """
 
 import uuid
@@ -26,6 +30,8 @@ from agentguard.domain.policy import PolicyDocument, PolicyInvalidError, parse_p
 from agentguard.domain.strict_json import StrictJsonError, parse_strict_json
 from agentguard.domain.tools import ToolCall
 from agentguard.persistence.facts import gather_facts
+from agentguard.persistence.locks import lock_policy_shared
+from agentguard.testing.hooks import T1_AFTER_POLICY_LOCK, pause_point
 
 MAX_POLICY_DOCUMENT_BYTES = 256 * 1024
 
@@ -36,6 +42,14 @@ _SELECT_PUBLISHED_POLICY = text(
     "FROM policy_versions "
     "WHERE tenant_id = :tenant_id AND status = 'published'"
 )
+
+_POLICY_STATUS = text(
+    "SELECT status FROM policy_versions WHERE tenant_id = :tenant_id AND id = :policy_version_id"
+)
+
+# T1 selects the published version at most this often (the second time only after a
+# revocation committed between the selection and the lock).
+_SELECTIONS = 2
 
 PolicyFailureCode = Literal["NO_POLICY", "POLICY_INVALID", "POLICY_INTEGRITY_ERROR"]
 
@@ -57,13 +71,16 @@ class PolicyUnavailable:
         return deny(self.reason_code, self.policy_version_id, self.policy_sha256)
 
 
+_NO_POLICY = PolicyUnavailable("NO_POLICY", None, None)
+
+
 def load_published_policy(
     connection: Connection, tenant_id: uuid.UUID
 ) -> PublishedPolicy | PolicyUnavailable:
     """Load and verify the tenant's published policy; never returns an unverified one."""
     row = connection.execute(_SELECT_PUBLISHED_POLICY, {"tenant_id": tenant_id}).one_or_none()
     if row is None:
-        return PolicyUnavailable("NO_POLICY", None, None)
+        return _NO_POLICY
     version_id: uuid.UUID = row.id
     stored_sha256 = str(row.sha256)
     document_text = str(row.document_text)
@@ -88,9 +105,49 @@ def load_published_policy(
     return PublishedPolicy(document, PolicyMeta(version_id, stored_sha256))
 
 
+def _version_id(loaded: PublishedPolicy | PolicyUnavailable) -> uuid.UUID | None:
+    if isinstance(loaded, PublishedPolicy):
+        return loaded.meta.policy_version_id
+    return loaded.policy_version_id
+
+
+def load_locked_policy(
+    connection: Connection, tenant_id: uuid.UUID
+) -> PublishedPolicy | PolicyUnavailable:
+    """The published policy, with its shared advisory lock held until the transaction ends.
+
+    T1's part of ADR-002 item 4 (TASK-012): select the published version, take its
+    shared lock (revocation takes the exclusive one), then re-read its status under the
+    lock. Still `published` -> the version cannot be revoked before this transaction
+    ends, so a request decided under it is either committed before the revocation's
+    sweep (which then revokes it) or never. No longer `published` (a revocation
+    committed in between) -> select once more; if that version is not published either,
+    or none is, the existing fail-closed decision: NO_POLICY (deny).
+    """
+    loaded = load_published_policy(connection, tenant_id)
+    for attempt in range(_SELECTIONS):
+        version_id = _version_id(loaded)
+        if version_id is None:  # NO_POLICY: nothing to lock
+            return loaded
+        lock_policy_shared(connection, version_id)
+        pause_point(T1_AFTER_POLICY_LOCK)
+        status = connection.execute(
+            _POLICY_STATUS, {"tenant_id": tenant_id, "policy_version_id": version_id}
+        ).scalar_one_or_none()
+        if status == "published":
+            return loaded
+        if attempt + 1 < _SELECTIONS:
+            loaded = load_published_policy(connection, tenant_id)
+    return _NO_POLICY
+
+
 def decide(connection: Connection, principal: Principal, call: ToolCall) -> Decision:
-    """Decide `call` for `principal` under its tenant's published policy (fail closed)."""
-    loaded = load_published_policy(connection, principal.tenant_id)
+    """Decide `call` for `principal` under its tenant's published policy (fail closed).
+
+    The policy version's shared lock is held from here until the caller's transaction
+    (T1) ends (`load_locked_policy`).
+    """
+    loaded = load_locked_policy(connection, principal.tenant_id)
     if isinstance(loaded, PolicyUnavailable):
         return loaded.decision()
     facts = gather_facts(connection, principal, call)
