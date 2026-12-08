@@ -26,10 +26,10 @@ flowchart LR
 
 | Component | Responsibility | Credentials it holds |
 |---|---|---|
-| gateway (FastAPI) | AuthN, tenant resolution, schema validation, policy decision, approvals, grant issuance, audit, reconciliation | `gateway_app` DB role, service token to call the executor |
-| executor | Performs the effect in one transaction after independently re-checking the authorization and business state | `executor_app` DB role |
+| gateway (FastAPI) | AuthN, tenant resolution, schema validation, policy decision, approvals, grant issuance, audit, reconciliation | `agentguard_gateway` DB role, service token to call the executor |
+| executor | Performs the effect in one transaction after independently re-checking the authorization and business state | `agentguard_executor` DB role |
 | PostgreSQL | Source of truth; enforces immutability, uniqueness and role privileges | — |
-| operator CLI | Minimal admin actions (policy/action revocation) in v0.1 | `policy_admin` DB role |
+| operator CLI | Minimal admin actions in v0.1: API key issue/revoke (`agentguard.cli.keys`), policy/action revocation | `agentguard_policy_admin` DB role for policy actions; key issue/revoke uses the migration owner's connection until login users exist (T-007) |
 
 The gateway and executor share one codebase and image (modular monolith) but run as separate processes with separate credentials. The executor is reachable only on the internal Compose network and publishes no port.
 
@@ -38,6 +38,7 @@ The gateway and executor share one codebase and image (modular monolith) but run
 src/agentguard/
   api/          HTTP routers (agent, reviewer, health)
   domain/       pure logic: canonicalisation, fingerprints, policy evaluator, state machine
+  auth/         API key format, hashing, FastAPI authentication dependencies
   persistence/  SQLAlchemy models, repositories, transactions
   executor/     executor service entrypoint and refund handler
   cli/          operator commands
@@ -65,19 +66,23 @@ UNKNOWN → SUCCEEDED | FAILED | EXPIRED        (reconciliation only)
 `FAILED` means a confirmed business rejection (for example insufficient refundable balance). Transitions are conditional updates and are also enforced by a database trigger.
 
 ## Data model (initial)
-`tenants`, `agent_principals`, `reviewer_principals`, `agent_subject_scopes`, `tool_definitions`, `policy_versions`, `action_requests`, `decisions`, `approvals`, `execution_grants`, `audit_events`, `orders`, `refunds`.
+`tenants`, `agent_principals`, `reviewer_principals`, `api_credentials`, `agent_subject_scopes`, `tool_definitions`, `policy_versions`, `action_requests`, `decisions`, `approvals`, `execution_grants`, `audit_events`, `orders`, `refunds`.
+
+`api_credentials` (0004) holds one row per issued API key: `key_prefix` (unique, public lookup handle) and `key_hash` = SHA-256 of the full key (`ag_<prefix>_<secret>`, 256-bit random secret). The plaintext key is shown once at issuance and never stored. Exactly one of `agent_id` / `reviewer_id` is set, matching `principal_type`, through composite `(tenant_id, …)` foreign keys. `revoked_at` disables the key. Requests authenticate with `Authorization: Bearer <key>`; the principal and tenant come only from the matching credential row, and every authentication failure returns the same 401 body.
 
 Key constraints: unique `(tenant_id, principal_id, idempotency_key)`; unique `refunds.action_request_id`; unique `execution_grants.action_request_id`; `CHECK (refunded_minor <= total_minor)`; composite foreign keys carry `tenant_id`.
 
 ## Database roles
+The application roles are `NOLOGIN` group roles created by migration 0003 (grants on `api_credentials` added by 0004). Login users that inherit from them come in T-007; until then the services connect with the development superuser.
+
 | Role | Can | Cannot |
 |---|---|---|
 | `migrator` | DDL (migrations only) | Used by any running service |
-| `gateway_app` | Read identity/tools/policies/orders; insert requests, decisions, approvals, grants, audit; update only state/status columns | Update orders, insert refunds, update or delete audit events, update policy status |
-| `executor_app` | Read requests, approvals, grants, policies, orders; update grant status, request state, `orders.refunded_minor`; insert refunds and audit | Change policies or approvals |
-| `policy_admin` | Update `policy_versions.status`; insert audit | Anything effectful |
+| `agentguard_gateway` | Read identity/tools/policies/orders and `api_credentials` (SELECT only); insert requests, decisions, approvals, grants, audit; update only state/status columns | Update orders, insert refunds, write `api_credentials`, update or delete audit events, update policy status |
+| `agentguard_executor` | Read requests, approvals, grants, policies, orders; update grant status, request state, `orders.refunded_minor`; insert refunds and audit | Change policies or approvals; read `api_credentials` |
+| `agentguard_policy_admin` | Update `policy_versions.status`; insert audit | Anything effectful; read `api_credentials` |
 
-Immutable request content (arguments, fingerprint, policy version) is protected by column-level privileges.
+Grants not yet in place for tables that arrive later (requests, decisions, approvals, grants) are added by the migration that creates each table. Immutable request content (arguments, fingerprint, policy version) is protected by column-level privileges.
 
 ## Guarantees and non-guarantees
 - At most one application of the local transactional effect per authorization; exactly one if the executor transaction commits.

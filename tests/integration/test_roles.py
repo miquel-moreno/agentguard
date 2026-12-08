@@ -1,4 +1,4 @@
-"""Integration: application roles and least-privilege grants (0003_app_roles).
+"""Integration: application roles and least-privilege grants (0003_app_roles, 0004).
 
 Every behavioural check runs as the superuser with `SET LOCAL ROLE <app role>` inside a
 transaction that is rolled back afterwards. Owner-run only.
@@ -26,6 +26,7 @@ ACME_ORDER = seed_id("acme/order-1")
 PARAMS = {"tenant_id": ACME, "order_id": ACME_ORDER}
 
 # The complete expected privilege set: anything extra or missing fails the test.
+# CORE_TABLES includes api_credentials, on which the gateway's SELECT is the only grant.
 _EXPECTED_TABLE_GRANTS = (
     {(t, GATEWAY, "SELECT") for t in CORE_TABLES}
     | {
@@ -89,6 +90,20 @@ def test_public_has_no_privileges_on_core_tables(db: Connection) -> None:
     assert rows == []
 
 
+def test_api_credentials_grants_only_gateway_select(db: Connection) -> None:
+    # Every grantee except the owner, including PUBLIC (grantee 0) and non-app roles.
+    rows = db.execute(
+        text(
+            "SELECT COALESCE(r.rolname, 'PUBLIC'), a.privilege_type "
+            "FROM pg_catalog.pg_class c "
+            "CROSS JOIN LATERAL aclexplode(c.relacl) a "
+            "LEFT JOIN pg_catalog.pg_roles r ON r.oid = a.grantee "
+            "WHERE c.oid = 'public.api_credentials'::regclass AND a.grantee <> c.relowner"
+        )
+    ).all()
+    assert {(r[0], r[1]) for r in rows} == {(GATEWAY, "SELECT")}
+
+
 def test_app_roles_exist_without_login_or_elevated_attributes(db: Connection) -> None:
     rows = db.execute(
         text(
@@ -114,6 +129,11 @@ _UPDATE_REFUNDED = "UPDATE orders SET refunded_minor = refunded_minor + 100 WHER
 _REVOKE_POLICY = (
     "UPDATE policy_versions SET status = 'revoked', revoked_at = clock_timestamp() "
     "WHERE tenant_id = :tenant_id AND status = 'published'"
+)
+# Privilege checks run before constraint checks, so placeholder values suffice.
+_INSERT_CREDENTIAL = (
+    "INSERT INTO api_credentials (tenant_id, principal_type, agent_id, key_prefix, key_hash) "
+    "VALUES (:tenant_id, 'agent', gen_random_uuid(), 'privtest0000', repeat('0', 64))"
 )
 
 # (role, statement) pairs that must succeed and affect exactly one row.
@@ -165,6 +185,28 @@ _DENIED = [
     ),
     pytest.param(POLICY_ADMIN, _UPDATE_REFUNDED, id="policy_admin-update-orders"),
     pytest.param(POLICY_ADMIN, "SELECT count(*) FROM orders", id="policy_admin-select-orders"),
+    # api_credentials (0004): the gateway only reads; nobody else touches it.
+    pytest.param(GATEWAY, _INSERT_CREDENTIAL, id="gateway-insert-api_credentials"),
+    pytest.param(
+        GATEWAY,
+        "UPDATE api_credentials SET revoked_at = clock_timestamp()",
+        id="gateway-update-api_credentials",
+    ),
+    pytest.param(GATEWAY, "DELETE FROM api_credentials", id="gateway-delete-api_credentials"),
+    pytest.param(
+        EXECUTOR, "SELECT count(*) FROM api_credentials", id="executor-select-api_credentials"
+    ),
+    pytest.param(EXECUTOR, _INSERT_CREDENTIAL, id="executor-insert-api_credentials"),
+    pytest.param(
+        POLICY_ADMIN,
+        "SELECT count(*) FROM api_credentials",
+        id="policy_admin-select-api_credentials",
+    ),
+    pytest.param(
+        POLICY_ADMIN,
+        "UPDATE api_credentials SET revoked_at = clock_timestamp()",
+        id="policy_admin-update-api_credentials",
+    ),
 ]
 
 

@@ -1,5 +1,6 @@
 """Database engine construction and the readiness probe dependency."""
 
+import logging
 from typing import Protocol
 
 from fastapi import Request
@@ -7,11 +8,21 @@ from sqlalchemy import Engine, create_engine, text
 
 from agentguard.config import Settings
 
+ENGINE_LOGGING_NAME = "agentguard"
+ENGINE_LOGGER = f"sqlalchemy.engine.Engine.{ENGINE_LOGGING_NAME}"
+
 
 def build_engine(settings: Settings) -> Engine:
+    # Credential rows carry key hashes and the key CLI binds one as a parameter (T14).
+    # hide_parameters keeps bound values out of SQL logs and DBAPI error messages, and
+    # this engine's logger is capped at WARNING because SQLAlchemy logs result rows at
+    # DEBUG whenever the effective level allows it, e.g. under a global DEBUG config.
+    logging.getLogger(ENGINE_LOGGER).setLevel(logging.WARNING)
     return create_engine(
         settings.database_url,
         pool_pre_ping=True,
+        hide_parameters=True,
+        logging_name=ENGINE_LOGGING_NAME,
         connect_args={"connect_timeout": settings.db_connect_timeout_seconds},
     )
 

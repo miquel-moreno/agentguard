@@ -26,6 +26,7 @@ EXECUTOR = "agentguard_executor"
 POLICY_ADMIN = "agentguard_policy_admin"
 APP_ROLES = (GATEWAY, EXECUTOR, POLICY_ADMIN)
 
+# Every application table at head: the 0002 core schema plus api_credentials (0004).
 CORE_TABLES = (
     "tenants",
     "customers",
@@ -38,6 +39,7 @@ CORE_TABLES = (
     "orders",
     "refunds",
     "audit_events",
+    "api_credentials",
 )
 
 # SQLSTATEs asserted by the tests.

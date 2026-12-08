@@ -5,7 +5,8 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from agentguard.api import health
+from agentguard.api import health, whoami
+from agentguard.api.problems import install_problem_handlers
 from agentguard.config import Settings
 from agentguard.db import build_engine
 
@@ -22,5 +23,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="AgentGuard", debug=resolved.debug, lifespan=lifespan)
     app.state.settings = resolved
     app.state.engine = engine
+    install_problem_handlers(app)
     app.include_router(health.router)
+    app.include_router(whoami.router)
     return app
