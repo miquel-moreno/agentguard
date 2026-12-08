@@ -1,0 +1,195 @@
+"""Integration: application roles and least-privilege grants (0003_app_roles).
+
+Every behavioural check runs as the superuser with `SET LOCAL ROLE <app role>` inside a
+transaction that is rolled back afterwards. Owner-run only.
+"""
+
+import pytest
+from sqlalchemy import Connection, func, select, table, text
+
+from agentguard.seed import seed_id
+from tests.integration.dbutil import (
+    APP_ROLES,
+    CORE_TABLES,
+    EXECUTOR,
+    GATEWAY,
+    INSUFFICIENT_PRIVILEGE,
+    POLICY_ADMIN,
+    expect_sqlstate,
+    set_local_role,
+)
+
+pytestmark = pytest.mark.integration
+
+ACME = seed_id("acme/tenant")
+ACME_ORDER = seed_id("acme/order-1")
+PARAMS = {"tenant_id": ACME, "order_id": ACME_ORDER}
+
+# The complete expected privilege set: anything extra or missing fails the test.
+_EXPECTED_TABLE_GRANTS = (
+    {(t, GATEWAY, "SELECT") for t in CORE_TABLES}
+    | {
+        ("audit_events", GATEWAY, "INSERT"),
+        ("orders", EXECUTOR, "SELECT"),
+        ("policy_versions", EXECUTOR, "SELECT"),
+        ("customers", EXECUTOR, "SELECT"),
+        ("refunds", EXECUTOR, "INSERT"),
+        ("audit_events", EXECUTOR, "INSERT"),
+        ("policy_versions", POLICY_ADMIN, "SELECT"),
+        ("audit_events", POLICY_ADMIN, "INSERT"),
+    }
+    | {("audit_events_id_seq", role, "USAGE") for role in APP_ROLES}
+)
+_EXPECTED_COLUMN_GRANTS = {
+    ("orders", "refunded_minor", EXECUTOR, "UPDATE"),
+    ("policy_versions", "status", POLICY_ADMIN, "UPDATE"),
+    ("policy_versions", "revoked_at", POLICY_ADMIN, "UPDATE"),
+}
+
+
+def test_table_and_sequence_grants_are_exactly_as_specified(db: Connection) -> None:
+    rows = db.execute(
+        text(
+            "SELECT c.relname, r.rolname, a.privilege_type "
+            "FROM pg_catalog.pg_class c "
+            "CROSS JOIN LATERAL aclexplode(c.relacl) a "
+            "JOIN pg_catalog.pg_roles r ON r.oid = a.grantee "
+            "WHERE c.relnamespace = 'public'::regnamespace AND r.rolname = ANY(:roles)"
+        ),
+        {"roles": list(APP_ROLES)},
+    ).all()
+    assert {(r[0], r[1], r[2]) for r in rows} == _EXPECTED_TABLE_GRANTS
+
+
+def test_column_grants_are_exactly_as_specified(db: Connection) -> None:
+    rows = db.execute(
+        text(
+            "SELECT c.relname, att.attname, r.rolname, a.privilege_type "
+            "FROM pg_catalog.pg_attribute att "
+            "JOIN pg_catalog.pg_class c ON c.oid = att.attrelid "
+            "CROSS JOIN LATERAL aclexplode(att.attacl) a "
+            "JOIN pg_catalog.pg_roles r ON r.oid = a.grantee "
+            "WHERE c.relnamespace = 'public'::regnamespace AND r.rolname = ANY(:roles)"
+        ),
+        {"roles": list(APP_ROLES)},
+    ).all()
+    assert {(r[0], r[1], r[2], r[3]) for r in rows} == _EXPECTED_COLUMN_GRANTS
+
+
+def test_public_has_no_privileges_on_core_tables(db: Connection) -> None:
+    rows = db.execute(
+        text(
+            "SELECT c.relname FROM pg_catalog.pg_class c "
+            "CROSS JOIN LATERAL aclexplode(c.relacl) a "
+            "WHERE a.grantee = 0 AND c.relnamespace = 'public'::regnamespace "
+            "AND c.relname = ANY(:tables)"
+        ),
+        {"tables": [*CORE_TABLES, "audit_events_id_seq"]},
+    ).all()
+    assert rows == []
+
+
+def test_app_roles_exist_without_login_or_elevated_attributes(db: Connection) -> None:
+    rows = db.execute(
+        text(
+            "SELECT rolname, rolcanlogin, rolsuper, rolcreaterole, rolcreatedb, rolbypassrls "
+            "FROM pg_catalog.pg_roles WHERE rolname = ANY(:roles)"
+        ),
+        {"roles": list(APP_ROLES)},
+    ).all()
+    assert {r[0] for r in rows} == set(APP_ROLES)
+    for row in rows:
+        assert tuple(row[1:]) == (False, False, False, False, False), row[0]
+
+
+_INSERT_AUDIT = (
+    "INSERT INTO audit_events (tenant_id, actor_type, actor_id, event_type, payload) "
+    "VALUES (:tenant_id, 'test', 'privilege-test', 'test.event', CAST('{}' AS jsonb))"
+)
+_INSERT_REFUND = (
+    "INSERT INTO refunds (tenant_id, order_id, amount_minor, currency, action_request_id) "
+    "VALUES (:tenant_id, :order_id, 100, 'EUR', gen_random_uuid())"
+)
+_UPDATE_REFUNDED = "UPDATE orders SET refunded_minor = refunded_minor + 100 WHERE id = :order_id"
+_REVOKE_POLICY = (
+    "UPDATE policy_versions SET status = 'revoked', revoked_at = clock_timestamp() "
+    "WHERE tenant_id = :tenant_id AND status = 'published'"
+)
+
+# (role, statement) pairs that must succeed and affect exactly one row.
+_ALLOWED = [
+    pytest.param(GATEWAY, _INSERT_AUDIT, id="gateway-insert-audit"),
+    pytest.param(EXECUTOR, _UPDATE_REFUNDED, id="executor-update-refunded_minor"),
+    pytest.param(EXECUTOR, _INSERT_REFUND, id="executor-insert-refund"),
+    pytest.param(EXECUTOR, _INSERT_AUDIT, id="executor-insert-audit"),
+    pytest.param(POLICY_ADMIN, _REVOKE_POLICY, id="policy_admin-update-status"),
+    pytest.param(POLICY_ADMIN, _INSERT_AUDIT, id="policy_admin-insert-audit"),
+]
+
+# (role, statement) pairs that must fail with insufficient_privilege.
+_DENIED = [
+    pytest.param(GATEWAY, _UPDATE_REFUNDED, id="gateway-update-orders"),
+    pytest.param(GATEWAY, "UPDATE orders SET total_minor = 1", id="gateway-update-orders-total"),
+    pytest.param(GATEWAY, _INSERT_REFUND, id="gateway-insert-refunds"),
+    pytest.param(
+        GATEWAY, "UPDATE audit_events SET event_type = 'tampered'", id="gateway-update-audit"
+    ),
+    pytest.param(GATEWAY, "DELETE FROM audit_events", id="gateway-delete-audit"),
+    pytest.param(GATEWAY, _REVOKE_POLICY, id="gateway-update-policy"),
+    pytest.param(
+        EXECUTOR,
+        "UPDATE orders SET total_minor = total_minor + 1 WHERE id = :order_id",
+        id="executor-update-orders-total",
+    ),
+    pytest.param(EXECUTOR, _REVOKE_POLICY, id="executor-update-policy"),
+    pytest.param(EXECUTOR, "DELETE FROM refunds", id="executor-delete-refunds"),
+    pytest.param(
+        EXECUTOR, "UPDATE audit_events SET event_type = 'tampered'", id="executor-update-audit"
+    ),
+    pytest.param(EXECUTOR, "SELECT count(*) FROM audit_events", id="executor-select-audit"),
+    pytest.param(
+        POLICY_ADMIN,
+        "UPDATE policy_versions SET document = CAST('{}' AS jsonb) WHERE tenant_id = :tenant_id",
+        id="policy_admin-update-document",
+    ),
+    pytest.param(
+        POLICY_ADMIN,
+        "UPDATE policy_versions SET sha256 = repeat('0', 64) WHERE tenant_id = :tenant_id",
+        id="policy_admin-update-sha256",
+    ),
+    pytest.param(
+        POLICY_ADMIN,
+        "INSERT INTO policy_versions (tenant_id, version, document, sha256) "
+        "VALUES (:tenant_id, 9, CAST('{}' AS jsonb), repeat('0', 64))",
+        id="policy_admin-insert-policy",
+    ),
+    pytest.param(POLICY_ADMIN, _UPDATE_REFUNDED, id="policy_admin-update-orders"),
+    pytest.param(POLICY_ADMIN, "SELECT count(*) FROM orders", id="policy_admin-select-orders"),
+]
+
+
+@pytest.mark.parametrize(("role", "sql"), _ALLOWED)
+def test_allowed_statement_succeeds(db: Connection, role: str, sql: str) -> None:
+    set_local_role(db, role)
+
+    result = db.execute(text(sql), PARAMS)
+
+    assert result.rowcount == 1
+
+
+@pytest.mark.parametrize(("role", "sql"), _DENIED)
+def test_denied_statement_fails_with_insufficient_privilege(
+    db: Connection, role: str, sql: str
+) -> None:
+    set_local_role(db, role)
+
+    expect_sqlstate(db, sql, PARAMS, INSUFFICIENT_PRIVILEGE)
+
+
+@pytest.mark.parametrize("table_name", CORE_TABLES)
+def test_gateway_can_select_every_core_table(db: Connection, table_name: str) -> None:
+    set_local_role(db, GATEWAY)
+
+    count = db.execute(select(func.count()).select_from(table(table_name))).scalar_one()
+
+    assert count >= 0
