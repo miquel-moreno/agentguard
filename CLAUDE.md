@@ -10,10 +10,26 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
 
 ## Owner-run only (Docker via sudo; agents never run these)
 - `make verify-integration`, `make up`, `make down` (all `sudo docker compose …`).
+- Operator CLIs run in the one-shot `migrate` container (admin URL):
+  `sudo docker compose run --rm migrate python -m agentguard.seed`,
+  `sudo docker compose run --rm migrate python -m agentguard.cli.keys issue --tenant acme --agent support-bot`,
+  `sudo docker compose run --rm migrate python -m agentguard.cli.db bootstrap-logins`.
+
+## Services and settings
+- `app` (gateway, `agentguard.main:create_app`) connects as `gateway_app`; `executor`
+  (`agentguard.executor.main:create_app`, port 8001, not published) as `executor_app`.
+- `AGENTGUARD_DATABASE_URL` = the service's own login; `AGENTGUARD_ADMIN_DATABASE_URL` =
+  migration owner (migrations, seed, CLIs). `AGENTGUARD_EXECUTOR_TOKEN` (≥ 32 chars) is
+  required by both services; `AGENTGUARD_GATEWAY_DB_PASSWORD` / `AGENTGUARD_EXECUTOR_DB_PASSWORD`
+  by `bootstrap-logins`. No secret defaults in code; fake dev defaults only in `compose.yaml`.
 
 ## Endpoints
 - `GET /healthz` — liveness, never touches the DB.
 - `GET /readyz` — `SELECT 1`; 503 `application/problem+json` when the DB is unreachable.
+- `GET /v1/whoami` — the authenticated principal.
+- `POST /v1/actions` (Idempotency-Key) — decide, persist; a new `allow` is executed before
+  the response (final state reported); `GET /v1/actions/{id}`.
+- Executor only: `POST /internal/v1/executions` `{"grant_id"}` with the service token.
 
 ## Invariants
 - No secrets in the repo; `.env` / `.env.local` are never read or committed.

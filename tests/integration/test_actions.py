@@ -2,9 +2,11 @@
 
 Two kinds of tests share the seeded module database:
 
-- through the app: API keys are issued at test time (nothing secret in the repo), every
-  request uses a fresh Idempotency-Key, so tests do not depend on each other's order;
-  rows committed here stay in the module database until it is dropped;
+- through the app, connected as `gateway_app` with the executor run in-process as
+  `executor_app` (TASK-008: a new `allow` request is executed before the response). API
+  keys are issued at test time (nothing secret in the repo), every request uses a fresh
+  Idempotency-Key, so tests do not depend on each other's order; rows committed here
+  stay in the module database until it is dropped;
 - on the `db` fixture (superuser, rolled back): repository calls, privileges via
   SET LOCAL ROLE, and the state machine / immutability trigger.
 
@@ -51,6 +53,7 @@ from tests.integration.dbutil import (
     migrate,
     set_local_role,
 )
+from tests.integration.services import InProcessExecutor
 
 pytestmark = pytest.mark.integration
 
@@ -60,6 +63,7 @@ ACME_POLICY = seed_id("acme/policy/1")
 ACME_AGENT = Principal(ACME, "acme", PrincipalType.AGENT, ACME_AGENT_ID, "support-bot")
 ORDER_1 = seed_id("acme/order-1")  # customer ada (in scope), total 3000
 ORDER_2 = seed_id("acme/order-2")  # customer ben (in scope), total 12000
+ORDER_3 = seed_id("acme/order-3")  # customer ada (in scope), total 25000, only refunded once
 DEMO_SHA = sha256_hex(DEMO_POLICY_DOCUMENT)
 
 
@@ -76,8 +80,10 @@ def app_engine(module_database_url: str, first_seed_counts: dict[str, int]) -> I
 
 
 @pytest.fixture(scope="module")
-def client(module_database_url: str, first_seed_counts: dict[str, int]) -> Iterator[TestClient]:
-    with TestClient(create_app(Settings(database_url=module_database_url))) as test_client:
+def client(gateway_engine: Engine, executor_engine: Engine) -> Iterator[TestClient]:
+    settings = Settings(database_url=gateway_engine.url.render_as_string(hide_password=False))
+    app = create_app(settings, executor_client=InProcessExecutor(executor_engine))
+    with TestClient(app) as test_client:
         yield test_client
 
 
@@ -179,7 +185,8 @@ def _audit_by_correlation(engine: Engine, correlation_id: uuid.UUID) -> int:
 @pytest.mark.parametrize(
     ("order_id", "amount", "state", "effect", "reason_code", "rule_id"),
     [
-        (ORDER_1, 1_000, "AUTHORIZED", "allow", "REFUND_WITHIN_AUTO_LIMIT", "refund-allow-small"),
+        # Executed before the response (TASK-008); ORDER_3 is refunded by no other test.
+        (ORDER_3, 1_000, "SUCCEEDED", "allow", "REFUND_WITHIN_AUTO_LIMIT", "refund-allow-small"),
         (
             ORDER_2,
             6_000,

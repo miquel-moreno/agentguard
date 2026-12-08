@@ -26,12 +26,14 @@ flowchart LR
 
 | Component | Responsibility | Credentials it holds |
 |---|---|---|
-| gateway (FastAPI) | AuthN, tenant resolution, schema validation, policy decision, approvals, grant issuance, audit, reconciliation | `agentguard_gateway` DB role, service token to call the executor |
-| executor | Performs the effect in one transaction after independently re-checking the authorization and business state | `agentguard_executor` DB role |
+| gateway (FastAPI) | AuthN, tenant resolution, schema validation, policy decision, approvals, grant issuance, audit, reconciliation | login `gateway_app` (member of `agentguard_gateway`), service token to call the executor |
+| executor (`agentguard.executor.main`) | Performs the effect in one transaction after independently re-checking the authorization and business state | login `executor_app` (member of `agentguard_executor`), the same service token to check callers |
 | PostgreSQL | Source of truth; enforces immutability, uniqueness and role privileges | — |
-| operator CLI | Minimal admin actions in v0.1: API key issue/revoke (`agentguard.cli.keys`), policy/action revocation | `agentguard_policy_admin` DB role for policy actions; key issue/revoke uses the migration owner's connection until login users exist (T-007) |
+| operator CLI | Minimal admin actions in v0.1: service logins (`agentguard.cli.db bootstrap-logins`), API key issue/revoke (`agentguard.cli.keys`), policy/action revocation (T-012) | the migration owner's connection (`AGENTGUARD_ADMIN_DATABASE_URL`); `agentguard_policy_admin` for revocation later; a dedicated operator role is a follow-up |
 
-The gateway and executor share one codebase and image (modular monolith) but run as separate processes with separate credentials. The executor is reachable only on the internal Compose network and publishes no port.
+The gateway and executor share one codebase and image (modular monolith) but run as separate processes with separate database logins (`AGENTGUARD_DATABASE_URL` is each service's own login; migrations, seed and operator CLIs use `AGENTGUARD_ADMIN_DATABASE_URL`). The executor publishes no port and sits only on the internal Compose network `backend` (`internal: true`); only the gateway also joins `frontend` to publish `127.0.0.1:8000`. The executor's protection is its service token (checked with `hmac.compare_digest`, the app refuses to start without one of at least 32 characters) plus the validity of the grant it is given; the network isolation is defence in depth and is not relied on.
+
+Executor API: `POST /internal/v1/executions` with exactly `{"grant_id": "<uuid>"}` and `Authorization: Bearer <AGENTGUARD_EXECUTOR_TOKEN>`; 200 `{grant_id, request_id, state, reason_code}` when T4 decided an outcome, 409 `GRANT_NOT_USABLE` when it refused (unknown, used or expired grant, request not `EXECUTING`; nothing changed), 401 for any token failure (one identical body), 400 for any other body, 503 on database errors. No other routes, no OpenAPI/docs.
 
 ## Code layout (target)
 ```
@@ -47,11 +49,11 @@ Pure domain code has no I/O and is unit-tested without a database.
 
 ## Request lifecycle
 1. **Receive** (`POST /v1/actions`): principal and tenant come from the credential, never from the body. Tool must be registered; arguments are validated against a strict schema (unknown fields rejected, money as integer minor units plus ISO currency, no floats). Idempotency key is checked.
-2. **Decide**: the published policy version for the tenant is evaluated → `DENIED`, `PENDING_APPROVAL` or `AUTHORIZED`, with a reason code, policy version id and hash. The request and its decision are inserted as one `action_requests` row, together with an `action.requested` audit event, in one transaction (T1). Implemented in TASK-007a as `POST /v1/actions` / `GET /v1/actions/{id}`; nothing is executed yet, so `AUTHORIZED` stays `AUTHORIZED` until the executor arrives (T-007b).
+2. **Decide**: the published policy version for the tenant is evaluated → `DENIED`, `PENDING_APPROVAL` or `AUTHORIZED`, with a reason code, policy version id and hash. The request and its decision are inserted as one `action_requests` row, together with an `action.requested` audit event, in one transaction (T1). Implemented in TASK-007a as `POST /v1/actions` / `GET /v1/actions/{id}`. Since TASK-008 a new `AUTHORIZED` request is executed before the response (steps 4–6), which reports the resulting state; an idempotent replay never re-dispatches.
 3. **Approve** (if required): an authenticated reviewer of the same tenant, authorised for the tool and not the requester, approves or rejects. Single conditional transition.
-4. **Issue grant**: a single-use, short-lived execution grant bound to the request fingerprint.
-5. **Execute** (one transaction in the executor): re-check grant, fingerprint, approval, policy status and business constraints; apply the effect; consume the grant; record the outcome.
-6. **Report / reconcile**: the gateway returns the result; a lost response becomes `UNKNOWN` and is resolved from the database.
+4. **Issue grant** (T3, gateway, own transaction after T1 committed): shared policy lock → lock the request (still `AUTHORIZED`, effect `allow`) → policy still `published` (else the request becomes `REVOKED`) → insert a single-use grant (`expires_at = clock_timestamp() + 30 s`, fingerprint = the request's `args_fingerprint`) → request `EXECUTING` → audit `action.grant_issued`. Then the gateway sends the executor only the grant id.
+5. **Execute** (T4, one transaction in the executor): read the grant unlocked to find its request, then lock policy (shared) → request → grant → order; with `clock_timestamp()` after the locks: grant `ISSUED` and unexpired, request `EXECUTING` with effect `allow`, fingerprint recomputed from the stored row equal to both stored fingerprints, policy still `published`, order in the tenant with the same currency and enough refundable balance (conditional `UPDATE orders … WHERE refunded_minor + amount <= total_minor`). Success: refund row, grant `CONSUMED`, request `SUCCEEDED`, audit `action.executed`. Every other outcome commits its state change and audit event (`action.expired`, `action.revoked`, `action.integrity_error`, `action.failed`; grant `EXPIRED`) and no effect. A refused call (used/expired/unknown grant, request not `EXECUTING`) changes nothing but an `action.execution_refused` audit event.
+6. **Report / reconcile**: the gateway returns the resulting state (`SUCCEEDED`, `FAILED`, `EXPIRED`, `REVOKED` or `UNKNOWN`). A timeout, connection error or any non-200 answer becomes a conditional `EXECUTING → UNKNOWN` (zero rows → the final state T4 already committed is kept and reported) with audit `action.outcome_unknown`; no retry. Reconciliation of `UNKNOWN` is T-011.
 
 See ADR-002 for the exact checks, locks and transactions.
 
@@ -60,10 +62,12 @@ See ADR-002 for the exact checks, locks and transactions.
 RECEIVED → DENIED | PENDING_APPROVAL | AUTHORIZED
 PENDING_APPROVAL → AUTHORIZED | REJECTED | EXPIRED | REVOKED
 AUTHORIZED → EXECUTING | EXPIRED | REVOKED
-EXECUTING → SUCCEEDED | FAILED | REVOKED | UNKNOWN
+EXECUTING → SUCCEEDED | FAILED | EXPIRED | REVOKED | UNKNOWN
 UNKNOWN → SUCCEEDED | FAILED | EXPIRED        (reconciliation only)
 ```
-`FAILED` means a confirmed business rejection (for example insufficient refundable balance). Transitions are conditional updates and are also enforced by a database trigger (`trg_action_requests_guard`, migration 0005). `RECEIVED` is never stored: the decision is made before the insert, so a row starts directly in the state its decision leads to (`deny` → `DENIED`, `require_approval` → `PENDING_APPROVAL`, `allow` → `AUTHORIZED`), which the same trigger checks on insert.
+`EXECUTING → EXPIRED` (0006): the grant expired before T4 committed. `FAILED` means a confirmed rejection without effect (insufficient refundable balance, currency mismatch, missing order, integrity error, a tool without an executor handler such as `orders.read`). Transitions are conditional updates and are also enforced by a database trigger (`trg_action_requests_guard`, migration 0005, function replaced by 0006).
+
+Execution grants (`execution_grants`, 0006): `ISSUED → CONSUMED` (T4 applied the effect) or `ISSUED → EXPIRED` (expired, or T4 concluded without effect); nothing else, enforced by `trg_execution_grants_guard`, which also keeps every column but `status`/`consumed_at` immutable. A grant is `CONSUMED` iff its request is `SUCCEEDED`. `RECEIVED` is never stored: the decision is made before the insert, so a row starts directly in the state its decision leads to (`deny` → `DENIED`, `require_approval` → `PENDING_APPROVAL`, `allow` → `AUTHORIZED`), which the same trigger checks on insert.
 
 ## Data model (initial)
 `tenants`, `agent_principals`, `reviewer_principals`, `api_credentials`, `agent_subject_scopes`, `tool_definitions`, `policy_versions`, `action_requests`, `approvals`, `execution_grants`, `audit_events`, `orders`, `refunds`.
@@ -76,16 +80,20 @@ Canonical JSON is RFC 8785 (JCS), implemented in `agentguard.domain.canonical` f
 
 `api_credentials` (0004) holds one row per issued API key: `key_prefix` (unique, public lookup handle) and `key_hash` = SHA-256 of the full key (`ag_<prefix>_<secret>`, 256-bit random secret). The plaintext key is shown once at issuance and never stored. Exactly one of `agent_id` / `reviewer_id` is set, matching `principal_type`, through composite `(tenant_id, …)` foreign keys. `revoked_at` disables the key. Requests authenticate with `Authorization: Bearer <key>`; the principal and tenant come only from the matching credential row, and every authentication failure returns the same 401 body.
 
+`execution_grants` (0006): `id` (the only thing the executor receives), tenant + request (composite FK to `action_requests`, unique per request), `fingerprint` (lower-case hex), `status` (`ISSUED`/`CONSUMED`/`EXPIRED`), `issued_at`, `expires_at` (> `issued_at`), `consumed_at` (set iff `CONSUMED`). `refunds` has a composite FK `(tenant_id, action_request_id)` → `action_requests` since 0006.
+
 Key constraints: unique `(tenant_id, agent_id, idempotency_key)` on `action_requests`; unique `refunds.action_request_id`; unique `execution_grants.action_request_id`; `CHECK (refunded_minor <= total_minor)`; composite foreign keys carry `tenant_id`.
 
+Policy advisory locks (`agentguard.persistence.locks`): `pg_advisory_xact_lock_shared` / `pg_advisory_xact_lock` on `(0x41475056, first 32 bits of the policy version id)`, shared in T3/T4 (and T2 later), exclusive in revocation. Lock order everywhere: policy lock → `action_requests` row → `execution_grants` row → `orders` row. Service logins set `lock_timeout = 5s`.
+
 ## Database roles
-The application roles are `NOLOGIN` group roles created by migration 0003 (grants on `api_credentials` added by 0004). Login users that inherit from them come in T-007; until then the services connect with the development superuser.
+The application roles are `NOLOGIN` group roles created by migration 0003 (grants on `api_credentials` added by 0004, `action_requests` by 0005, `execution_grants`/`refunds` by 0006). The services connect as login users that inherit from them, created or updated idempotently by `python -m agentguard.cli.db bootstrap-logins` (run as the migration owner): `gateway_app` → `agentguard_gateway`, `executor_app` → `agentguard_executor`, `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION`, passwords from `AGENTGUARD_GATEWAY_DB_PASSWORD` / `AGENTGUARD_EXECUTOR_DB_PASSWORD` (required; hashed client-side to SCRAM-SHA-256, never printed or logged).
 
 | Role | Can | Cannot |
 |---|---|---|
 | `migrator` | DDL (migrations only) | Used by any running service |
-| `agentguard_gateway` | Read identity/tools/policies/orders and `api_credentials` (SELECT only); insert requests (with their decision), approvals, grants, audit; update only state/status columns (`action_requests`: `state`, `updated_at`) | Update orders, insert refunds, write `api_credentials`, change request content, delete requests, update or delete audit events, update policy status |
-| `agentguard_executor` | Read requests, approvals, grants, policies, orders; update grant status, request state (`state`, `updated_at`), `orders.refunded_minor`; insert refunds and audit | Change policies, approvals or request content; insert or delete requests; read `api_credentials` |
+| `agentguard_gateway` | Read identity/tools/policies/orders/grants/refunds and `api_credentials` (SELECT only); insert requests (with their decision), approvals, grants, audit; update only state/status columns (`action_requests`: `state`, `updated_at`; `execution_grants`: `status`) | Update orders, insert refunds, write `api_credentials`, change request or grant content, delete anything, update or delete audit events, update policy status |
+| `agentguard_executor` | Read requests, approvals, grants, policies, orders, refunds; update grant `status`/`consumed_at`, request state (`state`, `updated_at`), `orders.refunded_minor`; insert refunds and audit | Change policies, approvals, request or grant content; insert or delete requests or grants; read `api_credentials` |
 | `agentguard_policy_admin` | Update `policy_versions.status`; read requests and update their `state`/`updated_at` (revocation); insert audit | Anything effectful; insert, change or delete requests; read `api_credentials` |
 
 Grants not yet in place for tables that arrive later (approvals, grants) are added by the migration that creates each table; `action_requests` grants come with 0005. Immutable request content (arguments, fingerprint, policy version) is protected by column-level privileges.

@@ -1,12 +1,17 @@
-"""Integration: application roles and least-privilege grants (0003_app_roles, 0004, 0005).
+"""Integration: application roles and least-privilege grants (0003_app_roles, 0004-0006).
 
 Every behavioural check runs as the superuser with `SET LOCAL ROLE <app role>` inside a
 transaction that is rolled back afterwards. Owner-run only.
 """
 
+import uuid
+
 import pytest
 from sqlalchemy import Connection, func, select, table, text
 
+from agentguard.auth.principal import Principal, PrincipalType
+from agentguard.domain.tools import validate_tool_call
+from agentguard.persistence.actions import submit_action
 from agentguard.seed import seed_id
 from tests.integration.dbutil import (
     APP_ROLES,
@@ -23,7 +28,22 @@ pytestmark = pytest.mark.integration
 
 ACME = seed_id("acme/tenant")
 ACME_ORDER = seed_id("acme/order-1")
+ACME_AGENT = Principal(
+    ACME, "acme", PrincipalType.AGENT, seed_id("acme/agent/support-bot"), "support-bot"
+)
 PARAMS = {"tenant_id": ACME, "order_id": ACME_ORDER}
+
+
+@pytest.fixture
+def params(db: Connection) -> dict[str, object]:
+    """PARAMS plus a real action request id (refunds have an FK to action_requests since
+    0006), created as the superuser inside the rolled-back test transaction."""
+    call = validate_tool_call(
+        "refund.create", 1, {"order_id": str(ACME_ORDER), "amount_minor": 100, "currency": "EUR"}
+    )
+    result = submit_action(db, ACME_AGENT, call, f"roles-{uuid.uuid4().hex}", uuid.uuid4())
+    return {**PARAMS, "request_id": result.action.id}
+
 
 # The complete expected privilege set: anything extra or missing fails the test.
 # CORE_TABLES includes api_credentials, on which the gateway's SELECT is the only grant.
@@ -42,6 +62,10 @@ _EXPECTED_TABLE_GRANTS = (
         ("action_requests", GATEWAY, "INSERT"),
         ("action_requests", EXECUTOR, "SELECT"),
         ("action_requests", POLICY_ADMIN, "SELECT"),
+        # execution_grants and refunds (0006); the gateway's SELECT comes from CORE_TABLES.
+        ("execution_grants", GATEWAY, "INSERT"),
+        ("execution_grants", EXECUTOR, "SELECT"),
+        ("refunds", EXECUTOR, "SELECT"),
     }
     | {("audit_events_id_seq", role, "USAGE") for role in APP_ROLES}
 )
@@ -49,6 +73,9 @@ _EXPECTED_COLUMN_GRANTS = {
     ("orders", "refunded_minor", EXECUTOR, "UPDATE"),
     ("policy_versions", "status", POLICY_ADMIN, "UPDATE"),
     ("policy_versions", "revoked_at", POLICY_ADMIN, "UPDATE"),
+    ("execution_grants", "status", GATEWAY, "UPDATE"),
+    ("execution_grants", "status", EXECUTOR, "UPDATE"),
+    ("execution_grants", "consumed_at", EXECUTOR, "UPDATE"),
 } | {
     ("action_requests", column, role, "UPDATE")
     for column in ("state", "updated_at")
@@ -131,7 +158,7 @@ _INSERT_AUDIT = (
 )
 _INSERT_REFUND = (
     "INSERT INTO refunds (tenant_id, order_id, amount_minor, currency, action_request_id) "
-    "VALUES (:tenant_id, :order_id, 100, 'EUR', gen_random_uuid())"
+    "VALUES (:tenant_id, :order_id, 100, 'EUR', :request_id)"
 )
 _UPDATE_REFUNDED = "UPDATE orders SET refunded_minor = refunded_minor + 100 WHERE id = :order_id"
 _REVOKE_POLICY = (
@@ -150,6 +177,10 @@ _ALLOWED = [
     pytest.param(EXECUTOR, _UPDATE_REFUNDED, id="executor-update-refunded_minor"),
     pytest.param(EXECUTOR, _INSERT_REFUND, id="executor-insert-refund"),
     pytest.param(EXECUTOR, _INSERT_AUDIT, id="executor-insert-audit"),
+    pytest.param(EXECUTOR, "SELECT count(*) FROM refunds", id="executor-select-refunds"),
+    pytest.param(
+        EXECUTOR, "SELECT count(*) FROM execution_grants", id="executor-select-execution_grants"
+    ),
     pytest.param(POLICY_ADMIN, _REVOKE_POLICY, id="policy_admin-update-status"),
     pytest.param(POLICY_ADMIN, _INSERT_AUDIT, id="policy_admin-insert-audit"),
 ]
@@ -240,25 +271,60 @@ _DENIED = [
         )
         for role in (EXECUTOR, POLICY_ADMIN)
     ),
+    # execution_grants (0006): only the gateway inserts; gateway may update status only,
+    # executor status and consumed_at only; nobody deletes; policy_admin has no access.
+    *(
+        pytest.param(role, "DELETE FROM execution_grants", id=f"{role}-delete-execution_grants")
+        for role in APP_ROLES
+    ),
+    pytest.param(
+        EXECUTOR,
+        "INSERT INTO execution_grants (tenant_id, action_request_id, fingerprint, status, "
+        "expires_at) VALUES (:tenant_id, :request_id, repeat('0', 64), 'ISSUED', "
+        "clock_timestamp() + interval '1 minute')",
+        id="executor-insert-execution_grants",
+    ),
+    *(
+        pytest.param(role, sql, id=f"{role}-update-execution_grants-{sql.split()[3]}")
+        for role in (GATEWAY, EXECUTOR)
+        for sql in (
+            "UPDATE execution_grants SET fingerprint = repeat('0', 64)",
+            "UPDATE execution_grants SET expires_at = clock_timestamp()",
+            "UPDATE execution_grants SET action_request_id = gen_random_uuid()",
+        )
+    ),
+    pytest.param(
+        GATEWAY,
+        "UPDATE execution_grants SET consumed_at = clock_timestamp()",
+        id="gateway-update-execution_grants-consumed_at",
+    ),
+    pytest.param(
+        POLICY_ADMIN,
+        "SELECT count(*) FROM execution_grants",
+        id="policy_admin-select-execution_grants",
+    ),
+    pytest.param(POLICY_ADMIN, "SELECT count(*) FROM refunds", id="policy_admin-select-refunds"),
 ]
 
 
 @pytest.mark.parametrize(("role", "sql"), _ALLOWED)
-def test_allowed_statement_succeeds(db: Connection, role: str, sql: str) -> None:
+def test_allowed_statement_succeeds(
+    db: Connection, params: dict[str, object], role: str, sql: str
+) -> None:
     set_local_role(db, role)
 
-    result = db.execute(text(sql), PARAMS)
+    result = db.execute(text(sql), params)
 
     assert result.rowcount == 1
 
 
 @pytest.mark.parametrize(("role", "sql"), _DENIED)
 def test_denied_statement_fails_with_insufficient_privilege(
-    db: Connection, role: str, sql: str
+    db: Connection, params: dict[str, object], role: str, sql: str
 ) -> None:
     set_local_role(db, role)
 
-    expect_sqlstate(db, sql, PARAMS, INSUFFICIENT_PRIVILEGE)
+    expect_sqlstate(db, sql, params, INSUFFICIENT_PRIVILEGE)
 
 
 @pytest.mark.parametrize("table_name", CORE_TABLES)

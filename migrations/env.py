@@ -1,4 +1,8 @@
-"""Alembic environment. URL precedence: explicit sqlalchemy.url option, then Settings."""
+"""Alembic environment. URL precedence: explicit sqlalchemy.url option, then the admin URL.
+
+Migrations run as the migration owner (AGENTGUARD_ADMIN_DATABASE_URL), never as a
+service login.
+"""
 
 from logging.config import fileConfig
 
@@ -18,7 +22,7 @@ target_metadata = None
 
 def _database_url() -> str:
     explicit = config.get_main_option("sqlalchemy.url")
-    return explicit if explicit else Settings().database_url
+    return explicit if explicit else Settings().admin_database_url
 
 
 def run_migrations_offline() -> None:

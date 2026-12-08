@@ -1,0 +1,216 @@
+"""DB-free tests of the T4 decision logic (agentguard.domain.execution).
+
+Snapshots stand in for the rows the executor locks; every check of ADR-002 T4 is
+exercised in isolation and in its precedence order.
+"""
+
+import dataclasses
+import json
+import uuid
+from typing import Any
+
+import pytest
+
+from agentguard.domain.actions import ActionState, args_fingerprint
+from agentguard.domain.execution import (
+    ApplyRefund,
+    Conclude,
+    GrantStatus,
+    LockedGrant,
+    LockedOrder,
+    LockedRequest,
+    ReasonCode,
+    Refuse,
+    decide_execution,
+    verified_call,
+)
+
+TENANT = uuid.UUID("00000000-0000-4000-8000-00000000000a")
+AGENT = uuid.UUID("00000000-0000-4000-8000-00000000000b")
+REQUEST = uuid.UUID("00000000-0000-4000-8000-00000000000c")
+POLICY = uuid.UUID("00000000-0000-4000-8000-00000000000d")
+GRANT = uuid.UUID("00000000-0000-4000-8000-00000000000e")
+ORDER = uuid.UUID("3f1e2d4c-5b6a-4978-8a9b-0c1d2e3f4a5b")
+ARGS_TEXT = f'{{"amount_minor":1000,"currency":"EUR","order_id":"{ORDER}"}}'
+
+
+def _fingerprint(args_text: str = ARGS_TEXT, **overrides: Any) -> str:
+    fields: dict[str, Any] = {
+        "tenant_id": TENANT,
+        "principal_id": AGENT,
+        "tool_id": "refund.create",
+        "tool_version": 1,
+        "resource_id": ORDER,
+        "args": json.loads(args_text),
+        "request_id": REQUEST,
+        "policy_version_id": POLICY,
+    }
+    fields.update(overrides)
+    return args_fingerprint(**fields)
+
+
+FINGERPRINT = _fingerprint()
+
+REQUEST_ROW = LockedRequest(
+    id=REQUEST,
+    tenant_id=TENANT,
+    agent_id=AGENT,
+    tool_id="refund.create",
+    tool_version=1,
+    resource_id=ORDER,
+    args_canonical=ARGS_TEXT,
+    args_fingerprint=FINGERPRINT,
+    state=ActionState.EXECUTING,
+    effect="allow",
+    policy_version_id=POLICY,
+)
+GRANT_ROW = LockedGrant(
+    id=GRANT,
+    tenant_id=TENANT,
+    action_request_id=REQUEST,
+    fingerprint=FINGERPRINT,
+    status=GrantStatus.ISSUED,
+    unexpired=True,
+)
+ORDER_ROW = LockedOrder(id=ORDER, currency="EUR", total_minor=3000, refunded_minor=0)
+
+
+def _decide(
+    grant: LockedGrant = GRANT_ROW,
+    request: LockedRequest = REQUEST_ROW,
+    policy_status: str | None = "published",
+    order: LockedOrder | None = ORDER_ROW,
+) -> object:
+    return decide_execution(grant, request, policy_status, order)
+
+
+def test_all_checks_pass_applies_the_stored_refund() -> None:
+    assert _decide() == ApplyRefund(ORDER, 1000, "EUR")
+
+
+@pytest.mark.parametrize("status", [GrantStatus.CONSUMED, GrantStatus.EXPIRED])
+def test_used_or_expired_grant_is_refused_without_change(status: GrantStatus) -> None:
+    grant = dataclasses.replace(GRANT_ROW, status=status)
+    assert _decide(grant=grant) == Refuse(ReasonCode.GRANT_NOT_USABLE)
+
+
+def test_expired_grant_concludes_expired() -> None:
+    grant = dataclasses.replace(GRANT_ROW, unexpired=False)
+    assert _decide(grant=grant) == Conclude(ActionState.EXPIRED, ReasonCode.GRANT_EXPIRED)
+
+
+def test_expiry_wins_over_every_later_check() -> None:
+    grant = dataclasses.replace(GRANT_ROW, unexpired=False, fingerprint="0" * 64)
+    assert _decide(grant=grant, policy_status="revoked", order=None) == Conclude(
+        ActionState.EXPIRED, ReasonCode.GRANT_EXPIRED
+    )
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        ActionState.UNKNOWN,
+        ActionState.SUCCEEDED,
+        ActionState.FAILED,
+        ActionState.REVOKED,
+        ActionState.AUTHORIZED,
+    ],
+)
+def test_request_not_executing_is_refused(state: ActionState) -> None:
+    request = dataclasses.replace(REQUEST_ROW, state=state)
+    assert _decide(request=request) == Refuse(ReasonCode.REQUEST_NOT_EXECUTING)
+
+
+@pytest.mark.parametrize("effect", ["require_approval", "deny"])
+def test_anything_but_allow_fails_closed(effect: str) -> None:
+    request = dataclasses.replace(REQUEST_ROW, effect=effect)
+    assert _decide(request=request) == Conclude(ActionState.FAILED, ReasonCode.APPROVAL_REQUIRED)
+
+
+INTEGRITY = Conclude(ActionState.FAILED, ReasonCode.INTEGRITY_ERROR)
+
+
+@pytest.mark.parametrize(
+    "request_overrides",
+    [
+        # Arguments changed after the fact (the stored fingerprint no longer matches).
+        {"args_canonical": ARGS_TEXT.replace("1000", "2999")},
+        # Arguments re-fingerprinted consistently, but the grant still holds the original.
+        {
+            "args_canonical": ARGS_TEXT.replace("1000", "2999"),
+            "args_fingerprint": _fingerprint(ARGS_TEXT.replace("1000", "2999")),
+        },
+        {"args_fingerprint": "0" * 64},
+        {"args_canonical": ARGS_TEXT.replace("1000", "1000.0")},  # float
+        {"args_canonical": ARGS_TEXT.replace('"currency"', ' "currency"')},  # not JCS
+        {"args_canonical": ARGS_TEXT[:-1] + ',"amount_minor":1}'},  # duplicate key
+        {"args_canonical": ARGS_TEXT.replace('"EUR"', '"EUR","note":"x"')},  # extra field
+        {"args_canonical": ARGS_TEXT.replace(str(ORDER), str(ORDER).upper())},  # not normal
+        {"args_canonical": "not json"},
+        {"resource_id": uuid.uuid4()},
+        {"tool_id": "refund.delete"},
+        {"tool_version": 2},
+        {"agent_id": uuid.uuid4()},
+        {"policy_version_id": uuid.uuid4()},
+    ],
+)
+def test_any_tampering_is_an_integrity_failure(request_overrides: dict[str, Any]) -> None:
+    request = dataclasses.replace(REQUEST_ROW, **request_overrides)
+    assert _decide(request=request) == INTEGRITY
+
+
+def test_grant_fingerprint_must_match_too() -> None:
+    grant = dataclasses.replace(GRANT_ROW, fingerprint=_fingerprint(request_id=uuid.uuid4()))
+    assert _decide(grant=grant) == INTEGRITY
+
+
+def test_verified_call_returns_the_stored_call() -> None:
+    call = verified_call(REQUEST_ROW, FINGERPRINT)
+    assert call is not None
+    assert call.args.model_dump() == {"order_id": ORDER, "amount_minor": 1000, "currency": "EUR"}
+
+
+@pytest.mark.parametrize("status", ["revoked", "draft", None])
+def test_policy_no_longer_published_is_revoked(status: str | None) -> None:
+    assert _decide(policy_status=status) == Conclude(
+        ActionState.REVOKED, ReasonCode.POLICY_NOT_PUBLISHED
+    )
+
+
+def test_integrity_is_checked_before_the_policy() -> None:
+    request = dataclasses.replace(REQUEST_ROW, args_fingerprint="0" * 64)
+    assert _decide(request=request, policy_status="revoked") == INTEGRITY
+
+
+def test_read_tool_has_no_executor_handler() -> None:
+    args = f'{{"order_id":"{ORDER}"}}'
+    fingerprint = _fingerprint(args, tool_id="orders.read")
+    request = dataclasses.replace(
+        REQUEST_ROW, tool_id="orders.read", args_canonical=args, args_fingerprint=fingerprint
+    )
+    grant = dataclasses.replace(GRANT_ROW, fingerprint=fingerprint)
+    assert _decide(grant=grant, request=request) == Conclude(
+        ActionState.FAILED, ReasonCode.UNSUPPORTED_TOOL
+    )
+
+
+def test_missing_order_fails() -> None:
+    assert _decide(order=None) == Conclude(ActionState.FAILED, ReasonCode.ORDER_NOT_FOUND)
+
+
+def test_currency_must_equal_the_order_currency() -> None:
+    order = dataclasses.replace(ORDER_ROW, currency="USD")
+    assert _decide(order=order) == Conclude(ActionState.FAILED, ReasonCode.CURRENCY_MISMATCH)
+
+
+@pytest.mark.parametrize(
+    ("refunded", "expected"),
+    [
+        (2000, ApplyRefund(ORDER, 1000, "EUR")),  # exactly the total
+        (2001, Conclude(ActionState.FAILED, ReasonCode.INSUFFICIENT_REFUNDABLE_BALANCE)),
+        (3000, Conclude(ActionState.FAILED, ReasonCode.INSUFFICIENT_REFUNDABLE_BALANCE)),
+    ],
+)
+def test_refundable_balance_boundary(refunded: int, expected: object) -> None:
+    order = dataclasses.replace(ORDER_ROW, refunded_minor=refunded)
+    assert _decide(order=order) == expected

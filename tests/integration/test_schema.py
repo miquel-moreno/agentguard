@@ -1,12 +1,20 @@
 """Integration: migration round trip and schema constraints (0002_core_schema).
 
+Refunds reference an existing action request of their tenant since 0006, so the refund
+tests create one first (as the superuser, inside the rolled-back test transaction).
+
 Owner-run only: `sudo docker compose --profile test run --rm tests`.
 """
+
+import uuid
 
 import pytest
 from sqlalchemy import Connection, create_engine, text
 from sqlalchemy.exc import DBAPIError
 
+from agentguard.auth.principal import Principal, PrincipalType
+from agentguard.domain.tools import validate_tool_call
+from agentguard.persistence.actions import submit_action
 from agentguard.seed import apply_seed, seed_id
 from tests.integration.dbutil import (
     APP_ROLES,
@@ -27,6 +35,24 @@ GLOBEX = seed_id("globex/tenant")
 ACME_CUSTOMER = seed_id("acme/customer/ada")
 GLOBEX_CUSTOMER = seed_id("globex/customer/cora")
 ACME_ORDER = seed_id("acme/order-1")
+GLOBEX_ORDER = seed_id("globex/order-1")
+
+
+def _request_id(db: Connection, tenant: str, order_id: uuid.UUID) -> uuid.UUID:
+    """A real action request of `tenant` (seeded agent support-bot)."""
+    principal = Principal(
+        seed_id(f"{tenant}/tenant"),
+        tenant,
+        PrincipalType.AGENT,
+        seed_id(f"{tenant}/agent/support-bot"),
+        "support-bot",
+    )
+    call = validate_tool_call(
+        "refund.create", 1, {"order_id": str(order_id), "amount_minor": 100, "currency": "EUR"}
+    )
+    result = submit_action(db, principal, call, f"schema-{uuid.uuid4().hex}", uuid.uuid4())
+    return result.action.id
+
 
 _ROLE_GRANTS_SQL = """
 SELECT c.relname, r.rolname, a.privilege_type
@@ -186,11 +212,13 @@ def test_order_with_customer_from_same_tenant_is_accepted(db: Connection) -> Non
 
 
 def test_refund_for_order_of_another_tenant_is_rejected(db: Connection) -> None:
+    # The request belongs to GLOBEX, so only the order FK can fail.
+    globex_request = _request_id(db, "globex", GLOBEX_ORDER)
     expect_sqlstate(
         db,
         "INSERT INTO refunds (tenant_id, order_id, amount_minor, currency, action_request_id) "
-        "VALUES (:tenant_id, :order_id, 100, 'EUR', gen_random_uuid())",
-        {"tenant_id": GLOBEX, "order_id": ACME_ORDER},
+        "VALUES (:tenant_id, :order_id, 100, 'EUR', :request_id)",
+        {"tenant_id": GLOBEX, "order_id": ACME_ORDER, "request_id": globex_request},
         FOREIGN_KEY_VIOLATION,
         "fk_refunds_tenant_order",
     )
@@ -232,7 +260,11 @@ def test_duplicate_action_request_refund_is_rejected(db: Connection) -> None:
         "INSERT INTO refunds (tenant_id, order_id, amount_minor, currency, action_request_id) "
         "VALUES (:tenant_id, :order_id, 100, 'EUR', :action_request_id)"
     )
-    params = {"tenant_id": ACME, "order_id": ACME_ORDER, "action_request_id": seed_id("test/ar")}
+    params = {
+        "tenant_id": ACME,
+        "order_id": ACME_ORDER,
+        "action_request_id": _request_id(db, "acme", ACME_ORDER),
+    }
     db.execute(text(insert), params)
     expect_sqlstate(
         db,

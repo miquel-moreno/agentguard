@@ -1,5 +1,7 @@
 """Idempotent synthetic demo seed. Run with: python -m agentguard.seed
 
+Connects with AGENTGUARD_ADMIN_DATABASE_URL (the migration owner).
+
 Every insert is `INSERT … ON CONFLICT (<key>) DO NOTHING`, so a second run inserts
 nothing and changes nothing. The conflict key is the natural key where the schema has
 one (tenant slug, principal name per tenant, tool id + version, policy version per
@@ -17,7 +19,7 @@ from dataclasses import dataclass
 from sqlalchemy import Connection, TextClause, text
 
 from agentguard.config import Settings
-from agentguard.db import build_engine
+from agentguard.db import build_admin_engine
 from agentguard.domain.canonical import JsonValue, sha256_hex
 
 # Fixed namespace so seeded ids are stable across runs and machines.
@@ -328,7 +330,7 @@ def apply_seed(connection: Connection) -> dict[str, int]:
 
 
 def main() -> int:
-    engine = build_engine(Settings())
+    engine = build_admin_engine(Settings())
     try:
         with engine.begin() as connection:
             inserted = apply_seed(connection)

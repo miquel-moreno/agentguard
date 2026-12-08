@@ -23,12 +23,12 @@ Status: v1 (2026-12-08). Engineering reference, not a certification or audit.
 | T2 | Cross-tenant access, including guessed IDs | Tenant from credential; tenant-scoped queries; composite FKs | Cross-tenant test for every resource and route |
 | T3 | Prompt injection steers the agent | Model output treated as untrusted; deterministic policy; executor re-checks. No claim to detect injection | Adversarial demo with a real agent (examples/) |
 | T4 | Malformed or ambiguous arguments (floats, NaN, unknown fields, duplicate keys, wrong currency) | Strict schema; integer minor units + currency; size limits | Validation tests incl. boundary amounts 49.99/50.00/50.01/200.00/200.01 |
-| T5 | Approval tampering: execute different arguments than approved | Executor reads immutable arguments from the DB and checks the fingerprint; agent cannot reach the executor | Tampered-argument and direct-executor tests |
-| T6 | Approval replay or reuse | Single-use grant consumed atomically with the effect | Concurrent replay tests |
+| T5 | Approval tampering: execute different arguments than approved | Executor receives only a grant id, reads immutable arguments from the DB and checks the recomputed fingerprint against both the request's and the grant's; agent cannot reach the executor | Tampered `args_canonical` / grant fingerprint tests (FAILED, no effect, `action.integrity_error`) |
+| T6 | Approval replay or reuse | Single-use grant consumed atomically with the effect, in the same transaction | Same grant twice; 20 concurrent calls with one grant → one refund |
 | T7 | Self-approval or cross-tenant approval | Reviewer must be in tenant, authorised for tool, not the requester | Reviewer authorization tests |
 | T8 | TOCTOU: policy revoked or approval expired between decision and effect | Re-validation inside the executor transaction under defined locks (ADR-002) | Revocation and expiry race tests |
 | T9 | Duplicate submissions and races | Idempotency keys scoped to tenant+principal; changed payload under same key → 409; DB uniqueness | 20-way concurrency tests |
-| T10 | Executor bypass | Executor not published; separate DB role; gateway role cannot write refunds | Network and privilege tests |
+| T10 | Executor bypass | The executor is protected by its service token (constant-time comparison, required at startup, identical 401s) **and** by the validity of the single-use grant it is given; it accepts no arguments. Separate login `executor_app`; `gateway_app` cannot write refunds or orders. Network isolation (no published port, internal-only `backend` network) is defence in depth and is **not** assumed | Token tests (401, no DB change), privilege tests as the real logins, grant reuse/expiry tests |
 | T11 | Lost responses or crashes produce double effects | Effect and grant consumption atomic; `UNKNOWN` + reconciliation; no blind retries | Fault-injection matrix |
 | T12 | Policy, DB or audit unavailable | Fail closed before any effect | Failure-injection tests |
 | T13 | Audit manipulation | Insert-only privileges for application roles; DB admin out of scope; no "immutable" claim | Privilege tests |

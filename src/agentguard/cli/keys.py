@@ -9,9 +9,9 @@ so it can be captured with `$(...)`. Only the prefix and sha256 hash are stored;
 cannot be shown again. Issue and revoke each write an audit event with
 actor_type=operator-cli whose payload holds neither the key nor its hash.
 
-Connects with AGENTGUARD_DATABASE_URL. agentguard_gateway may only SELECT from
-api_credentials, so this must run with an operator/migration-owner connection (login
-users and a dedicated operator role come in T-007).
+Connects with AGENTGUARD_ADMIN_DATABASE_URL (the migration owner): the service logins
+cannot write api_credentials (gateway_app may only SELECT it). A dedicated operator
+role is a follow-up.
 """
 
 import argparse
@@ -27,7 +27,7 @@ from sqlalchemy import Connection, text
 from agentguard.auth.keys import ApiKey, generate_key, hash_key, is_valid_prefix
 from agentguard.auth.principal import PrincipalType
 from agentguard.config import Settings
-from agentguard.db import build_engine
+from agentguard.db import build_admin_engine
 
 ACTOR_TYPE = "operator-cli"
 ACTOR_ID = "agentguard.cli.keys"
@@ -182,7 +182,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _run(args: argparse.Namespace) -> IssuedKey | RevokeOutcome:
-    engine = build_engine(Settings())
+    engine = build_admin_engine(Settings())
     try:
         with engine.begin() as connection:
             if args.command == "issue":

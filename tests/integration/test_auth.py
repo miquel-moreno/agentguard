@@ -35,6 +35,7 @@ from agentguard.config import Settings
 from agentguard.db import build_engine
 from agentguard.main import create_app
 from agentguard.seed import seed_id
+from tests.support import UnusedExecutor
 
 pytestmark = pytest.mark.integration
 
@@ -57,7 +58,7 @@ def app_engine(module_database_url: str, first_seed_counts: dict[str, int]) -> I
 
 @pytest.fixture
 def client(module_database_url: str, first_seed_counts: dict[str, int]) -> Iterator[TestClient]:
-    app = create_app(Settings(database_url=module_database_url))
+    app = create_app(Settings(database_url=module_database_url), executor_client=UnusedExecutor())
 
     # Test-only route: the application registers no agent-only route yet.
     def agent_only(principal: Annotated[Principal, Depends(require_agent)]) -> dict[str, str]:
@@ -298,6 +299,8 @@ def test_cli_main_issues_once_and_revokes(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setenv("AGENTGUARD_DATABASE_URL", module_database_url)
+    # The keys CLI connects with the admin URL (TASK-008); point it at this module's database.
+    monkeypatch.setenv("AGENTGUARD_ADMIN_DATABASE_URL", module_database_url)
 
     assert keys_cli.main(["issue", "--tenant", "globex", "--reviewer", "reviewer-dave"]) == 0
     issued = capsys.readouterr()

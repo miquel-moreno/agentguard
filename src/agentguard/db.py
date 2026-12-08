@@ -13,13 +13,23 @@ ENGINE_LOGGER = f"sqlalchemy.engine.Engine.{ENGINE_LOGGING_NAME}"
 
 
 def build_engine(settings: Settings) -> Engine:
+    """Engine for the running service's own login (AGENTGUARD_DATABASE_URL)."""
+    return _engine(settings.database_url, settings)
+
+
+def build_admin_engine(settings: Settings) -> Engine:
+    """Engine for migrations, the seed and operator CLIs (AGENTGUARD_ADMIN_DATABASE_URL)."""
+    return _engine(settings.admin_database_url, settings)
+
+
+def _engine(url: str, settings: Settings) -> Engine:
     # Credential rows carry key hashes and the key CLI binds one as a parameter (T14).
     # hide_parameters keeps bound values out of SQL logs and DBAPI error messages, and
     # this engine's logger is capped at WARNING because SQLAlchemy logs result rows at
     # DEBUG whenever the effective level allows it, e.g. under a global DEBUG config.
     logging.getLogger(ENGINE_LOGGER).setLevel(logging.WARNING)
     return create_engine(
-        settings.database_url,
+        url,
         pool_pre_ping=True,
         hide_parameters=True,
         logging_name=ENGINE_LOGGING_NAME,

@@ -1,4 +1,5 @@
-"""Integration tests: need a reachable PostgreSQL at AGENTGUARD_DATABASE_URL.
+"""Integration tests: need a reachable PostgreSQL at AGENTGUARD_DATABASE_URL (the
+gateway_app login in Compose) and AGENTGUARD_ADMIN_DATABASE_URL.
 
 Owner-run only: `sudo docker compose --profile test run --rm tests`.
 """
@@ -10,12 +11,13 @@ from sqlalchemy import create_engine, text
 from agentguard.config import Settings
 from agentguard.main import create_app
 from tests.integration.dbutil import head_revision, migrate
+from tests.support import UnusedExecutor
 
 pytestmark = pytest.mark.integration
 
 
 def test_readyz_returns_200_with_real_database() -> None:
-    with TestClient(create_app(Settings())) as client:
+    with TestClient(create_app(Settings(), executor_client=UnusedExecutor())) as client:
         response = client.get("/readyz")
 
     assert response.status_code == 200

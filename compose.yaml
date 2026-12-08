@@ -1,5 +1,7 @@
-# Owner-run only (needs Docker). Credentials below are obviously fake local defaults;
-# override them via environment variables or an untracked .env file.
+# Owner-run only (needs Docker). Every credential below is an obviously fake local
+# default; override them via environment variables or an untracked .env file.
+# Service passwords must be 16-128 characters of [A-Za-z0-9._~-] (they are embedded in
+# database URLs unescaped; bootstrap-logins enforces this).
 name: agentguard
 
 x-db-env: &db-env
@@ -7,9 +9,8 @@ x-db-env: &db-env
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-not-a-real-password}
   POSTGRES_DB: ${POSTGRES_DB:-agentguard}
 
-x-app-env: &app-env
-  AGENTGUARD_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agentguard}:${POSTGRES_PASSWORD:-not-a-real-password}@db:5432/${POSTGRES_DB:-agentguard}
-  AGENTGUARD_DEBUG: "false"
+# Migration owner (the development superuser): migrations, logins, seed, operator CLIs.
+x-admin-url: &admin-url postgresql+psycopg://${POSTGRES_USER:-agentguard}:${POSTGRES_PASSWORD:-not-a-real-password}@db:5432/${POSTGRES_DB:-agentguard}
 
 services:
   db:
@@ -23,30 +24,86 @@ services:
       timeout: 3s
       retries: 10
       start_period: 5s
-    # No `ports`: the database is reachable only on the compose network.
+    networks: [backend]
+    # No `ports`: the database is reachable only on the internal backend network.
 
+  # One-shot: schema, service logins, demo data. Also the container for operator CLIs:
+  #   sudo docker compose run --rm migrate python -m agentguard.cli.keys issue …
+  migrate:
+    build:
+      context: .
+      target: runtime
+    environment:
+      AGENTGUARD_ADMIN_DATABASE_URL: *admin-url
+      AGENTGUARD_GATEWAY_DB_PASSWORD: ${AGENTGUARD_GATEWAY_DB_PASSWORD:-dev-only-not-a-secret-gateway-db}
+      AGENTGUARD_EXECUTOR_DB_PASSWORD: ${AGENTGUARD_EXECUTOR_DB_PASSWORD:-dev-only-not-a-secret-executor-db}
+    depends_on:
+      db:
+        condition: service_healthy
+    command: ["sh", "-c", "alembic upgrade head && python -m agentguard.cli.db bootstrap-logins && python -m agentguard.seed"]
+    restart: "no"
+    networks: [backend]
+
+  # Executor: connects as executor_app, publishes no port, reachable only on backend.
+  executor:
+    build:
+      context: .
+      target: runtime
+    environment:
+      AGENTGUARD_DATABASE_URL: postgresql+psycopg://executor_app:${AGENTGUARD_EXECUTOR_DB_PASSWORD:-dev-only-not-a-secret-executor-db}@db:5432/${POSTGRES_DB:-agentguard}
+      AGENTGUARD_EXECUTOR_TOKEN: ${AGENTGUARD_EXECUTOR_TOKEN:-dev-only-not-a-secret-executor-token-0123456789}
+      AGENTGUARD_DEBUG: "false"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    command: ["uvicorn", "agentguard.executor.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8001"]
+    networks: [backend]
+
+  # Gateway: connects as gateway_app; the only published port, on 127.0.0.1.
   app:
     build:
       context: .
       target: runtime
-    environment: *app-env
+    environment:
+      AGENTGUARD_DATABASE_URL: postgresql+psycopg://gateway_app:${AGENTGUARD_GATEWAY_DB_PASSWORD:-dev-only-not-a-secret-gateway-db}@db:5432/${POSTGRES_DB:-agentguard}
+      AGENTGUARD_EXECUTOR_URL: http://executor:8001
+      AGENTGUARD_EXECUTOR_TOKEN: ${AGENTGUARD_EXECUTOR_TOKEN:-dev-only-not-a-secret-executor-token-0123456789}
+      AGENTGUARD_DEBUG: "false"
     depends_on:
-      db:
-        condition: service_healthy
-    command: ["sh", "-c", "alembic upgrade head && exec uvicorn agentguard.main:create_app --factory --host 0.0.0.0 --port 8000"]
+      migrate:
+        condition: service_completed_successfully
+      executor:
+        condition: service_started
+    command: ["uvicorn", "agentguard.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
     ports:
       - "127.0.0.1:8000:8000"
+    networks: [backend, frontend]
 
   tests:
     build:
       context: .
       target: test
     profiles: ["test"]
-    environment: *app-env
+    environment:
+      # Superuser: creates and drops one database per test module.
+      AGENTGUARD_ADMIN_DATABASE_URL: *admin-url
+      # Same login passwords as `migrate`, so the tests' bootstrap-logins is a no-op change.
+      AGENTGUARD_GATEWAY_DB_PASSWORD: ${AGENTGUARD_GATEWAY_DB_PASSWORD:-dev-only-not-a-secret-gateway-db}
+      AGENTGUARD_EXECUTOR_DB_PASSWORD: ${AGENTGUARD_EXECUTOR_DB_PASSWORD:-dev-only-not-a-secret-executor-db}
+      AGENTGUARD_DATABASE_URL: postgresql+psycopg://gateway_app:${AGENTGUARD_GATEWAY_DB_PASSWORD:-dev-only-not-a-secret-gateway-db}@db:5432/${POSTGRES_DB:-agentguard}
+      AGENTGUARD_DEBUG: "false"
     depends_on:
-      db:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     command: ["pytest", "-p", "no:cacheprovider", "-m", "integration"]
+    networks: [backend]
+
+networks:
+  # internal: no route to the outside world; db, migrate, executor and tests live only here.
+  backend:
+    internal: true
+  # Only the gateway joins this network, so that its 127.0.0.1 port can be published.
+  frontend: {}
 
 volumes:
   db-data:

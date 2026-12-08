@@ -1,6 +1,6 @@
 # ADR-002: Authorization, approval and execution consistency (TOCTOU)
 
-Status: accepted (design); implementation in T-007, T-008, T-011, T-012 · Date: 2026-12-08
+Status: accepted; T1 implemented in TASK-007a, T3/T4, grants, advisory locks and per-service logins in TASK-008; T2 (T-009), reconciliation (T-011) and revocation CLI (T-012) pending · Date: 2026-12-08
 
 ## Context
 Between deciding, approving and executing an action, state can change: policies are revoked, approvals expire, balances change, responses get lost, processes crash. A single action must never produce an effect with arguments other than those authorised, more than once, or after its authorization stopped being valid.
@@ -20,8 +20,8 @@ SHA-256 over an RFC 8785 canonical JSON of `{tenant_id, principal_id, tool_id, t
 |---|---|---|
 | T1 | gateway | Validate, decide, insert request + decision + audit |
 | T2 | gateway | Reviewer decision: `UPDATE approvals SET status='APPROVED' WHERE id=? AND status='PENDING' AND expires_at > clock_timestamp()` |
-| T3 | gateway | Issue grant: lock request, check `AUTHORIZED`, policy active, approval valid; insert grant (unique per request) with `expires_at = least(clock_timestamp() + 30s, approval.expires_at)`; request → `EXECUTING` |
-| T4 | executor | Lock grant; verify `ISSUED` and unexpired; verify fingerprints match; verify approval still `APPROVED` and unexpired; verify policy active; apply conditional balance update; insert refund (unique per request); grant → `CONSUMED`; request → `SUCCEEDED`; audit — **one transaction** |
+| T3 | gateway | Issue grant: lock request, check `AUTHORIZED`, policy active, approval valid; insert grant (unique per request) with `expires_at = least(clock_timestamp() + 30s, approval.expires_at)`; request → `EXECUTING`. Policy no longer published → request `REVOKED`, no grant |
+| T4 | executor | Lock grant; verify `ISSUED` and unexpired (expired → grant and request `EXPIRED`, via `EXECUTING → EXPIRED`); verify fingerprints match; verify approval still `APPROVED` and unexpired; verify policy active; apply conditional balance update; insert refund (unique per request); grant → `CONSUMED`; request → `SUCCEEDED`; audit — **one transaction** |
 
 The commit of T4 is the point of no return. The authorization is consumed atomically with the effect.
 
@@ -36,6 +36,15 @@ The commit of T4 is the point of no return. The authorization is consumed atomic
 
 ### Concurrency outcome for a revocation racing T4
 Exactly one of: revocation commits first → T4 sees revoked policy → `REVOKED`, no effect; or T4 commits first → `SUCCEEDED`, one effect, recorded under the policy valid at that instant.
+
+### Implementation notes (TASK-008)
+- **Advisory locks implemented** in `agentguard.persistence.locks`: `lock_policy_shared` / `lock_policy_exclusive` use `pg_advisory_xact_lock_shared` / `pg_advisory_xact_lock` with the two-int key `(0x41475056, first 32 bits of the policy version UUID)`. Transaction-scoped, so a pooled connection never keeps one. Key collisions between versions only over-serialise. T3 and T4 take the shared lock; the integration tests take the exclusive one to revoke.
+- **T4 lock sequence**: read the grant without a lock (only to learn its tenant and request) → read the request's immutable `policy_version_id` → shared policy lock → `FOR UPDATE` request → grant → order; then re-read the grant's status and `expires_at > clock_timestamp()` in a separate statement, so expiry is judged after every lock is held.
+- **Executor fails closed** for any request whose effect is not `allow` until approvals exist (T-009), and for tools without an executor handler (`orders.read` → `FAILED UNSUPPORTED_TOOL`).
+- **Grant status after a non-effect outcome**: `EXPIRED` (expired, revoked, failed, integrity error). `CONSUMED` only together with the effect, so `CONSUMED` ⇔ `SUCCEEDED`.
+- **Refusal vs. conclusion**: a grant that is not `ISSUED` (used, expired, unknown) or a request not in `EXECUTING` (e.g. already `UNKNOWN` after a gateway timeout) is refused without any state change (audit `action.execution_refused`), so a late call can never turn `UNKNOWN` into a guess; reconciliation decides it (T-011).
+- `lock_timeout = 5s` is set on the `gateway_app` and `executor_app` logins by `bootstrap-logins`.
+- Not yet implemented here: approval checks in T3/T4 (T-009), reconciler (T-011), revocation CLI (T-012), test pause points (`AGENTGUARD_TEST_HOOKS`).
 
 ## Required deterministic tests
 - T4 blocked by a test-held lock past `expires_at` → aborts `EXPIRED`, 0 effects.

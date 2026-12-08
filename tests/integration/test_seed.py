@@ -57,6 +57,8 @@ def test_cli_main_reports_zero_new_rows_on_rerun(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setenv("AGENTGUARD_DATABASE_URL", module_database_url)
+    # The seed connects with the admin URL (TASK-008); point it at this module's database.
+    monkeypatch.setenv("AGENTGUARD_ADMIN_DATABASE_URL", module_database_url)
 
     assert seed.main() == 0
 

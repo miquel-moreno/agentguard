@@ -1,6 +1,9 @@
 """POST /v1/actions and GET /v1/actions/{id}: agents submit tool calls and read them back.
 
-Nothing is executed here (T-007b): an `allow` decision leaves the request AUTHORIZED.
+A new `allow` request is executed before the response (TASK-008, see api.dispatch): T3
+issues a single-use grant, the executor runs T4, and the response reports the resulting
+state (SUCCEEDED, FAILED, EXPIRED, REVOKED or UNKNOWN). Replays never re-dispatch: they
+return the stored request as it is now. PENDING_APPROVAL and DENIED are never dispatched.
 
 Checks run in this order, each failing with a problem+json body that never contains
 request input (only fixed text, machine codes and field locations):
@@ -13,7 +16,9 @@ request input (only fixed text, machine codes and field locations):
    INVALID_REQUEST);
 5. registered tool (422 UNKNOWN_TOOL) and strictly valid arguments (422 INVALID_ARGS);
 6. transaction T1 in the store: replay (200) / conflict (409) / decide + insert (201);
-   database errors become 503 through the global handler, with nothing recorded.
+   database errors become 503 through the global handler, with nothing recorded;
+7. new AUTHORIZED request only: dispatch (T3 + executor call), never failing the
+   response once T1 has committed.
 """
 
 import re
@@ -25,18 +30,22 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy import Engine
 
+from agentguard.api.dispatch import ActionDispatcher, Dispatcher
 from agentguard.api.problems import ProblemError
 from agentguard.auth.dependencies import require_agent
 from agentguard.auth.principal import Principal
+from agentguard.domain.actions import ActionState
 from agentguard.domain.canonical import JsonValue
 from agentguard.domain.strict_json import StrictJsonError, StrictJsonErrorCode, parse_strict_json
 from agentguard.domain.tools import ArgError, ToolArgsError, UnknownToolError, validate_tool_call
+from agentguard.executor.client import ExecutorClient
 from agentguard.persistence.actions import (
     ActionStore,
     EngineActionStore,
     IdempotencyConflictError,
     StoredAction,
 )
+from agentguard.persistence.grants import EngineGrantStore
 
 router = APIRouter(prefix="/v1", tags=["actions"])
 
@@ -152,6 +161,12 @@ def get_action_store(request: Request) -> ActionStore:
     return EngineActionStore(engine)
 
 
+def get_dispatcher(request: Request) -> ActionDispatcher:
+    engine: Engine = request.app.state.engine
+    client: ExecutorClient = request.app.state.executor_client
+    return Dispatcher(EngineGrantStore(engine), client)
+
+
 async def idempotency_key(request: Request) -> str:
     values = request.headers.getlist(IDEMPOTENCY_KEY_HEADER)
     if not values:
@@ -225,6 +240,7 @@ def submit_action(
     correlation: Annotated[uuid.UUID, Depends(correlation_id)],
     body: Annotated[bytes, Depends(limited_body)],
     store: Annotated[ActionStore, Depends(get_action_store)],
+    dispatcher: Annotated[ActionDispatcher, Depends(get_dispatcher)],
 ) -> Response:
     try:
         submission = parse_submission(body)
@@ -263,7 +279,12 @@ def submit_action(
             f"This {IDEMPOTENCY_KEY_HEADER} was already used for a different request.",
             "IDEMPOTENCY_CONFLICT",
         ) from None
-    return _action_response(201 if result.created else 200, result.action)
+    if not result.created:
+        return _action_response(200, result.action)  # a replay never re-dispatches
+    action = result.action
+    if action.state is ActionState.AUTHORIZED:
+        action = dispatcher.dispatch(principal.tenant_id, action)
+    return _action_response(201, action)
 
 
 @router.get("/actions/{action_id}", response_model=None)

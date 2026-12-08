@@ -14,13 +14,17 @@ Updated: 2026-12-08
 
 - TASK-007a action requests, decision persistence and idempotency — implemented, `make verify` green; integration tests pending owner run (`sudo docker compose down -v`, then `ag-check test 007`). RFC 8785 (JCS) canonical JSON implemented in-house for the float-free subset (demo policy hash unchanged: identical bytes for this ASCII, integer-only document). Migration 0005 `action_requests` (decision stored in the request row, no `decisions` table; unique `(tenant_id, agent_id, idempotency_key)`; state-machine/immutability trigger; no DELETE for anyone). `POST /v1/actions` (strict body, Idempotency-Key, X-Correlation-Id, T1: decide → insert → audit; replay 200 without re-evaluation, 409 on a different body, 503 on database errors) and `GET /v1/actions/{id}` (identical 404 outside the agent). Nothing is executed yet.
 
+- TASK-008 separate executor, execution grants, per-service DB users — implemented, `make verify` green; integration tests pending owner run (`ag-check review 008`, then `sudo docker compose down -v`, then `ag-check test 008`). Migration 0006 (`execution_grants` with guard trigger, refunds → requests FK, `EXECUTING → EXPIRED`, exact grants), `python -m agentguard.cli.db bootstrap-logins` (`gateway_app`, `executor_app`), policy advisory locks, gateway T3 + executor dispatch with conditional `UNKNOWN`, executor service `agentguard.executor.main` (one route, service token, T4 in one transaction). Compose: `migrate` one-shot, `executor` without ports, `backend` internal network. `httpx` moved from dev to runtime dependencies.
+
 ## Next
-- T-007b executor and execution grants (`AUTHORIZED` → `EXECUTING` → final states).
+- T-009 approvals (T2; T3/T4 approval checks).
+- T-011 reconciliation of `UNKNOWN` and expired `ISSUED` grants.
+- T-012 revocation CLI (exclusive policy lock is ready in `persistence.locks`).
 - T-002 CI on GitHub Actions (needs the GitHub repository and a corrected git author email).
-- Login DB users per service; a dedicated operator role for key issue/revoke.
+- A dedicated operator role for key issue/revoke (CLIs use the migration owner today).
 
 ## Known follow-ups
 - Replace `httpx` test client dependency per Starlette deprecation warning.
 - Set `path_separator = os` in `alembic.ini` (Alembic deprecation warning).
-- `refunds.action_request_id` still has no FK; add a composite `(tenant_id, action_request_id)` FK to `action_requests` with the executor (T-007b).
-- `CLAUDE.md` "Endpoints" lists only the health checks; add `/v1/whoami` and `/v1/actions`.
+- Test pause points (`AGENTGUARD_TEST_HOOKS`) from ADR-002 are not implemented; the TASK-008 race tests use barriers and committed setup instead.
+- `orders.read` allow requests are dispatched and end `FAILED UNSUPPORTED_TOOL` (no executor handler); decide whether read tools should bypass execution.

@@ -1,7 +1,8 @@
 """Pure action-request logic: normalization, request hash, fingerprint, state machine.
 
-Also checks that migration 0005 (which may not import application code) encodes the
-same state machine and initial states as agentguard.domain.actions.
+Also checks that migrations 0005 and 0006 (which may not import application code)
+encode the same state machine and initial states as agentguard.domain.actions: 0005
+created the table and its decision/state CHECK, 0006 replaced the guard function.
 """
 
 import hashlib
@@ -15,6 +16,7 @@ from typing import Any
 import pytest
 
 from agentguard.domain.actions import (
+    FINAL_STATES,
     INITIAL_STATE,
     TRANSITIONS,
     ActionState,
@@ -33,7 +35,9 @@ AGENT = uuid.UUID("00000000-0000-4000-8000-00000000000b")
 REQUEST = uuid.UUID("00000000-0000-4000-8000-00000000000c")
 POLICY = uuid.UUID("00000000-0000-4000-8000-00000000000d")
 
-MIGRATION = Path(__file__).resolve().parents[2] / "migrations/versions/0005_action_requests.py"
+_VERSIONS = Path(__file__).resolve().parents[2] / "migrations/versions"
+MIGRATION = _VERSIONS / "0005_action_requests.py"
+GUARD_MIGRATION = _VERSIONS / "0006_execution_grants.py"
 
 
 def _refund_args(**overrides: JsonValue) -> dict[str, JsonValue]:
@@ -186,6 +190,8 @@ def test_initial_states_follow_the_decision() -> None:
         (ActionState.AUTHORIZED, ActionState.SUCCEEDED, False),
         (ActionState.AUTHORIZED, ActionState.AUTHORIZED, False),
         (ActionState.EXECUTING, ActionState.UNKNOWN, True),
+        (ActionState.EXECUTING, ActionState.EXPIRED, True),  # grant expired before T4
+        (ActionState.EXECUTING, ActionState.AUTHORIZED, False),
         (ActionState.SUCCEEDED, ActionState.UNKNOWN, False),
         (ActionState.DENIED, ActionState.AUTHORIZED, False),
         (ActionState.UNKNOWN, ActionState.EXPIRED, True),
@@ -206,12 +212,13 @@ def test_final_states_have_no_transitions() -> None:
         ActionState.FAILED,
     }
     assert final.isdisjoint(TRANSITIONS)
+    assert final == FINAL_STATES
     for state in final:
         assert not any(can_transition(state, target) for target in ActionState)
 
 
-def _load_migration() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("migration_0005", MIGRATION)
+def _load_migration(path: Path = MIGRATION) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(f"migration_{path.stem}", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -231,19 +238,26 @@ def _reachable(start: ActionState) -> set[ActionState]:
 
 def test_migration_encodes_the_domain_state_machine() -> None:
     migration = _load_migration()
+    latest = _load_migration(GUARD_MIGRATION)
     assert set(migration.STATES) == {state.value for state in ActionState}
-    assert {k: set(v) for k, v in migration.TRANSITIONS.items()} == {
+    assert {k: set(v) for k, v in latest.TRANSITIONS.items()} == {
         k.value: {t.value for t in v} for k, v in TRANSITIONS.items()
     }
     assert {k: v.value for k, v in INITIAL_STATE.items()} == migration.INITIAL_STATE
+    assert latest.INITIAL_STATE == migration.INITIAL_STATE
     # The decision<->state CHECK allows exactly the states reachable from each start.
     assert {k: set(v) for k, v in migration.REACHABLE.items()} == {
         effect: {s.value for s in _reachable(state)} for effect, state in INITIAL_STATE.items()
     }
 
 
+def test_0006_downgrade_restores_the_0005_state_machine() -> None:
+    assert _load_migration(GUARD_MIGRATION).TRANSITIONS_0005 == _load_migration().TRANSITIONS
+
+
 def test_guard_function_sql_lists_exactly_the_domain_transitions() -> None:
-    sql = _load_migration()._guard_function_sql()
+    sql = _load_migration(GUARD_MIGRATION)._guard_function_sql()
+    assert "CREATE OR REPLACE FUNCTION action_requests_guard()" in sql
     rendered: dict[str, set[str]] = {}
     for line in sql.splitlines():
         match = re.fullmatch(r"\s*WHEN '([A-Z_]+)' THEN NEW\.state IN \(([^)]*)\)", line)

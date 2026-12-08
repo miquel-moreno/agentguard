@@ -25,6 +25,7 @@ from agentguard.auth.principal import Principal, PrincipalType
 from agentguard.config import Settings
 from agentguard.main import create_app
 from agentguard.persistence.credentials import CredentialRecord, CredentialStore
+from tests.support import UnusedExecutor
 
 EXPECTED_401_BODY = (
     b'{"type":"about:blank","title":"Unauthorized","status":401,'
@@ -59,7 +60,7 @@ def store() -> FakeStore:
 
 @pytest.fixture
 def app(store: FakeStore) -> FastAPI:
-    application = create_app(Settings())
+    application = create_app(Settings(), executor_client=UnusedExecutor())
 
     def fake_store() -> CredentialStore:
         return store

@@ -1,7 +1,8 @@
 """Database helpers for integration tests (owner-run: need PostgreSQL via docker compose).
 
-Each fresh database is created from the superuser URL in AGENTGUARD_DATABASE_URL and
-dropped afterwards. Roles are cluster-wide, so they outlive the database by design.
+Each fresh database is created from the superuser URL in AGENTGUARD_ADMIN_DATABASE_URL
+and dropped afterwards. Roles (and the service logins) are cluster-wide, so they outlive
+the database by design.
 """
 
 import uuid
@@ -26,8 +27,8 @@ EXECUTOR = "agentguard_executor"
 POLICY_ADMIN = "agentguard_policy_admin"
 APP_ROLES = (GATEWAY, EXECUTOR, POLICY_ADMIN)
 
-# Every application table at head: the 0002 core schema, api_credentials (0004) and
-# action_requests (0005).
+# Every application table at head: the 0002 core schema, api_credentials (0004),
+# action_requests (0005) and execution_grants (0006).
 CORE_TABLES = (
     "tenants",
     "customers",
@@ -42,6 +43,7 @@ CORE_TABLES = (
     "audit_events",
     "api_credentials",
     "action_requests",
+    "execution_grants",
 )
 
 # SQLSTATEs asserted by the tests.
@@ -54,7 +56,7 @@ INSUFFICIENT_PRIVILEGE = "42501"
 @contextmanager
 def fresh_database() -> Iterator[str]:
     """Create an empty, uniquely named database; yield its URL; drop it afterwards."""
-    server_url = make_url(Settings().database_url)
+    server_url = make_url(Settings().admin_database_url)
     name = f"agentguard_test_{uuid.uuid4().hex[:12]}"
     admin = create_engine(server_url, isolation_level="AUTOCOMMIT")
     with admin.connect() as connection:

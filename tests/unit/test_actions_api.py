@@ -6,6 +6,7 @@ bodies (which must never contain request input). Transaction T1 and the SQL are 
 by the owner-run integration tests (tests/integration/test_actions.py).
 """
 
+import dataclasses
 import json
 import uuid
 from collections.abc import Iterator
@@ -22,8 +23,10 @@ from agentguard.api.actions import (
     SubmissionError,
     action_body,
     get_action_store,
+    get_dispatcher,
     parse_submission,
 )
+from agentguard.api.dispatch import ActionDispatcher
 from agentguard.auth.dependencies import get_credential_store
 from agentguard.auth.keys import ApiKey, generate_key, hash_key
 from agentguard.auth.principal import Principal, PrincipalType
@@ -39,6 +42,7 @@ from agentguard.persistence.actions import (
     SubmitResult,
 )
 from agentguard.persistence.credentials import CredentialRecord, CredentialStore
+from tests.support import UnusedExecutor
 
 TENANT_A = uuid.UUID("00000000-0000-4000-8000-0000000000a1")
 TENANT_B = uuid.UUID("00000000-0000-4000-8000-0000000000b1")
@@ -73,6 +77,7 @@ class FakeActions:
         self.rows: dict[tuple[uuid.UUID, uuid.UUID, str], tuple[Principal, StoredAction]] = {}
         self.calls: list[tuple[Principal, ToolCall, str, uuid.UUID]] = []
         self.fail: Exception | None = None
+        self.decision: tuple[ActionState, Any] = (ActionState.AUTHORIZED, "allow")
 
     def submit(
         self, principal: Principal, call: ToolCall, idempotency_key: str, correlation_id: uuid.UUID
@@ -87,10 +92,11 @@ class FakeActions:
             if existing.request_hash != expected:
                 raise IdempotencyConflictError
             return SubmitResult(existing, created=False)
+        state, effect = self.decision
         action = StoredAction(
             id=uuid.uuid4(),
-            state=ActionState.AUTHORIZED,
-            effect="allow",
+            state=state,
+            effect=effect,
             reason_code="REFUND_WITHIN_AUTO_LIMIT",
             rule_id="refund-allow-small",
             policy_version_id=POLICY_ID,
@@ -113,6 +119,24 @@ class FakeActions:
         return None
 
 
+class FakeDispatcher:
+    """Stands in for T3 + the executor: records calls and moves the stored request to
+    `outcome`, as the database would."""
+
+    def __init__(self, actions: FakeActions) -> None:
+        self.actions = actions
+        self.calls: list[tuple[uuid.UUID, uuid.UUID]] = []
+        self.outcome = ActionState.SUCCEEDED
+
+    def dispatch(self, tenant_id: uuid.UUID, action: StoredAction) -> StoredAction:
+        self.calls.append((tenant_id, action.id))
+        updated = dataclasses.replace(action, state=self.outcome)
+        for slot, (owner, stored) in self.actions.rows.items():
+            if stored.id == action.id:
+                self.actions.rows[slot] = (owner, updated)
+        return updated
+
+
 @pytest.fixture
 def credentials() -> FakeCredentials:
     return FakeCredentials()
@@ -124,8 +148,13 @@ def actions() -> FakeActions:
 
 
 @pytest.fixture
-def app(credentials: FakeCredentials, actions: FakeActions) -> FastAPI:
-    application = create_app(Settings())
+def dispatcher(actions: FakeActions) -> FakeDispatcher:
+    return FakeDispatcher(actions)
+
+
+@pytest.fixture
+def app(credentials: FakeCredentials, actions: FakeActions, dispatcher: FakeDispatcher) -> FastAPI:
+    application = create_app(Settings(), executor_client=UnusedExecutor())
 
     def credential_store() -> CredentialStore:
         return credentials
@@ -133,8 +162,12 @@ def app(credentials: FakeCredentials, actions: FakeActions) -> FastAPI:
     def action_store() -> ActionStore:
         return actions
 
+    def fake_dispatcher() -> ActionDispatcher:
+        return dispatcher
+
     application.dependency_overrides[get_credential_store] = credential_store
     application.dependency_overrides[get_action_store] = action_store
+    application.dependency_overrides[get_dispatcher] = fake_dispatcher
     return application
 
 
@@ -182,7 +215,7 @@ def _problem(response: Any, status: int, code: str) -> dict[str, Any]:
 
 
 def test_new_request_returns_201_with_decision(
-    client: TestClient, agent_key: ApiKey, actions: FakeActions
+    client: TestClient, agent_key: ApiKey, actions: FakeActions, dispatcher: FakeDispatcher
 ) -> None:
     correlation = str(uuid.uuid4())
 
@@ -191,7 +224,8 @@ def test_new_request_returns_201_with_decision(
     assert response.status_code == 201
     body = response.json()
     assert set(body) == {"id", "state", "decision", "correlation_id"}
-    assert body["state"] == "AUTHORIZED"
+    assert body["state"] == "SUCCEEDED"  # the state after dispatch, not AUTHORIZED
+    assert dispatcher.calls == [(AGENT.tenant_id, uuid.UUID(body["id"]))]
     assert body["decision"] == {
         "effect": "allow",
         "reason_code": "REFUND_WITHIN_AUTO_LIMIT",
@@ -226,6 +260,63 @@ def test_replay_returns_200_with_the_same_request(
     assert (first.status_code, replay.status_code) == (201, 200)
     assert replay.json() == first.json()
     assert len(actions.rows) == 1
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        ActionState.SUCCEEDED,
+        ActionState.FAILED,
+        ActionState.EXPIRED,
+        ActionState.REVOKED,
+        ActionState.UNKNOWN,
+    ],
+)
+def test_response_reports_the_state_after_dispatch(
+    client: TestClient, agent_key: ApiKey, dispatcher: FakeDispatcher, outcome: ActionState
+) -> None:
+    dispatcher.outcome = outcome
+
+    response = _post(client, agent_key, _refund())
+
+    assert response.status_code == 201
+    assert response.json()["state"] == outcome.value
+
+
+def test_replay_never_re_dispatches(
+    client: TestClient, agent_key: ApiKey, dispatcher: FakeDispatcher
+) -> None:
+    dispatcher.outcome = ActionState.UNKNOWN
+    first = _post(client, agent_key, _refund())
+    replay = _post(client, agent_key, _refund())
+
+    assert (first.status_code, replay.status_code) == (201, 200)
+    assert replay.json()["state"] == "UNKNOWN"
+    assert len(dispatcher.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("state", "effect"),
+    [
+        (ActionState.PENDING_APPROVAL, "require_approval"),
+        (ActionState.DENIED, "deny"),
+    ],
+)
+def test_only_authorized_requests_are_dispatched(
+    client: TestClient,
+    agent_key: ApiKey,
+    actions: FakeActions,
+    dispatcher: FakeDispatcher,
+    state: ActionState,
+    effect: str,
+) -> None:
+    actions.decision = (state, effect)
+
+    response = _post(client, agent_key, _refund())
+
+    assert response.status_code == 201
+    assert response.json()["state"] == state.value
+    assert dispatcher.calls == []
 
 
 def test_same_key_different_request_is_409(
