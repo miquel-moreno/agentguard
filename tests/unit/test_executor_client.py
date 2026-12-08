@@ -26,6 +26,7 @@ from agentguard.executor.client import (
 TOKEN = "unit-test-executor-token-" + "fedcba9876543210"
 GRANT = uuid.UUID("00000000-0000-4000-8000-0000000000e1")
 REQUEST = uuid.UUID("00000000-0000-4000-8000-0000000000c1")
+CORRELATION = uuid.UUID("00000000-0000-4000-8000-0000000000f1")
 RESULT = ExecutionResult(GRANT, REQUEST, ActionState.SUCCEEDED, "EXECUTED")
 
 Handler = Callable[[httpx.Request], httpx.Response]
@@ -41,18 +42,19 @@ def _ok(_request: httpx.Request) -> httpx.Response:
     return httpx.Response(200, json=result_body(RESULT))
 
 
-def test_success_sends_only_the_grant_id_with_the_token() -> None:
+def test_success_sends_only_the_grant_id_with_the_token_and_correlation_id() -> None:
     seen: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
         return _ok(request)
 
-    assert _client(handler).execute(GRANT) == RESULT
+    assert _client(handler).execute(GRANT, CORRELATION) == RESULT
     [request] = seen
     assert request.method == "POST"
     assert str(request.url) == f"http://executor:8001{EXECUTIONS_PATH}"
     assert request.headers["authorization"] == f"Bearer {TOKEN}"
+    assert request.headers.get_list("x-correlation-id") == [str(CORRELATION)]
     assert json.loads(request.content) == {"grant_id": str(GRANT)}
 
 
@@ -121,7 +123,7 @@ GOOD = result_body(RESULT)
 )
 def test_anything_but_a_valid_200_is_unavailable(handler: Handler, code: UnavailableCode) -> None:
     with pytest.raises(ExecutorUnavailableError) as excinfo:
-        _client(handler).execute(GRANT)
+        _client(handler).execute(GRANT, CORRELATION)
     assert excinfo.value.code is code
     assert TOKEN not in str(excinfo.value)
 
@@ -134,4 +136,4 @@ def test_environment_proxies_are_ignored(monkeypatch: pytest.MonkeyPatch) -> Non
     # The token must never be sent through a proxy configured in the environment.
     monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
     monkeypatch.setenv("ALL_PROXY", "http://proxy.invalid:3128")
-    assert _client(_ok).execute(GRANT) == RESULT
+    assert _client(_ok).execute(GRANT, CORRELATION) == RESULT

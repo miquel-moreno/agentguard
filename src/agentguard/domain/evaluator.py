@@ -12,11 +12,11 @@ while evaluating yields deny, EVALUATION_ERROR (fail closed; only the exception 
 logged, never its message, which could echo arguments).
 """
 
-import logging
 import uuid
 from dataclasses import dataclass
 from typing import Literal, assert_never
 
+from agentguard.correlation import get_logger
 from agentguard.domain.canonical import JsonValue
 from agentguard.domain.policy import (
     AmountGt,
@@ -34,7 +34,7 @@ from agentguard.domain.policy import (
 )
 from agentguard.domain.tools import ToolCall
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 NO_MATCHING_RULE = "NO_MATCHING_RULE"
 EVALUATION_ERROR = "EVALUATION_ERROR"

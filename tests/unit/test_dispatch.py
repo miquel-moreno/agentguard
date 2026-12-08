@@ -66,12 +66,14 @@ class FakeExecutor:
     def __init__(self, grants: FakeGrants) -> None:
         self.grants = grants
         self.calls: list[uuid.UUID] = []
+        self.correlation_ids: list[uuid.UUID] = []
         self.commit_state: ActionState | None = ActionState.SUCCEEDED
         self.error: UnavailableCode | None = None
         self.request_id = ACTION.id
 
-    def execute(self, grant_id: uuid.UUID) -> ExecutionResult:
+    def execute(self, grant_id: uuid.UUID, correlation_id: uuid.UUID) -> ExecutionResult:
         self.calls.append(grant_id)
+        self.correlation_ids.append(correlation_id)
         if self.commit_state is not None:  # T4 committed before any response was lost
             self.grants.state = self.commit_state
         if self.error is not None:
@@ -104,6 +106,7 @@ def test_issued_grant_is_sent_and_the_result_reported(
 
     assert result.state is ActionState.SUCCEEDED
     assert executor.calls == [GRANT]
+    assert executor.correlation_ids == [ACTION.correlation_id]  # the request's, not a new one
     assert grants.unknown_causes == []
     assert result.id == ACTION.id and result.effect == ACTION.effect
 

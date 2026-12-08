@@ -2,6 +2,8 @@
 
 Updated: 2026-12-08
 
+Phase status lives in `docs/ROADMAP.md`. Phase 2 (vertical slice) is complete in code with TASK-010; it is done once TASK-010's owner run passes.
+
 ## Done
 - TASK-001 bootstrap — PASS. FastAPI app with `/healthz` and `/readyz`, Alembic baseline, Docker Compose (db unpublished, app on 127.0.0.1), `make verify`, unit and integration tests passing, clean-clone check passing.
 - T-003 design docs — architecture, threat model, ADR-001, ADR-002, sources.
@@ -18,14 +20,19 @@ Updated: 2026-12-08
 
 - TASK-009 human approvals — implemented, `make verify` green; integration tests pending owner run (`ag-check review 009`, then `sudo docker compose down -v`, then `ag-check test 009`). Migration 0007 `approvals` (one per `require_approval` request, created in T1's transaction; status guard trigger; no free text; backfill of pre-migration `PENDING_APPROVAL` rows with an already expired approval; gateway `UPDATE (status, reviewer_id, decided_at)`, executor `SELECT` only, policy_admin `UPDATE (status)`). `AGENTGUARD_APPROVAL_TTL_SECONDS` (default 900, 60–86400, else the app refuses to start). Reviewer API `GET /v1/approvals`, `GET /v1/approvals/{id}`, `POST …/approve`, `POST …/reject` (T2, same lock order as T3/T4; an approve is executed before the response). T3 caps the grant at the approval deadline; T4 re-checks the approval (expired → `EXPIRED`; missing/not `APPROVED` → `FAILED` integrity error); the executor never changes approvals.
 
-## Next
+- TASK-010 correlated, append-only audit trail and roadmap — implemented, `make verify` green; integration tests pending owner run (`ag-check review 010`, then `sudo docker compose down -v`, then `ag-check test 010`). Event catalogue and pure chain verifier `agentguard.domain.audit` (15 event types; actor types, exact payload shapes, resulting state; forbidden payload keys; AST test keeps catalogue and emitters in sync both ways). Migration 0008 (`BEFORE UPDATE OR DELETE` row trigger and `BEFORE TRUNCATE` statement trigger on `audit_events`, SQLSTATE 23514 `audit_events_append_only`, binding the owner too; tracing indexes). Operator CLI `python -m agentguard.cli.audit trace --tenant <slug> (--request <id> | --correlation <id>)` (exit 0 / 3 violations / 2 unknown). `X-Correlation-Id` on every gateway response (the action request's id on action and approval-decision routes), correlation id in gateway and executor logs, gateway → executor header. `docs/ROADMAP.md` added.
+
+## Next (Phase 3, security hardening — see `docs/ROADMAP.md`)
 - T-011 reconciliation of `UNKNOWN` and expired `ISSUED` grants; expiry sweeper for `PENDING` approvals past their deadline (until then they stay `PENDING` / `PENDING_APPROVAL` until touched).
-- T-012 revocation CLI (exclusive policy lock is ready in `persistence.locks`).
-- T-002 CI on GitHub Actions (needs the GitHub repository and a corrected git author email).
-- A dedicated operator role for key issue/revoke (CLIs use the migration owner today).
+- T-012 revocation CLI (exclusive policy lock is ready in `persistence.locks`) and race tests with pause points (`AGENTGUARD_TEST_HOOKS`).
+- T-013 fault-injection matrix and hand-written scenario fixtures.
+- Read-only tools (`orders.read`) bypass the executor.
+- Then the mandatory independent external audit checkpoint before Phase 4 (T-002 CI on GitHub Actions moves to Phase 4; it needs the GitHub repository and a corrected git author email).
+- A dedicated operator role for key issue/revoke and the trace CLI (CLIs use the migration owner today).
 
 ## Known follow-ups
 - Replace `httpx` test client dependency per Starlette deprecation warning.
 - Set `path_separator = os` in `alembic.ini` (Alembic deprecation warning).
 - Test pause points (`AGENTGUARD_TEST_HOOKS`) from ADR-002 are not implemented; the TASK-008 race tests use barriers and committed setup instead.
-- `orders.read` allow requests are dispatched and end `FAILED UNSUPPORTED_TOOL` (no executor handler); decide whether read tools should bypass execution.
+- `orders.read` allow requests are dispatched and end `FAILED UNSUPPORTED_TOOL` (no executor handler); Phase 3 makes read-only tools bypass the executor.
+- Audit trail: no hash chain or external anchor yet (v0.2); a database superuser can still disable the append-only triggers.

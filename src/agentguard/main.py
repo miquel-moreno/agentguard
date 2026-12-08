@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from agentguard.api import actions, approvals, health, whoami
+from agentguard.api.correlation import CorrelationIdMiddleware
 from agentguard.api.problems import install_problem_handlers
 from agentguard.config import Settings, require_executor_token
 from agentguard.db import build_engine
@@ -40,6 +41,7 @@ def create_app(
     app.state.engine = engine
     app.state.executor_client = client
     install_problem_handlers(app)
+    app.add_middleware(CorrelationIdMiddleware)
     app.include_router(health.router)
     app.include_router(whoami.router)
     app.include_router(actions.router)

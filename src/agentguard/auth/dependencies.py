@@ -10,7 +10,6 @@ Nothing here logs the key, its hash or the Authorization header. Failure logs ca
 fixed reason code only.
 """
 
-import logging
 from typing import Annotated, NoReturn
 
 from fastapi import Depends, Request
@@ -19,9 +18,10 @@ from sqlalchemy import Engine
 from agentguard.api.problems import ProblemError
 from agentguard.auth.keys import InvalidKeyError, key_matches, parse_key
 from agentguard.auth.principal import Principal, PrincipalType
+from agentguard.correlation import get_logger
 from agentguard.persistence.credentials import CredentialStore, EngineCredentialStore
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 UNAUTHORIZED_DETAIL = "Missing or invalid credentials."
 FORBIDDEN_DETAIL = "This credential is not permitted to use this endpoint."

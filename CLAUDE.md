@@ -14,7 +14,10 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   `sudo docker compose run --rm migrate python -m agentguard.seed`,
   `sudo docker compose run --rm migrate python -m agentguard.cli.keys issue --tenant acme --agent support-bot`,
   reviewer key: `sudo docker compose run --rm migrate python -m agentguard.cli.keys issue --tenant acme --reviewer reviewer-alice`,
-  `sudo docker compose run --rm migrate python -m agentguard.cli.db bootstrap-logins`.
+  `sudo docker compose run --rm migrate python -m agentguard.cli.db bootstrap-logins`,
+  audit trace (read-only; exit 0 ok, 3 violations, 2 unknown):
+  `sudo docker compose run --rm migrate python -m agentguard.cli.audit trace --tenant acme --request <uuid>`
+  (or `--correlation <uuid>`).
 
 ## Services and settings
 - `app` (gateway, `agentguard.main:create_app`) connects as `gateway_app`; `executor`
@@ -37,9 +40,13 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   (T2, then executed before the response) and `/reject` (body empty or `{}`). Other tenant,
   unknown id or tool not permitted → identical 404.
 - Executor only: `POST /internal/v1/executions` `{"grant_id"}` with the service token.
+- Every response carries `X-Correlation-Id` (the action request's id on action routes and
+  approval decisions, else the inbound or a generated one); logs carry it too.
 
 ## Invariants
 - No secrets in the repo; `.env` / `.env.local` are never read or committed.
+- `audit_events` is append-only (0008 triggers, owner included); every `event_type` is in
+  `agentguard.domain.audit.CATALOGUE`; no argument values, keys or tokens in payloads or logs.
 - No `eval`/`exec`; no wildcard CORS; debug off by default.
 - No lint/type weakening: no global ignores, no `ignore_errors`, no blanket `noqa`/`type: ignore`.
 - `db` publishes no ports; `app` binds 127.0.0.1 only; no bind mounts, privileged,

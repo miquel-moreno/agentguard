@@ -29,7 +29,7 @@ flowchart LR
 | gateway (FastAPI) | AuthN, tenant resolution, schema validation, policy decision, approvals, grant issuance, audit, reconciliation | login `gateway_app` (member of `agentguard_gateway`), service token to call the executor |
 | executor (`agentguard.executor.main`) | Performs the effect in one transaction after independently re-checking the authorization and business state | login `executor_app` (member of `agentguard_executor`), the same service token to check callers |
 | PostgreSQL | Source of truth; enforces immutability, uniqueness and role privileges | — |
-| operator CLI | Minimal admin actions in v0.1: service logins (`agentguard.cli.db bootstrap-logins`), API key issue/revoke (`agentguard.cli.keys`), policy/action revocation (T-012) | the migration owner's connection (`AGENTGUARD_ADMIN_DATABASE_URL`); `agentguard_policy_admin` for revocation later; a dedicated operator role is a follow-up |
+| operator CLI | Minimal admin actions in v0.1: service logins (`agentguard.cli.db bootstrap-logins`), API key issue/revoke (`agentguard.cli.keys`), audit trace (`agentguard.cli.audit trace`, read-only), policy/action revocation (T-012) | the migration owner's connection (`AGENTGUARD_ADMIN_DATABASE_URL`); `agentguard_policy_admin` for revocation later; a dedicated operator role is a follow-up |
 
 The gateway and executor share one codebase and image (modular monolith) but run as separate processes with separate database logins (`AGENTGUARD_DATABASE_URL` is each service's own login; migrations, seed and operator CLIs use `AGENTGUARD_ADMIN_DATABASE_URL`). The executor publishes no port and sits only on the internal Compose network `backend` (`internal: true`); only the gateway also joins `frontend` to publish `127.0.0.1:8000`. The executor's protection is its service token (checked with `hmac.compare_digest`, the app refuses to start without one of at least 32 characters) plus the validity of the grant it is given; the network isolation is defence in depth and is not relied on.
 
@@ -38,6 +38,8 @@ Reviewer API (gateway, reviewer API keys only; agent keys get 403, missing/inval
 - `GET /v1/approvals/{id}`: `{id, status, created_at, expires_at, request: {id, state, tool, version, arguments, agent: {id, name}, decision: {reason_code, rule_id, policy_version_id}}}`. `arguments` are parsed from the stored `args_canonical`, i.e. exactly what the executor will read and fingerprint.
 - `POST /v1/approvals/{id}/approve` and `/reject`: body empty or `{}` (anything else 400), optional `X-Correlation-Id`. 200 `{approval_id, approval_status, request_id, state, reason_code}`; an approve is executed before the response (T3 + executor), so `state` is the final state (`SUCCEEDED`, `FAILED`, `EXPIRED`, `REVOKED`, `UNKNOWN`). 409 problem with `code` `APPROVAL_NOT_PENDING` (nothing changed), `APPROVAL_EXPIRED` or `POLICY_REVOKED` (both committed), plus the current `approval_status` and `state`.
 - Another tenant's approval, an unknown or malformed id, and an approval for a tool the reviewer may not review: one identical 404. Reviewers cannot attach free text.
+
+Correlation (TASK-010): every gateway response, errors included, carries `X-Correlation-Id`: the action request's stored correlation id on `POST`/`GET /v1/actions` and on approval decisions (also on their 409s), otherwise the inbound header if it is exactly one hyphenated UUID, else a generated UUID4 (an invalid inbound value is never echoed). A pure ASGI middleware (`agentguard.api.correlation`) sets it and keeps the id in a context variable that the gateway's and executor's log lines carry (`[correlation_id=…]` prefix, `record.correlation_id`); an exception escaping a route becomes a fixed 500 problem+json that still carries the header. The gateway sends the request's correlation id to the executor as `X-Correlation-Id`; the executor logs it and decides from the grant alone.
 
 Executor API: `POST /internal/v1/executions` with exactly `{"grant_id": "<uuid>"}` and `Authorization: Bearer <AGENTGUARD_EXECUTOR_TOKEN>`; 200 `{grant_id, request_id, state, reason_code}` when T4 decided an outcome, 409 `GRANT_NOT_USABLE` when it refused (unknown, used or expired grant, request not `EXECUTING`; nothing changed), 401 for any token failure (one identical body), 400 for any other body, 503 on database errors. No other routes, no OpenAPI/docs.
 
@@ -97,6 +99,34 @@ Key constraints: unique `(tenant_id, agent_id, idempotency_key)` on `action_requ
 
 Policy advisory locks (`agentguard.persistence.locks`): `pg_advisory_xact_lock_shared` / `pg_advisory_xact_lock` on `(0x41475056, first 32 bits of the policy version id)`, shared in T2/T3/T4, exclusive in revocation. Lock order everywhere: policy lock → `action_requests` row → `approvals` row → `execution_grants` row → `orders` row. The executor has `SELECT` only on `approvals` (row locks would need `UPDATE`), so in T4 it reads the approval without a row lock while it holds the request lock; every writer of an approval (T2, T3, revocation, the sweeper) locks the request first, so the approval cannot change during T4. Service logins set `lock_timeout = 5s`.
 
+## Audit trail
+`audit_events` (0002, append-only since 0008) is the record from which an operator reconstructs any action request's history. Every state change of a request is written in the same transaction as exactly one audit event, and the events of one request carry one correlation id (the request's, from T1 on; the reviewer call's own id and the reviewer id go into the T2 payload). Payloads hold ids, reason codes, tool id/version and the decision effect only: never argument values, API keys, key hashes, tokens or passwords.
+
+Catalogue (`agentguard.domain.audit.CATALOGUE`, the single authoritative list; a unit test scans `src/` with `ast` and fails if an emitted `event_type` is not catalogued or a catalogued one is never emitted):
+
+| Event | Actor | Request state after | Emitted by |
+|---|---|---|---|
+| `action.requested` | agent | `DENIED` / `PENDING_APPROVAL` / `AUTHORIZED` by `effect` | T1 |
+| `action.approval_requested` | service (gateway) | unchanged | T1 |
+| `action.approved` / `action.rejected` | reviewer | `AUTHORIZED` / `REJECTED` | T2 |
+| `action.approval_expired` | service (gateway) | `EXPIRED` | T2 |
+| `action.grant_issued` | service (gateway) | `EXECUTING` | T3 |
+| `action.executed` | service (executor) | `SUCCEEDED` | T4 |
+| `action.expired` | service | `EXPIRED` | T3 (approval no longer valid), T4 (grant or approval expired) |
+| `action.revoked` | service | `REVOKED` | T2, T3, T4 (policy no longer published) |
+| `action.failed` / `action.integrity_error` | service (executor) | `FAILED` | T4 |
+| `action.outcome_unknown` | service (gateway) | `UNKNOWN` | executor unreachable / unknown answer |
+| `action.execution_refused` | service (executor) | unchanged | T4 refusal (grant not usable, request not `EXECUTING`) |
+| `api_credential.issued` / `.revoked` | operator-cli | not a request event (no correlation id) | key CLI |
+
+Each entry also lists the exact payload key sets its emitting code paths write (for example `action.revoked` has the T2, T3 and T4 shapes). `FORBIDDEN_PAYLOAD_KEYS` = `arguments`, `args`, `args_canonical`, `amount_minor`, `currency`, `order_id`, `key`, `key_hash`, `token`, `password`, at any depth.
+
+`verify_chain(events, current_state)` (pure) replays one request's events in id order from `RECEIVED` through the state machine and reports every violation: first event not `action.requested`, an event type that is not a catalogued request event, an illegal transition, a replayed final state different from the stored one, more than one correlation id or request id, a missing correlation id, an actor type not allowed for the event, a payload key set not in the catalogue, a forbidden key, an `action.requested` with an unknown effect. Replaying states (not only counting events) is what catches an event in the wrong place, such as an `action.executed` on a `DENIED` request.
+
+Append-only (0008): `trg_audit_events_append_only` (BEFORE UPDATE OR DELETE, per row) and `trg_audit_events_no_truncate` (BEFORE TRUNCATE, per statement) raise SQLSTATE 23514 with the pseudo-constraint `audit_events_append_only`, also for the table owner. The application roles only ever had `INSERT` (and the gateway `SELECT`), so the triggers are defence in depth against them and protection against accidental owner writes; they do not stop a superuser who disables them (see THREAT_MODEL T13). Indexes `(tenant_id, (payload->>'request_id'), id)` and `(tenant_id, correlation_id, id)` serve tracing.
+
+Trace CLI (operator, admin URL, runs in the `migrate` container): `python -m agentguard.cli.audit trace --tenant <slug> (--request <uuid> | --correlation <uuid>)` prints one JSON line per event (`id, occurred_at, event_type, actor_type, actor_id, correlation_id, payload`) and, with `--request`, a final `{"request_id", "current_state", "violations"}` line from `verify_chain`. One `REPEATABLE READ, READ ONLY` transaction, every query filtered by the tenant's id. Exit 0 no violations, 3 violations, 2 unknown tenant/request/correlation (one fixed message, no input echoed), 1 database error.
+
 ## Database roles
 The application roles are `NOLOGIN` group roles created by migration 0003 (grants on `api_credentials` added by 0004, `action_requests` by 0005, `execution_grants`/`refunds` by 0006, `approvals` by 0007). The services connect as login users that inherit from them, created or updated idempotently by `python -m agentguard.cli.db bootstrap-logins` (run as the migration owner): `gateway_app` → `agentguard_gateway`, `executor_app` → `agentguard_executor`, `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION`, passwords from `AGENTGUARD_GATEWAY_DB_PASSWORD` / `AGENTGUARD_EXECUTOR_DB_PASSWORD` (required; hashed client-side to SCRAM-SHA-256, never printed or logged).
 
@@ -113,6 +143,7 @@ Grants not yet in place for tables that arrive later (approvals, grants) are add
 - At most one application of the local transactional effect per authorization; exactly one if the executor transaction commits.
 - No exactly-once guarantee for external systems. Future external tools need provider idempotency or explicit reconciliation; `UNKNOWN` stays `UNKNOWN` until verified.
 - No authorization bypass by the agent within the threat model in `THREAT_MODEL.md`. A compromised gateway, executor, database or host is out of scope.
+- The audit trail is append-only against the application roles and accidental owner writes, and verifiable per request (`verify_chain`); it is not tamper-evident against a database superuser until the v0.2 hash chain.
 
 ## Out of scope for v0.1
 Policy publication API, simulation and diff (v0.2), web UI, MCP proxy, arbitrary HTTP/SQL/shell tools, real payments, SSO, Kubernetes, queues.

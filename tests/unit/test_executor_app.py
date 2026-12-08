@@ -4,6 +4,7 @@ The T4 store is replaced by a fake, so these pin the HTTP contract; T4 itself is
 by tests/unit/test_execution_logic.py and the owner-run integration tests.
 """
 
+import logging
 import uuid
 from collections.abc import Iterator
 from typing import Any
@@ -281,3 +282,26 @@ def test_only_a_grant_id_is_accepted(
     assert response.json()["code"] == "INVALID_REQUEST"
     assert MARKER not in response.text
     assert executions.calls == []
+
+
+# --- correlation id (logs only) -----------------------------------------------------------
+
+
+def test_gateway_correlation_id_reaches_the_executor_logs_only(
+    client: TestClient, executions: FakeExecutions, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="agentguard")
+    correlation = str(uuid.uuid4())
+
+    refused = _post(
+        client, _body(), Authorization="Bearer wrong", **{"X-Correlation-Id": correlation}
+    )
+    accepted = _post(client, _body(), **AUTH, **{"X-Correlation-Id": correlation})
+
+    assert refused.status_code == 401
+    [record] = [r for r in caplog.records if r.name == "agentguard.executor.main"]
+    assert record.getMessage() == f"[correlation_id={correlation}] executor authentication failed"
+    # T4 is still called with the grant id alone.
+    assert accepted.status_code == 200
+    assert executions.calls == [GRANT]
+    assert correlation not in accepted.text

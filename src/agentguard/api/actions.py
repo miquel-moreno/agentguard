@@ -37,6 +37,7 @@ from agentguard.api.problems import ProblemError
 from agentguard.auth.dependencies import require_agent
 from agentguard.auth.principal import Principal
 from agentguard.config import Settings
+from agentguard.correlation import CORRELATION_ID_HEADER, bind_correlation, current_correlation
 from agentguard.domain.actions import ActionState
 from agentguard.domain.canonical import JsonValue
 from agentguard.domain.strict_json import StrictJsonError, StrictJsonErrorCode, parse_strict_json
@@ -54,7 +55,6 @@ router = APIRouter(prefix="/v1", tags=["actions"])
 
 MAX_ACTION_BODY_BYTES = 16 * 1024
 IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
-CORRELATION_ID_HEADER = "X-Correlation-Id"
 
 _IDEMPOTENCY_KEY = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _HEX = "[0-9a-fA-F]"
@@ -191,9 +191,12 @@ async def idempotency_key(request: Request) -> str:
 
 
 async def correlation_id(request: Request) -> uuid.UUID:
+    """The inbound id; if absent, the one the middleware generated (so the stored id and
+    the response header agree), or a fresh one without the middleware."""
     values = request.headers.getlist(CORRELATION_ID_HEADER)
     if not values:
-        return uuid.uuid4()
+        generated = current_correlation()
+        return generated if generated is not None else uuid.uuid4()
     if len(values) != 1 or _UUID_TEXT.fullmatch(values[0]) is None:
         raise _problem(
             400,
@@ -283,6 +286,9 @@ def submit_action(
             f"This {IDEMPOTENCY_KEY_HEADER} was already used for a different request.",
             "IDEMPOTENCY_CONFLICT",
         ) from None
+    # From here on, logs and the X-Correlation-Id response header name the request's
+    # stored correlation id (a replay's may differ from this call's).
+    bind_correlation(result.action.correlation_id)
     if not result.created:
         return _action_response(200, result.action)  # a replay never re-dispatches
     action = result.action
@@ -302,4 +308,5 @@ def read_action(
     action = None if parsed is None else store.get(principal, parsed)
     if action is None:
         raise not_found()
+    bind_correlation(action.correlation_id)
     return JSONResponse(status_code=200, content=action_body(action))

@@ -7,7 +7,8 @@ approved (POST /v1/approvals/{id}/approve); T3 checks the approval itself.
    approval required, policy no longer published) -> report the request's state.
    Database error -> nothing was dispatched; the request stays AUTHORIZED (the
    reconciler, T-011, expires it).
-2. Call the executor with only the grant id. A result -> report its state.
+2. Call the executor with only the grant id (and the request's correlation id, for the
+   executor's logs). A result -> report its state.
 3. Timeout, connection error, any non-200 or malformed answer -> the outcome is unknown:
    conditional EXECUTING -> UNKNOWN, which never overwrites a final state that T4 may
    already have committed; report whatever state the database then holds. No retry.
@@ -20,18 +21,18 @@ Logs carry fixed codes only, never request content.
 """
 
 import dataclasses
-import logging
 import uuid
 from typing import Protocol
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from agentguard.correlation import get_logger
 from agentguard.domain.actions import ActionState
 from agentguard.executor.client import ExecutorClient, ExecutorUnavailableError, UnavailableCode
 from agentguard.persistence.actions import StoredAction
 from agentguard.persistence.grants import GrantRefused, GrantStore
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 DISPATCH_FAILED = "DISPATCH_FAILED"
 
@@ -67,7 +68,7 @@ class Dispatcher:
             return Dispatched(dataclasses.replace(action, state=issued.state), issued.reason_code)
 
         try:
-            result = self._executor.execute(issued.grant_id)
+            result = self._executor.execute(issued.grant_id, action.correlation_id)
         except ExecutorUnavailableError as exc:
             logger.warning("executor outcome unknown: %s", exc.code.value)
             return self._unknown(tenant_id, action, exc.code)

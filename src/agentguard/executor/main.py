@@ -17,11 +17,12 @@ Checks, in order:
    503 on database errors (rolled back, nothing recorded).
 
 The token protects the executor; the internal network is defence in depth only.
-Problem bodies never contain request input.
+Problem bodies never contain request input. The gateway's `X-Correlation-Id` (the
+request's correlation id) is put in the executor's logs by CorrelationIdMiddleware and
+nowhere else: T4 decides from the grant alone and audits with the request's stored id.
 """
 
 import hmac
-import logging
 import re
 import uuid
 from collections.abc import AsyncIterator
@@ -32,14 +33,16 @@ from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy import Engine
 
+from agentguard.api.correlation import CorrelationIdMiddleware
 from agentguard.api.problems import ProblemError, install_problem_handlers
 from agentguard.config import Settings, require_executor_token
+from agentguard.correlation import get_logger
 from agentguard.db import build_engine
 from agentguard.domain.strict_json import StrictJsonError, parse_strict_json
 from agentguard.executor.client import EXECUTIONS_PATH, ExecutionResult, result_body
 from agentguard.executor.service import EngineExecutionStore, ExecutionStore
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 MAX_EXECUTION_BODY_BYTES = 1024
 UNAUTHORIZED_DETAIL = "Missing or invalid service credentials."
@@ -148,5 +151,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.engine = engine
     app.state.service_token = token.get_secret_value().encode("utf-8")
     install_problem_handlers(app)
+    app.add_middleware(CorrelationIdMiddleware)
     app.include_router(router)
     return app

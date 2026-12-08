@@ -1,15 +1,15 @@
 """Liveness (/healthz) and readiness (/readyz) endpoints."""
 
-import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 
+from agentguard.correlation import get_logger
 from agentguard.db import DatabaseProbe, get_database_probe
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 router = APIRouter(tags=["health"])
 

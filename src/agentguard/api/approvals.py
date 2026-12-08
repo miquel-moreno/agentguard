@@ -29,6 +29,7 @@ from agentguard.api.dispatch import Dispatched, Dispatcher
 from agentguard.api.problems import ProblemError
 from agentguard.auth.dependencies import require_reviewer
 from agentguard.auth.principal import Principal
+from agentguard.correlation import bind_correlation
 from agentguard.domain.approvals import ApprovalStatus, ApprovalView, ReviewReason, Verdict
 from agentguard.domain.canonical import JsonValue
 from agentguard.domain.execution import MAX_STORED_ARGS_BYTES
@@ -279,6 +280,8 @@ def _review(
     outcome = None if parsed is None else store.review(reviewer, parsed, verdict, correlation)
     if outcome is None:
         raise not_found()
+    # The decided request's chain: logs, dispatch and the X-Correlation-Id header.
+    bind_correlation(outcome.action.correlation_id)
     if outcome.reason is ReviewReason.REJECTED:
         body = review_body(
             outcome.approval_id, outcome.approval_status, outcome.action, outcome.reason.value

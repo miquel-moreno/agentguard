@@ -43,11 +43,13 @@ class InProcessExecutor:
     def __init__(self, engine: Engine) -> None:
         self.store = EngineExecutionStore(engine)
         self.calls: list[uuid.UUID] = []
+        self.correlation_ids: list[uuid.UUID] = []
         self.fail_before: UnavailableCode | None = None  # never reaches T4
         self.fail_after: UnavailableCode | None = None  # T4 commits, response lost
 
-    def execute(self, grant_id: uuid.UUID) -> ExecutionResult:
+    def execute(self, grant_id: uuid.UUID, correlation_id: uuid.UUID) -> ExecutionResult:
         self.calls.append(grant_id)
+        self.correlation_ids.append(correlation_id)
         if self.fail_before is not None:
             raise ExecutorUnavailableError(self.fail_before)
         outcome = self.store.execute(grant_id)

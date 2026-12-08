@@ -9,16 +9,16 @@ logged, never its message, which can quote SQL or values.
 """
 
 import json
-import logging
 from collections.abc import Mapping
 
 from fastapi import FastAPI, Request
 from fastapi.responses import Response
 from sqlalchemy.exc import SQLAlchemyError
 
+from agentguard.correlation import get_logger
 from agentguard.domain.canonical import JsonValue
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 PROBLEM_JSON = "application/problem+json"
 _STANDARD_MEMBERS = frozenset({"type", "title", "status", "detail", "instance"})

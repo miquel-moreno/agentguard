@@ -414,6 +414,8 @@ def test_approve_runs_t2_then_dispatches_and_reports_the_final_state(
     assert approvals.reviews == [(APPROVAL_ID, Verdict.APPROVE, correlation)]
     [(tenant_id, action)] = dispatcher.calls
     assert (tenant_id, action.id, action.state) == (TENANT, REQUEST_ID, ActionState.AUTHORIZED)
+    # The reviewer's own id goes to T2 (audit payload); the header names the request's chain.
+    assert response.headers.get_list("X-Correlation-Id") == [str(ACTION.correlation_id)]
 
 
 @pytest.mark.parametrize(
@@ -503,6 +505,7 @@ def test_conflicts_report_the_current_state_and_never_dispatch(
         state.value,
     )
     assert dispatcher.calls == []
+    assert response.headers["X-Correlation-Id"] == str(ACTION.correlation_id)
 
 
 @pytest.mark.parametrize("verb", ["approve", "reject"])
@@ -515,12 +518,17 @@ def test_deciding_an_invisible_approval_is_the_same_404(
     approval_id: object,
 ) -> None:
     detail = client.get(f"/v1/approvals/{uuid.uuid4()}", headers=_auth(reviewer_key))
+    inbound = str(uuid.uuid4())
 
-    response = client.post(f"/v1/approvals/{approval_id}/{verb}", headers=_auth(reviewer_key))
+    response = client.post(
+        f"/v1/approvals/{approval_id}/{verb}",
+        headers=_auth(reviewer_key, **{"X-Correlation-Id": inbound}),
+    )
 
     assert response.status_code == 404
     assert response.content == detail.content
     assert dispatcher.calls == []
+    assert response.headers["X-Correlation-Id"] == inbound  # nothing about the request
 
 
 @pytest.mark.parametrize("content", [b"", b"{}", b" {} ", b"{ }"])

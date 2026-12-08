@@ -245,6 +245,59 @@ def test_correlation_id_is_generated_when_absent(client: TestClient, agent_key: 
     assert uuid.UUID(body["correlation_id"]).version == 4
 
 
+def test_response_header_is_the_stored_correlation_id(
+    client: TestClient, agent_key: ApiKey
+) -> None:
+    first_id, second_id = uuid.uuid4(), uuid.uuid4()
+    created = _post(client, agent_key, _refund(), **{"X-Correlation-Id": str(first_id)})
+    assert created.headers.get_list("X-Correlation-Id") == [str(first_id)]
+
+    # A replay under another inbound id answers with the stored request's id.
+    replay = _post(client, agent_key, _refund(), **{"X-Correlation-Id": str(second_id)})
+    assert replay.status_code == 200
+    assert replay.json()["correlation_id"] == str(first_id)
+    assert replay.headers.get_list("X-Correlation-Id") == [str(first_id)]
+
+    read = client.get(
+        f"/v1/actions/{created.json()['id']}",
+        headers={"Authorization": f"Bearer {agent_key.value}", "X-Correlation-Id": str(second_id)},
+    )
+    assert read.headers.get_list("X-Correlation-Id") == [str(first_id)]
+
+
+def test_generated_correlation_id_is_stored_and_returned(
+    client: TestClient, agent_key: ApiKey, actions: FakeActions
+) -> None:
+    response = _post(client, agent_key, _refund())
+    stored = actions.calls[0][3]
+    assert response.headers["X-Correlation-Id"] == str(stored) == response.json()["correlation_id"]
+
+
+def test_errors_carry_the_inbound_or_a_generated_correlation_id(
+    client: TestClient, agent_key: ApiKey
+) -> None:
+    inbound = str(uuid.uuid4())
+    missing_key = _post(
+        client, agent_key, _refund(), idempotency_key=None, **{"X-Correlation-Id": inbound}
+    )
+    _problem(missing_key, 400, "IDEMPOTENCY_KEY_MISSING")
+    assert missing_key.headers["X-Correlation-Id"] == inbound
+
+    unauthenticated = client.get("/v1/actions/" + inbound, headers={"X-Correlation-Id": inbound})
+    assert unauthenticated.status_code == 401
+    assert unauthenticated.headers["X-Correlation-Id"] == inbound
+
+    unknown = client.get(
+        f"/v1/actions/{uuid.uuid4()}", headers={"Authorization": f"Bearer {agent_key.value}"}
+    )
+    assert unknown.status_code == 404
+    assert uuid.UUID(unknown.headers["X-Correlation-Id"]).version == 4
+
+    invalid = _post(client, agent_key, _refund(), **{"X-Correlation-Id": MARKER})
+    _problem(invalid, 400, "CORRELATION_ID_INVALID")
+    assert uuid.UUID(invalid.headers["X-Correlation-Id"]).version == 4
+
+
 def test_replay_returns_200_with_the_same_request(
     client: TestClient, agent_key: ApiKey, actions: FakeActions
 ) -> None:

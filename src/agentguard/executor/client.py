@@ -1,7 +1,9 @@
 """Gateway -> executor call and the wire format of its result.
 
 The gateway sends only `{"grant_id": "<uuid>"}` with `Authorization: Bearer <service
-token>`. It never sends arguments: the executor reads them from the database.
+token>` and `X-Correlation-Id: <the request's correlation id>`. It never sends arguments:
+the executor reads them from the database. The correlation id only goes into the
+executor's logs; the executor decides from the grant alone.
 
 Anything but a well-formed 200 result (timeout, connection error, any other status, a
 malformed body) raises ExecutorUnavailableError. The gateway then records `UNKNOWN`
@@ -18,6 +20,7 @@ from typing import Protocol
 import httpx
 from pydantic import SecretStr
 
+from agentguard.correlation import CORRELATION_ID_HEADER
 from agentguard.domain.actions import ActionState
 from agentguard.domain.canonical import JsonValue
 from agentguard.domain.strict_json import StrictJsonError, parse_strict_json
@@ -93,9 +96,9 @@ def parse_result(raw: bytes) -> ExecutionResult:
 
 
 class ExecutorClient(Protocol):
-    def execute(self, grant_id: uuid.UUID) -> ExecutionResult:
+    def execute(self, grant_id: uuid.UUID, correlation_id: uuid.UUID) -> ExecutionResult:
         """Ask the executor to run T4; raise ExecutorUnavailableError if the outcome is
-        not known."""
+        not known. `correlation_id` (the request's) is for the executor's logs only."""
 
     def close(self) -> None:
         """Release connections."""
@@ -119,12 +122,15 @@ class HttpExecutorClient:
             trust_env=False,
         )
 
-    def execute(self, grant_id: uuid.UUID) -> ExecutionResult:
+    def execute(self, grant_id: uuid.UUID, correlation_id: uuid.UUID) -> ExecutionResult:
         try:
             response = self._client.post(
                 EXECUTIONS_PATH,
                 json={"grant_id": str(grant_id)},
-                headers={"Authorization": f"Bearer {self._token.get_secret_value()}"},
+                headers={
+                    "Authorization": f"Bearer {self._token.get_secret_value()}",
+                    CORRELATION_ID_HEADER: str(correlation_id),
+                },
             )
         except httpx.TimeoutException:
             raise ExecutorUnavailableError(UnavailableCode.TIMEOUT) from None

@@ -1,0 +1,231 @@
+"""The audit event catalogue against the source that emits events (TASK-010).
+
+The source of `src/agentguard` is scanned with `ast`: every `event_type` literal it
+can emit must be catalogued and every catalogued event must be emitted somewhere. An
+emitted literal is a string assigned to an `EVENT_*` name, a `"event_type": "<literal>"`
+dict entry or an `event_type="<literal>"` keyword. Every module that writes
+`audit_events` must name its events that way, and every `EVENT_*` constant must be used.
+"""
+
+import ast
+from pathlib import Path
+
+import pytest
+
+import agentguard
+from agentguard.domain.actions import TRANSITIONS, ActionState
+from agentguard.domain.approvals import ApprovalStatus
+from agentguard.domain.audit import (
+    CATALOGUE,
+    FORBIDDEN_PAYLOAD_KEYS,
+    ActorType,
+    EventType,
+    Initial,
+    forbidden_keys,
+)
+from agentguard.persistence import approvals as approvals_module
+from agentguard.persistence import grants as grants_module
+
+SRC = Path(agentguard.__file__).resolve().parent
+CATALOGUE_MODULE = SRC / "domain" / "audit.py"
+SOURCES = sorted(p for p in SRC.rglob("*.py") if p != CATALOGUE_MODULE)
+
+
+def _tree(path: Path) -> ast.Module:
+    return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+
+
+def _str_constant(node: ast.expr | None) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _assigned(node: ast.AST) -> list[tuple[str, ast.expr | None]]:
+    """(target name, value) for simple `NAME = value` / `NAME: T = value` statements."""
+    if isinstance(node, ast.Assign):
+        return [(t.id, node.value) for t in node.targets if isinstance(t, ast.Name)]
+    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        return [(node.target.id, node.value)]
+    return []
+
+
+def _event_literals(tree: ast.Module) -> set[str]:
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        for name, value in _assigned(node):
+            literal = _str_constant(value)
+            if name.startswith("EVENT_") and literal is not None:
+                found.add(literal)
+        if isinstance(node, ast.Dict):
+            for key, value in zip(node.keys, node.values, strict=True):
+                literal = _str_constant(value)
+                if _str_constant(key) == "event_type" and literal is not None:
+                    found.add(literal)
+        if isinstance(node, ast.keyword) and node.arg == "event_type":
+            literal = _str_constant(node.value)
+            if literal is not None:
+                found.add(literal)
+    return found
+
+
+def _emitted() -> dict[str, list[Path]]:
+    emitted: dict[str, list[Path]] = {}
+    for path in SOURCES:
+        for literal in _event_literals(_tree(path)):
+            emitted.setdefault(literal, []).append(path)
+    return emitted
+
+
+def _writers() -> list[Path]:
+    return [p for p in SOURCES if "INSERT INTO audit_events" in p.read_text(encoding="utf-8")]
+
+
+# --- coverage, both directions ------------------------------------------------------------
+
+
+def test_the_scan_finds_the_known_emitters() -> None:
+    names = {p.relative_to(SRC).as_posix() for p in _writers()}
+    assert names == {
+        "persistence/actions.py",
+        "persistence/approvals.py",
+        "persistence/grants.py",
+        "executor/service.py",
+        "cli/keys.py",
+    }
+
+
+def test_every_emitted_event_type_is_catalogued() -> None:
+    uncatalogued = {
+        event: [p.relative_to(SRC).as_posix() for p in paths]
+        for event, paths in _emitted().items()
+        if event not in CATALOGUE
+    }
+    assert uncatalogued == {}
+
+
+def test_every_catalogued_event_type_is_emitted_somewhere() -> None:
+    assert set(CATALOGUE) - set(_emitted()) == set()
+
+
+def test_catalogue_keys_are_the_event_types() -> None:
+    assert set(CATALOGUE) == {e.value for e in EventType}
+    assert all(CATALOGUE[name].event_type.value == name for name in CATALOGUE)
+
+
+@pytest.mark.parametrize("path", _writers(), ids=lambda p: p.relative_to(SRC).as_posix())
+def test_audit_writers_name_their_events_with_used_event_constants(path: Path) -> None:
+    tree = _tree(path)
+    constants = {
+        name
+        for node in ast.walk(tree)
+        for name, value in _assigned(node)
+        if name.startswith("EVENT_") and _str_constant(value) is not None
+    }
+    assert constants, "a module that writes audit_events must define EVENT_* constants"
+    used = {
+        node.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+    }
+    assert constants <= used, f"defined but never used: {sorted(constants - used)}"
+
+
+def test_actor_type_literals_in_the_source_are_known_actor_types() -> None:
+    literals: set[str] = set()
+    for path in SOURCES:
+        for node in ast.walk(_tree(path)):
+            for name, value in _assigned(node):
+                if name.endswith("ACTOR_TYPE") and (literal := _str_constant(value)):
+                    literals.add(literal)
+                if name.endswith("_ACTOR") and isinstance(value, ast.Tuple) and value.elts:
+                    first = _str_constant(value.elts[0])
+                    if first is not None:
+                        literals.add(first)
+    assert literals == {a.value for a in ActorType}
+
+
+# --- catalogue content --------------------------------------------------------------------
+
+
+def test_no_payload_shape_contains_a_forbidden_key() -> None:
+    offending = {
+        name: sorted(shape & FORBIDDEN_PAYLOAD_KEYS)
+        for name, spec in CATALOGUE.items()
+        for shape in spec.payload_shapes
+        if shape & FORBIDDEN_PAYLOAD_KEYS
+    }
+    assert offending == {}
+
+
+def test_forbidden_key_list_is_the_agreed_one() -> None:
+    assert {
+        "arguments",
+        "args",
+        "args_canonical",
+        "amount_minor",
+        "currency",
+        "order_id",
+        "key",
+        "key_hash",
+        "token",
+        "password",
+    } == FORBIDDEN_PAYLOAD_KEYS
+
+
+def test_forbidden_keys_are_found_at_any_depth() -> None:
+    payload = {"request_id": "x", "nested": {"list": [{"token": "t"}], "currency": "EUR"}}
+    assert forbidden_keys(payload) == {"token", "currency"}
+    assert forbidden_keys({"key_prefix": "abc", "keys": 1}) == frozenset()
+
+
+@pytest.mark.parametrize("name", sorted(CATALOGUE))
+def test_every_entry_is_well_formed(name: str) -> None:
+    spec = CATALOGUE[name]
+    assert spec.actor_types
+    assert spec.payload_shapes
+    assert len(set(spec.payload_shapes)) == len(spec.payload_shapes)
+    if spec.request_scoped:
+        assert all("request_id" in shape for shape in spec.payload_shapes)
+        assert name.startswith("action.")
+    else:
+        assert spec.leads_to is None
+    if isinstance(spec.leads_to, ActionState):
+        reachable = {target for targets in TRANSITIONS.values() for target in targets}
+        assert spec.leads_to in reachable
+
+
+def test_state_changes_of_the_catalogue() -> None:
+    leads_to = {name: spec.leads_to for name, spec in CATALOGUE.items()}
+    assert leads_to == {
+        "action.requested": Initial.BY_EFFECT,
+        "action.approval_requested": None,
+        "action.approved": ActionState.AUTHORIZED,
+        "action.rejected": ActionState.REJECTED,
+        "action.approval_expired": ActionState.EXPIRED,
+        "action.grant_issued": ActionState.EXECUTING,
+        "action.executed": ActionState.SUCCEEDED,
+        "action.expired": ActionState.EXPIRED,
+        "action.revoked": ActionState.REVOKED,
+        "action.failed": ActionState.FAILED,
+        "action.integrity_error": ActionState.FAILED,
+        "action.outcome_unknown": ActionState.UNKNOWN,
+        "action.execution_refused": None,
+        "api_credential.issued": None,
+        "api_credential.revoked": None,
+    }
+
+
+def test_emitter_state_maps_agree_with_the_catalogue() -> None:
+    # T3 ends without a grant: the request state it writes and the event it emits.
+    for state, event in grants_module._END_EVENTS.items():
+        assert CATALOGUE[event].leads_to is state
+    # T2: the approval status it writes, the request state that goes with it, the event.
+    request_state = {
+        ApprovalStatus.APPROVED: ActionState.AUTHORIZED,
+        ApprovalStatus.REJECTED: ActionState.REJECTED,
+        ApprovalStatus.EXPIRED: ActionState.EXPIRED,
+        ApprovalStatus.REVOKED: ActionState.REVOKED,
+    }
+    for status, event in approvals_module._EVENTS.items():
+        assert CATALOGUE[event].leads_to is request_state[status]
