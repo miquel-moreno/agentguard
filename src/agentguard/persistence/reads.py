@@ -19,8 +19,9 @@ own login (`gateway_app`), one transaction:
 The result travels back to the route in memory only. It is never written to a table,
 an audit payload or a log line.
 
-`reread` (an idempotent replay of a SUCCEEDED read) runs the same scoped `get_order` in
-a read-only transaction: it writes nothing and changes no state.
+R is the only read of `orders` for a read-only tool. A replay never reads (TASK-014,
+finding H01 of the external audit 2026-12-08): the re-read it used to run here served
+fresh data without the current policy, its lock or an audit event, and was removed.
 """
 
 import uuid
@@ -86,7 +87,6 @@ _INSERT_AUDIT = text(
     "VALUES (:tenant_id, :actor_type, :actor_id, :event_type, :correlation_id, "
     "CAST(:payload AS jsonb))"
 )
-_READ_ONLY_TRANSACTION = text("SET TRANSACTION READ ONLY")
 
 _END_EVENTS = {ActionState.SUCCEEDED: EVENT_READ_SERVED, ActionState.REVOKED: EVENT_REVOKED}
 
@@ -172,19 +172,9 @@ def serve_read(connection: Connection, principal: Principal, request_id: uuid.UU
     return ReadOutcome(end.state, end.reason.value, result)
 
 
-def reread(connection: Connection, principal: Principal, order_id: uuid.UUID) -> OrderView | None:
-    """The order as the agent may see it now (same scoping as R), or None."""
-    connection.execute(_READ_ONLY_TRANSACTION)
-    order = get_order(connection, principal, order_id)
-    return None if order is None else _view(order)
-
-
 class ReadStore(Protocol):
     def serve(self, principal: Principal, request_id: uuid.UUID) -> ReadOutcome:
         """Run R in its own transaction and commit it."""
-
-    def reread(self, principal: Principal, order_id: uuid.UUID) -> OrderView | None:
-        """Re-run the scoped read in a read-only transaction (replays)."""
 
 
 class EngineReadStore:
@@ -194,7 +184,3 @@ class EngineReadStore:
     def serve(self, principal: Principal, request_id: uuid.UUID) -> ReadOutcome:
         with self._engine.begin() as connection:
             return serve_read(connection, principal, request_id)
-
-    def reread(self, principal: Principal, order_id: uuid.UUID) -> OrderView | None:
-        with self._engine.begin() as connection:
-            return reread(connection, principal, order_id)

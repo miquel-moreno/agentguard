@@ -108,6 +108,29 @@ def test_rule_with_two_tool_is_is_rejected() -> None:
     assert _error_codes(_doc(rule)) == {("rules.0", "value_error")}
 
 
+def test_u3_require_approval_for_a_read_only_tool_is_rejected() -> None:
+    """B03 (external audit 2026-12-08, TASK-014): no coherent way to execute it."""
+    rule = _rule(
+        effect="require_approval", conditions=[{"type": "tool_is", "value": "orders.read"}]
+    )
+    assert _error_codes(_doc(rule)) == {("rules.0", "approval_for_read_only_tool")}
+
+
+@pytest.mark.parametrize(
+    ("effect", "tool"),
+    [
+        ("allow", "orders.read"),
+        ("deny", "orders.read"),
+        ("require_approval", "refund.create"),
+    ],
+)
+def test_u3_other_effects_for_read_only_tools_stay_valid(effect: str, tool: str) -> None:
+    rule = _rule(effect=effect, conditions=[{"type": "tool_is", "value": tool}])
+    document = parse_policy(_doc(rule))
+    assert document.rules[0].effect == effect
+    assert document.rules[0].conditions == [ToolIs(type="tool_is", value=tool)]
+
+
 def test_duplicate_rule_ids_are_rejected() -> None:
     assert _error_codes(_doc(_rule(id="same"), _rule(id="same", effect="deny"))) == {
         ("", "value_error")

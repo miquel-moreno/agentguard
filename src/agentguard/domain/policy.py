@@ -2,9 +2,16 @@
 
 A document is rejected as a whole if any part is unknown or ambiguous: unknown fields or
 condition types, a rule without exactly one `tool_is`, duplicate rule ids, a reason code
-reserved for the evaluator itself. Models are strict (no coercion: `"5000"` and `true`
-are not amounts) and frozen. All patterns here are fixed in code; nothing in a policy is
-ever interpreted as a regular expression or code.
+reserved for the evaluator itself, or a `require_approval` rule for a read-only tool.
+Models are strict (no coercion: `"5000"` and `true` are not amounts) and frozen. All
+patterns here are fixed in code; nothing in a policy is ever interpreted as a regular
+expression or code.
+
+Read-only tools (`agentguard.domain.tools.ToolSpec.read_only`) take `allow` or `deny`
+only (TASK-014, finding B03 of the external audit 2026-12-08): an approved read has no
+coherent way to be served in v0.1, so such a rule is a validation error
+(`approval_for_read_only_tool`) and a stored policy containing one is invalid
+(`POLICY_INVALID`, fail closed).
 """
 
 from typing import Annotated, Literal, Self
@@ -20,8 +27,15 @@ from pydantic import (
 from pydantic_core import PydanticCustomError
 
 from agentguard.domain.canonical import JsonValue
+from agentguard.domain.tools import TOOL_SPECS
 
 Effect = Literal["allow", "require_approval", "deny"]
+
+# Tool ids with a read-only registered version: `tool_is` names a tool id, not a
+# version, so one read-only version is enough to forbid `require_approval` for the id.
+READ_ONLY_TOOL_IDS = frozenset(
+    tool_id for (tool_id, _), spec in TOOL_SPECS.items() if spec.read_only
+)
 
 # Reason codes the evaluator and loader emit themselves; a rule may not reuse them, so a
 # reason code always tells whether a rule or the system produced the decision.
@@ -102,6 +116,12 @@ class Rule(_Strict):
             raise ValueError("a rule needs exactly one tool_is condition")
         if self.reason_code in SYSTEM_REASON_CODES:
             raise ValueError("reason_code is reserved for the evaluator")
+        if self.effect == "require_approval" and any(
+            isinstance(c, ToolIs) and c.value in READ_ONLY_TOOL_IDS for c in self.conditions
+        ):
+            raise PydanticCustomError(
+                "approval_for_read_only_tool", "require_approval is not allowed for this tool"
+            )
         return self
 
 

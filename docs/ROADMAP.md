@@ -5,11 +5,12 @@ Updated: 2026-12-08. Source of truth for phase status; task details live in `doc
 | Phase | Scope | Status |
 |---|---|---|
 | 0 Plan & environment | Plan, CapFence evaluation, hardened WSL2 environment, implementer guardrails | Done |
-| 1 Foundation | T-001 bootstrap, T-003 architecture/threat model/ADRs; T-002 CI (deferred to Phase 4, needs the GitHub repo) | Done (CI pending) |
+| 1 Foundation | T-001 bootstrap, T-003 architecture/threat model/ADRs; T-002 CI (moved to Phase 3R, gate C8) | Done (CI pending, now in Phase 3R) |
 | 2 Vertical slice | Schema and roles, API-key auth and tenant isolation, policy evaluator, action requests, separate executor with single-use grants, human approvals, correlated append-only audit | Done when TASK-010 passes |
-| 3 Security hardening | Reconciliation of UNKNOWN and expiry sweeper (T-011); revocation CLI and race tests with pause points (T-012); fault-injection matrix and hand-written scenario fixtures (T-013); read-only tools bypass the executor | Done when TASK-013 passes: T-011 (TASK-011), T-012 (TASK-012) and T-013 with read-only tools (TASK-013) done in code, pending their owner runs |
-| **Checkpoint: independent external audit** | See below | Next: independent external audit (blocked until TASK-013 passes) |
-| 4 Real agent + v0.1 | CI on GitHub Actions, real Claude agent example in `examples/` (including adversarial prompts), README quickstart, v0.1 release | Blocked by the checkpoint |
+| 3 Security hardening | Reconciliation of UNKNOWN and expiry sweeper (T-011); revocation CLI and race tests with pause points (T-012); fault-injection matrix and hand-written scenario fixtures (T-013); read-only tools bypass the executor | Implemented — external audit 2026-12-08 on `82b59b1`: **NO APTO**, remediation open |
+| **Checkpoint: independent external audit** | See below | Held 2026-12-08 on `82b59b1`: **NO APTO** |
+| **3R Audit remediation (in progress)** | Gates C1–C8 of the audit (see "Phase 3R gates"), including private CI (T-002, gate C8, moved here from Phase 4), reproducibility and a real two-process smoke | In progress: C1 (TASK-014) |
+| 4 Real agent + v0.1 | Real Claude agent example in `examples/` (including adversarial prompts), README quickstart, v0.1 release | **Blocked** (see the checkpoint) |
 | v0.2 | Policy lab (publish/simulate/diff), minimal reviewer UI, audit hash chain | Later |
 
 ## Mandatory checkpoint between Phase 3 and Phase 4
@@ -18,3 +19,39 @@ When every Phase 3 task has passed (owner-run integration tests green and commit
 2. The Tech Lead prepares a consolidated audit report: project status, implemented architecture versus design, technical decisions and ADRs, tests run and results, known limitations, open risks.
 3. The Tech Lead explains how to share the complete repository with the auditor.
 4. Phase 4 does not start until the audit findings have been reviewed and the product owner explicitly authorises continuing. The authorisation is recorded in this file with its date.
+
+### Outcome (2026-12-08)
+- **Result: NO APTO** for Phase 4, on snapshot `82b59b1` (TASK-013). 0 critical, 3 high (H01–H03), 8 medium (M01–M08), 5 low (B01–B05), 3 informative (I01–I03) findings.
+- Request (Tech Lead's consolidated report, Spanish): [`docs/audits/2026-12-08_phase3_audit_request.md`](audits/2026-12-08_phase3_audit_request.md).
+- Result (external audit, Spanish): [`docs/audits/2026-12-08_phase3_audit_result.md`](audits/2026-12-08_phase3_audit_result.md); findings in §4, gates C1–C8 in §8.
+- Remediation (Phase 3R) and private CI are authorised as remediation work; this is **not** an approval of Phase 4.
+
+Phase 4 starts only after **all** of the following; the authorisation will be recorded here with its date and commit:
+1. gates C1–C8 are PASS on a new, identified commit;
+2. a focused second external review of the changes and evidence has taken place;
+3. the Product Owner has explicitly authorised Phase 4.
+
+Phase 4 authorisation: not given.
+
+## Product Owner decisions (2026-12-08)
+- **C2 / H02 (time contract): option A.** A grant or approval is valid if it was valid at the authorization linearization point:
+  - the point is the final check inside T4, after all locks are held, measured with the database clock;
+  - the effect and the grant consumption happen atomically in the same transaction after that point;
+  - commit visibility may follow the deadline by the commit latency;
+  - the gap between check and write must be minimized;
+  - we do **not** claim "no commit after the deadline".
+- **C4 / M01 (economic limit): option B.** The approval and deny thresholds apply to the **cumulative amount per order**: already refunded + in-flight authorized + the new amount. It is not per action. It must be enforced again in T4 under the order lock.
+
+## Phase 3R gates
+Gates from §8 of the audit result. A gate is PASS only with evidence on an identified commit.
+
+| Gate | Findings | Planned task | Status |
+|---|---|---|---|
+| C1 | H01 (+ B03) | TASK-014 | In progress (TASK-014) |
+| C2 | H02 + B04 | TASK-016 | OPEN |
+| C3 | H03 + M06 | TASK-015 | OPEN |
+| C4 | M01 + M05 | TASK-017 | OPEN |
+| C5 | M02 | TASK-018 | OPEN |
+| C6 | M03 + M04 | TASK-019 | OPEN |
+| C7 | M07 + M08 | TASK-020 | OPEN |
+| C8 | CI, reproducibility, real two-process smoke | TASK-021 (+ owner actions) | OPEN |

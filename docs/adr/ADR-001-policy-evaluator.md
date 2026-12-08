@@ -15,7 +15,7 @@ Option 1.
 
 - Policy document: JSON validated with `extra="forbid"`; published versions are immutable and identified by id + SHA-256 of a canonical form.
 - Conditions (closed set): `tool_is`, `amount_lte`, `amount_gt`, `currency_eq`, `subject_in_scope`, `resource_tenant_matches`. Amounts are integer minor units.
-- Effects: `allow`, `require_approval`, `deny`.
+- Effects: `allow`, `require_approval`, `deny`. A rule whose `tool_is` names a read-only tool (`ToolSpec.read_only` in `agentguard.domain.tools`; today `orders.read`) may only be `allow` or `deny`: `require_approval` for it is a validation error (`approval_for_read_only_tool`), so a stored policy containing such a rule is invalid and T1 denies `POLICY_INVALID` (TASK-014, finding B03 of the external audit 2026-12-08; see ADR-002, read-only tools).
 - Semantics: `deny` beats `require_approval` beats `allow`; no match → `deny(NO_MATCHING_RULE)`; any evaluation error → `deny(EVALUATION_ERROR)`; missing published policy → `deny(NO_POLICY)`.
 - Forbidden: `eval`/`exec`, user-supplied regex, templates, network or DB access inside evaluation.
 

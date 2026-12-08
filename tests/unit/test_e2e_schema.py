@@ -101,7 +101,9 @@ def test_required_flows_are_covered(scenarios: list[dict[str, Any]]) -> None:
     reads = [s for s in requests if s.get("body", {}).get("tool") == "orders.read"]
     assert any(s.get("state") == "SUCCEEDED" and s["status"] == 201 for s in reads)
     assert any(s.get("state") == "DENIED" for s in reads)
-    assert any(s["status"] == 200 and s.get("result") for s in reads)  # replayed read
+    # A replayed read declares `result: null` (H01, TASK-014: a replay returns state only).
+    assert any(s["status"] == 200 and "result" in s and s["result"] is None for s in reads)
+    assert not any(s["status"] == 200 and s.get("result") for s in reads)
     # Over-balance: some scenario fails a refund for INSUFFICIENT balance.
     assert any("FAILED" in s["expect"]["states"].values() for s in scenarios)
 

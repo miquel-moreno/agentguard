@@ -29,6 +29,9 @@ build-backend = "uv_build"
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+# External audit documents are kept byte-for-byte as delivered (ruff also formats Python
+# code blocks inside Markdown).
+extend-exclude = ["docs/audits"]
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "UP", "N", "S", "SIM", "RUF"]

@@ -2,8 +2,12 @@
 
 - an in-scope `orders.read` is served by the gateway in R: SUCCEEDED, the result in the
   response, no grant, no executor call, `action.read_served` without result data;
-- a replay returns the stored state with the result re-read now (same scoping), writes
-  no event and changes no state;
+- a replay (same key, same arguments) returns the stored state only: 200, `result`
+  null, no read of `orders`, no event, whatever the stored state; fresh data needs a new
+  key, which goes through T1 + R (H01, external audit 2026-12-08, fixed in TASK-014);
+- the same key with other arguments is a 409;
+- a published policy with `require_approval` for a read-only tool is invalid: T1 denies
+  `POLICY_INVALID` and nothing is read (B03, TASK-014);
 - the 0010 trigger: AUTHORIZED -> SUCCEEDED only for a read-only tool without a grant,
   as gateway_app or even the owner;
 - the executor refuses a grant planted for a read-only request: FAILED INTEGRITY_ERROR;
@@ -13,6 +17,7 @@
 Owner-run only: `sudo docker compose --profile test run --rm tests`.
 """
 
+import copy
 import datetime
 import uuid
 from collections.abc import Iterator
@@ -23,10 +28,13 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Engine, create_engine, text
 
 from agentguard.domain.actions import ActionState
+from agentguard.domain.canonical import canonical_text, sha256_hex
 from agentguard.domain.execution import ReasonCode
 from agentguard.domain.tools import validate_tool_call
 from agentguard.persistence.actions import StoredAction, submit_action
+from agentguard.persistence.locks import lock_policy_exclusive
 from agentguard.persistence.reconcile import ReconcileOutcome, run_reconciliation
+from agentguard.seed import DEMO_POLICY_DOCUMENT
 from tests.integration.dbutil import (
     CHECK_VIOLATION,
     GATEWAY,
@@ -41,6 +49,8 @@ from tests.integration.revocation_support import (
     ALLOW_AMOUNT,
     enable_pause_points,
     grant_status,
+    policy_status,
+    revoke_policy_now,
     state,
     t4,
 )
@@ -103,12 +113,21 @@ def _grant_count(admin: Engine, request_id: uuid.UUID) -> int:
     return count
 
 
-def _unserved_read(gateway_engine: Engine, tenant: Tenant) -> StoredAction:
+def _refund_count_for(admin: Engine, request_id: uuid.UUID) -> int:
+    with admin.connect() as connection:
+        count: int = connection.execute(
+            text("SELECT count(*) FROM refunds WHERE action_request_id = :r"),
+            {"r": request_id},
+        ).scalar_one()
+    return count
+
+
+def _unserved_read(gateway_engine: Engine, tenant: Tenant, idem: str | None = None) -> StoredAction:
     """T1 for an in-scope orders.read, without R (as if the gateway died after T1)."""
     call = validate_tool_call("orders.read", 1, {"order_id": str(tenant.order_id)})
     with gateway_engine.begin() as connection:
         result = submit_action(
-            connection, tenant.agent, call, f"r-{uuid.uuid4().hex}", uuid.uuid4()
+            connection, tenant.agent, call, idem or f"r-{uuid.uuid4().hex}", uuid.uuid4()
         )
     assert result.action.state is ActionState.AUTHORIZED
     return result.action
@@ -149,23 +168,194 @@ def test_an_in_scope_read_is_served_without_grant_or_executor(
     assert_global_invariants(module_engine, tenant.slug, tenant.tenant_id)
 
 
-def test_a_replay_re_reads_the_result_and_writes_nothing(
+def test_i1_a_replay_returns_the_stored_state_only(
     module_engine: Engine, client: TestClient, key: str, tenant: Tenant
 ) -> None:
-    first = _post(client, key, read_body(tenant.order_id), "read-replay").json()
-    request_id = uuid.UUID(first["id"])
+    """H01 (TASK-014). Replaces TASK-013's test that required the replay to see the new
+    balance: that expectation encoded the bypass the external audit found."""
+    first = _post(client, key, read_body(tenant.order_id), "read-replay")
+    assert first.status_code == 201
+    assert first.json()["result"]["refunded_minor"] == 0  # served, with a result
+    request_id = uuid.UUID(first.json()["id"])
     refund = _post(client, key, refund_body(tenant.order_id, ALLOW_AMOUNT), "refund-between")
-    assert refund.json()["state"] == "SUCCEEDED"
+    assert refund.json()["state"] == "SUCCEEDED"  # the balance changed
     events_before = _events(module_engine, request_id)
 
     replay = _post(client, key, read_body(tenant.order_id), "read-replay")
 
     assert replay.status_code == 200
     assert (replay.json()["id"], replay.json()["state"]) == (str(request_id), "SUCCEEDED")
-    assert replay.json()["result"]["refunded_minor"] == ALLOW_AMOUNT  # read now, not stored
-    assert replay.json()["result"]["status"] == "PARTIALLY_REFUNDED"
+    assert replay.json()["result"] is None
+    assert "total_minor" not in replay.text and "refunded_minor" not in replay.text
     assert _events(module_engine, request_id) == events_before
     assert state(module_engine, request_id) is ActionState.SUCCEEDED
+    assert _grant_count(module_engine, request_id) == 0
+    assert _refund_count_for(module_engine, request_id) == 0
+
+    # Fresh data needs a new key: a new request, decided (T1) and served (R) on its own.
+    fresh = _post(client, key, read_body(tenant.order_id), "read-replay-fresh")
+    assert (fresh.status_code, fresh.json()["state"]) == (201, "SUCCEEDED")
+    assert fresh.json()["result"]["refunded_minor"] == ALLOW_AMOUNT
+    fresh_events = _events(module_engine, uuid.UUID(fresh.json()["id"]))
+    assert [e for e, _ in fresh_events] == ["action.requested", "action.read_served"]
+    assert_global_invariants(module_engine, tenant.slug, tenant.tenant_id)
+
+
+def test_i2_after_a_confirmed_policy_revocation_no_read_returns_data(
+    module_engine: Engine, client: TestClient, key: str, tenant: Tenant
+) -> None:
+    """H01 (TASK-014): the audit's scenario. Revoked through the revoke CLI's service
+    function; the order then changes; neither the replay nor a new key sees it."""
+    first = _post(client, key, read_body(tenant.order_id), "read-before-revoke")
+    assert first.status_code == 201 and first.json()["result"] is not None
+    request_id = uuid.UUID(first.json()["id"])
+    revoke_policy_now(module_engine, tenant)
+    assert policy_status(module_engine, tenant) == "revoked"
+    with module_engine.begin() as connection:  # the order data changes
+        connection.execute(
+            text("UPDATE orders SET total_minor = total_minor + 1234 WHERE id = :o"),
+            {"o": tenant.order_id},
+        )
+    events_before = _events(module_engine, request_id)
+
+    replay = _post(client, key, read_body(tenant.order_id), "read-before-revoke")
+
+    assert replay.status_code == 200
+    assert (replay.json()["state"], replay.json()["result"]) == ("SUCCEEDED", None)
+    assert "total_minor" not in replay.text
+    assert _events(module_engine, request_id) == events_before
+
+    fresh = _post(client, key, read_body(tenant.order_id), "read-after-revoke")
+
+    assert fresh.status_code == 201
+    body = fresh.json()
+    assert (body["state"], body["result"]) == ("DENIED", None)
+    assert body["decision"] == {  # the existing fail-closed decision: no published policy
+        "effect": "deny",
+        "reason_code": "NO_POLICY",
+        "rule_id": None,
+        "policy_version_id": None,
+    }
+    assert "total_minor" not in fresh.text
+    fresh_id = uuid.UUID(body["id"])
+    assert [e for e, _ in _events(module_engine, fresh_id)] == ["action.requested"]
+    assert _grant_count(module_engine, fresh_id) == 0
+    assert_global_invariants(module_engine, tenant.slug, tenant.tenant_id)
+
+
+def test_i2_a_replay_during_a_policy_revocation_returns_state_only_without_waiting(
+    module_engine: Engine, client: TestClient, key: str, tenant: Tenant
+) -> None:
+    """The other order of the replay/revocation race: the exclusive policy lock is held,
+    as by a revocation that has not committed. The replay reads nothing, so it neither
+    waits for the lock (a wait would end in the gateway's lock timeout, 503) nor serves
+    data."""
+    first = _post(client, key, read_body(tenant.order_id), "read-during-revoke")
+    assert first.status_code == 201 and first.json()["result"] is not None
+    request_id = uuid.UUID(first.json()["id"])
+    events_before = _events(module_engine, request_id)
+
+    with module_engine.connect() as holder, holder.begin():
+        lock_policy_exclusive(holder, tenant.policy_id)
+        replay = _post(client, key, read_body(tenant.order_id), "read-during-revoke")
+
+    assert replay.status_code == 200
+    assert (replay.json()["state"], replay.json()["result"]) == ("SUCCEEDED", None)
+    assert _events(module_engine, request_id) == events_before
+    assert_global_invariants(module_engine, tenant.slug, tenant.tenant_id)
+
+
+def test_i3_the_same_key_with_other_arguments_is_a_conflict(
+    module_engine: Engine, client: TestClient, key: str, tenant: Tenant
+) -> None:
+    first = _post(client, key, read_body(tenant.order_id), "read-conflict")
+    assert first.status_code == 201
+    request_id = uuid.UUID(first.json()["id"])
+    events_before = _events(module_engine, request_id)
+
+    conflict = _post(client, key, read_body(uuid.uuid4()), "read-conflict")
+
+    assert conflict.status_code == 409
+    assert conflict.json()["code"] == "IDEMPOTENCY_CONFLICT"
+    assert "result" not in conflict.json()
+    assert _events(module_engine, request_id) == events_before
+    assert_global_invariants(module_engine, tenant.slug, tenant.tenant_id)
+
+
+def test_i4_a_replay_of_a_read_that_did_not_succeed_returns_state_only(
+    module_engine: Engine,
+    gateway_engine: Engine,
+    client: TestClient,
+    key: str,
+    tenant: Tenant,
+    first_seed_counts: Any,
+) -> None:
+    # AUTHORIZED: T1 committed, R never ran (the R-fault scenario's leftover).
+    unserved = _unserved_read(gateway_engine, tenant, "read-unserved")
+    replay = _post(client, key, read_body(tenant.order_id), "read-unserved")
+    assert replay.status_code == 200
+    assert replay.json()["id"] == str(unserved.id)
+    assert (replay.json()["state"], replay.json()["result"]) == ("AUTHORIZED", None)
+    assert [e for e, _ in _events(module_engine, unserved.id)] == ["action.requested"]
+    assert state(module_engine, unserved.id) is ActionState.AUTHORIZED  # R not run either
+
+    # DENIED: an order outside the agent's scope.
+    other = make_tenant(module_engine)
+    denied = _post(client, key, read_body(other.order_id), "read-denied")
+    assert (denied.status_code, denied.json()["state"]) == (201, "DENIED")
+    denied_id = uuid.UUID(denied.json()["id"])
+    replay = _post(client, key, read_body(other.order_id), "read-denied")
+    assert replay.status_code == 200
+    assert (replay.json()["state"], replay.json()["result"]) == ("DENIED", None)
+    assert [e for e, _ in _events(module_engine, denied_id)] == ["action.requested"]
+    assert_global_invariants(module_engine, tenant.slug, tenant.tenant_id)
+
+
+def test_i5_a_published_policy_requiring_approval_for_a_read_fails_closed(
+    module_engine: Engine, client: TestClient, key: str, tenant: Tenant
+) -> None:
+    """B03 (TASK-014): such a policy is invalid; T1 denies POLICY_INVALID, nothing read."""
+    document = copy.deepcopy(DEMO_POLICY_DOCUMENT)
+    rules = document["rules"]
+    assert isinstance(rules, list)
+    for rule in rules:
+        assert isinstance(rule, dict)
+        if rule["id"] == "orders-read-in-scope":
+            rule["effect"] = "require_approval"
+    with module_engine.begin() as connection:  # published, hash consistent, rule invalid
+        connection.execute(
+            text(
+                "UPDATE policy_versions SET document = CAST(:document AS jsonb), "
+                "sha256 = :sha256 WHERE id = :p"
+            ),
+            {
+                "document": canonical_text(document),
+                "sha256": sha256_hex(document),
+                "p": tenant.policy_id,
+            },
+        )
+
+    response = _post(client, key, read_body(tenant.order_id), "read-invalid-policy")
+
+    assert response.status_code == 201
+    body = response.json()
+    assert (body["state"], body["result"]) == ("DENIED", None)
+    assert body["decision"] == {
+        "effect": "deny",
+        "reason_code": "POLICY_INVALID",
+        "rule_id": None,
+        "policy_version_id": str(tenant.policy_id),
+    }
+    assert "total_minor" not in response.text
+    request_id = uuid.UUID(body["id"])
+    assert [e for e, _ in _events(module_engine, request_id)] == ["action.requested"]
+    assert _grant_count(module_engine, request_id) == 0
+    with module_engine.connect() as connection:
+        approvals = connection.execute(
+            text("SELECT count(*) FROM approvals WHERE action_request_id = :r"),
+            {"r": request_id},
+        ).scalar_one()
+    assert approvals == 0
     assert_global_invariants(module_engine, tenant.slug, tenant.tenant_id)
 
 

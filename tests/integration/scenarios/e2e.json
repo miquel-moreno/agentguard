@@ -383,7 +383,7 @@
     },
     {
       "id": "S33",
-      "description": "An orders.read replay re-reads the order now and writes no event",
+      "description": "An orders.read replay returns the stored state only (result null, H01) and writes no event",
       "setup": {"order_total": 5000, "prior_refunds": []},
       "steps": [
         {"do": "request", "ref": "r1", "body": {"tool": "orders.read", "version": 1, "arguments": {"order_id": "$order"}},
@@ -392,8 +392,7 @@
         {"do": "request", "ref": "r2", "body": {"tool": "refund.create", "version": 1, "arguments": {"order_id": "$order", "amount_minor": 2000, "currency": "EUR"}},
          "status": 201, "state": "SUCCEEDED"},
         {"do": "request", "ref": "r1b", "key": "r1", "body": {"tool": "orders.read", "version": 1, "arguments": {"order_id": "$order"}},
-         "status": 200, "state": "SUCCEEDED",
-         "result": {"id": "$order", "status": "PARTIALLY_REFUNDED", "currency": "EUR", "total_minor": 5000, "refunded_minor": 2000}}
+         "status": 200, "state": "SUCCEEDED", "result": null}
       ],
       "expect": {"states": {"r1": "SUCCEEDED", "r2": "SUCCEEDED"}, "refunded_minor": 2000,
                  "events": ["action.requested", "action.read_served",

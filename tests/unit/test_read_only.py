@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 import pytest
 from fastapi import FastAPI
@@ -515,17 +515,21 @@ def test_t3_refuses_a_grant_for_a_read_only_tool(effect: str) -> None:
 
 
 class FakeReads:
-    """Stands in for R and the replay re-read; moves the stored request like R would."""
+    """Stands in for R; moves the stored request like R would. `serve` is its only
+    member: any other use of the read store is recorded in `other_calls` and raises."""
 
     def __init__(self, actions: FakeActions) -> None:
         self.actions = actions
         self.served: list[uuid.UUID] = []
-        self.reread_calls: list[uuid.UUID] = []
+        self.other_calls: list[str] = []
         self.outcome = ReadOutcome(
             ActionState.SUCCEEDED, "READ_SERVED", OrderView(ORDER_ID, "EUR", 3_000, 0)
         )
-        self.current = OrderView(ORDER_ID, "EUR", 3_000, 1_000)  # what a re-read sees
         self.fail: Exception | None = None
+
+    def __getattr__(self, name: str) -> NoReturn:
+        self.other_calls.append(name)
+        raise AssertionError(f"the read store has no {name} (H01: replays never read)")
 
     def serve(self, principal: Principal, request_id: uuid.UUID) -> ReadOutcome:
         self.served.append(request_id)
@@ -536,10 +540,6 @@ class FakeReads:
                 updated = dataclasses.replace(stored, state=self.outcome.state)
                 self.actions.rows[slot] = (owner, updated)
         return self.outcome
-
-    def reread(self, principal: Principal, order_id: uuid.UUID) -> OrderView | None:
-        self.reread_calls.append(order_id)
-        return self.current
 
 
 class NeverDispatched:
@@ -607,20 +607,20 @@ def test_a_new_read_is_served_by_r_with_its_result(http: Http, reads: FakeReads)
         "refunded_minor": 0,
     }
     assert reads.served == [uuid.UUID(body["id"])]
-    assert reads.reread_calls == []
+    assert reads.other_calls == []
 
 
-def test_a_replay_returns_the_stored_state_and_re_reads_the_result(
-    http: Http, reads: FakeReads
-) -> None:
+def test_a_replay_returns_the_stored_state_only(http: Http, reads: FakeReads) -> None:
+    """H01 (TASK-014): replaces TASK-013's expectation of a fresh result on replay."""
     first = _post(http).json()
+    assert first["result"] is not None
     replay = _post(http)
     assert replay.status_code == 200
     assert replay.json()["id"] == first["id"]
     assert replay.json()["state"] == "SUCCEEDED"
-    assert replay.json()["result"]["refunded_minor"] == 1_000  # fresh, not the first one
-    assert len(reads.served) == 1  # R ran once
-    assert reads.reread_calls == [ORDER_ID]
+    assert replay.json()["result"] is None
+    assert len(reads.served) == 1  # R ran once, for the new request only
+    assert reads.other_calls == []
 
 
 def test_a_denied_read_has_a_null_result_and_is_not_served(
@@ -632,7 +632,7 @@ def test_a_denied_read_has_a_null_result_and_is_not_served(
     assert (response.json()["state"], response.json()["result"]) == ("DENIED", None)
     replay = _post(http)
     assert (replay.status_code, replay.json()["result"]) == (200, None)
-    assert reads.served == [] and reads.reread_calls == []
+    assert reads.served == [] and reads.other_calls == []
 
 
 def test_a_revoked_read_has_a_null_result(http: Http, reads: FakeReads) -> None:
@@ -641,7 +641,7 @@ def test_a_revoked_read_has_a_null_result(http: Http, reads: FakeReads) -> None:
     assert (response.status_code, response.json()["state"]) == (201, "REVOKED")
     assert response.json()["result"] is None
     replay = _post(http)
-    assert replay.json()["result"] is None and reads.reread_calls == []
+    assert replay.json()["result"] is None and reads.other_calls == []
 
 
 def test_a_database_error_in_r_is_503_without_a_result(

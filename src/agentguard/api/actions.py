@@ -26,9 +26,15 @@ Read-only tools (TASK-013, `agentguard.domain.tools.is_read_only`) never reach s
 a new AUTHORIZED request is served by transaction R (`agentguard.persistence.reads`),
 without a grant or the executor, and the body gains `result` (the order fields
 `orders.read` defines; null when nothing was served). A database error in R is a 503
-(the request stays AUTHORIZED; the reconciler expires it). A replay of a served read
-returns the stored state with `result` re-read now under the same scoping, writing
-nothing. The result is never persisted and never logged.
+(the request stays AUTHORIZED; the reconciler expires it). The result is never
+persisted and never logged.
+
+Replays of a read-only tool (TASK-014, finding H01 of the external audit 2026-12-08):
+a replay returns the stored state only, status 200 (the replay indicator: a new request
+is 201) and `result` always null, whatever the stored state; it reads nothing from
+`orders` and writes nothing. Re-reading on replay would serve fresh data without the
+current policy, its lock or an audit event. Fresh data needs a new idempotency key,
+which goes through T1 and R.
 """
 
 import dataclasses
@@ -47,14 +53,13 @@ from agentguard.auth.dependencies import require_agent
 from agentguard.auth.principal import Principal
 from agentguard.config import Settings
 from agentguard.correlation import CORRELATION_ID_HEADER, bind_correlation, current_correlation
-from agentguard.domain.actions import ActionState, resource_id
+from agentguard.domain.actions import ActionState
 from agentguard.domain.canonical import JsonValue
 from agentguard.domain.reads import OrderView, order_result
 from agentguard.domain.strict_json import StrictJsonError, StrictJsonErrorCode, parse_strict_json
 from agentguard.domain.tools import (
     ArgError,
     ToolArgsError,
-    ToolCall,
     UnknownToolError,
     is_read_only,
     validate_tool_call,
@@ -275,23 +280,21 @@ def _read_response(status: int, action: StoredAction, result: OrderView | None) 
 
 
 def _read_only_response(
-    principal: Principal, call: ToolCall, created: bool, action: StoredAction, reads: ReadStore
+    principal: Principal, created: bool, action: StoredAction, reads: ReadStore
 ) -> Response:
     """A read-only tool's request after T1: never a grant, never the executor.
 
     New and AUTHORIZED: transaction R serves it (a database error there is a 503; the
-    request then stays AUTHORIZED until the reconciler expires it). Replay of a served
-    read: the stored state, with `result` re-read now under the same scoping (nothing is
-    written). Anything else (denied, revoked, expired): `result` is null.
+    request then stays AUTHORIZED until the reconciler expires it). New in any other
+    state (denied): `result` null. Replay, whatever the stored state: 200, the stored
+    state only, `result` null, the read store untouched (H01, TASK-014).
     """
-    if created and action.state is ActionState.AUTHORIZED:
+    if not created:
+        return _read_response(200, action, None)
+    if action.state is ActionState.AUTHORIZED:
         served = reads.serve(principal, action.id)
         return _read_response(201, dataclasses.replace(action, state=served.state), served.result)
-    result: OrderView | None = None
-    order_id = resource_id(call)
-    if not created and action.state is ActionState.SUCCEEDED and order_id is not None:
-        result = reads.reread(principal, order_id)
-    return _read_response(201 if created else 200, action, result)
+    return _read_response(201, action, None)
 
 
 # --- routes -------------------------------------------------------------------------------
@@ -350,7 +353,7 @@ def submit_action(
     # stored correlation id (a replay's may differ from this call's).
     bind_correlation(result.action.correlation_id)
     if is_read_only(call.tool_id, call.version):
-        return _read_only_response(principal, call, result.created, result.action, reads)
+        return _read_only_response(principal, result.created, result.action, reads)
     if not result.created:
         return _action_response(200, result.action)  # a replay never re-dispatches
     action = result.action

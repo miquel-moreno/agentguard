@@ -48,9 +48,11 @@ No secret defaults in code; fake dev defaults only in `compose.yaml`.
   same transaction; `GET /v1/actions/{id}` (never a result).
 - Read-only tools (`orders.read`; `read_only` in `TOOL_SPECS` and `tool_definitions`, 0010):
   a new `allow` is served by the gateway in transaction R (no grant, no executor) and the
-  body adds `"result": {id, status, currency, total_minor, refunded_minor}`; a replay re-reads
-  it under the same scoping and writes nothing; `null` when nothing was served. Results are
-  never persisted, logged or audited (`action.read_served` is `{request_id, reason_code}`).
+  body adds `"result": {id, status, currency, total_minor, refunded_minor}`; `null` when
+  nothing was served. A replay (200) returns the stored state only, `result` always `null`,
+  nothing read or written (H01, TASK-014); fresh data needs a new key. Results are never
+  persisted, logged or audited (`action.read_served` is `{request_id, reason_code}`).
+  No `require_approval` rule for a read-only tool (B03: invalid policy, T1 `POLICY_INVALID`).
 - Reviewer keys only (agent keys → 403): `GET /v1/approvals?status=&limit=&after=`,
   `GET /v1/approvals/{id}` (arguments = stored canonical form), `POST /v1/approvals/{id}/approve`
   (T2, then executed before the response) and `/reject` (body empty or `{}`). Other tenant,
