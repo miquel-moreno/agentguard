@@ -3,11 +3,11 @@
 /.bashrc
 /.gitconfig
 /.gitmodules
-/.idea/
+/.idea
 /.mcp.json
 /.profile
 /.ripgreprc
-/.vscode/
+/.vscode
 /.zprofile
 /.zshrc
 /.claude/
