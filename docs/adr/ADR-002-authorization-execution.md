@@ -40,7 +40,7 @@ Exactly one of: revocation commits first → T4 sees revoked policy → `REVOKED
 ### Implementation notes (TASK-008)
 - **Advisory locks implemented** in `agentguard.persistence.locks`: `lock_policy_shared` / `lock_policy_exclusive` use `pg_advisory_xact_lock_shared` / `pg_advisory_xact_lock` with the two-int key `(0x41475056, first 32 bits of the policy version UUID)`. Transaction-scoped, so a pooled connection never keeps one. Key collisions between versions only over-serialise. T3 and T4 take the shared lock; the integration tests take the exclusive one to revoke.
 - **T4 lock sequence**: read the grant without a lock (only to learn its tenant and request) → read the request's immutable `policy_version_id` → shared policy lock → `FOR UPDATE` request → (approval, read only, TASK-009) → grant → order; then re-read the grant's status and `expires_at > clock_timestamp()` in a separate statement, so expiry is judged after every lock is held.
-- **Executor fails closed** for any request whose effect is not `allow` (since TASK-009: except `require_approval` with a valid approval), and for tools without an executor handler (`orders.read` → `FAILED UNSUPPORTED_TOOL`).
+- **Executor fails closed** for any request whose effect is not `allow` (since TASK-009: except `require_approval` with a valid approval), and for tools without an executor handler (`FAILED UNSUPPORTED_TOOL`). Since TASK-013 a grant for a read-only tool (`orders.read`) is `FAILED INTEGRITY_ERROR`: read-only tools never get a grant (see "Read-only tools").
 - **Grant status after a non-effect outcome**: `EXPIRED` (expired, revoked, failed, integrity error). `CONSUMED` only together with the effect, so `CONSUMED` ⇔ `SUCCEEDED`.
 - **Refusal vs. conclusion**: a grant that is not `ISSUED` (used, expired, unknown) or a request not in `EXECUTING` (e.g. already `UNKNOWN` after a gateway timeout) is refused without any state change (audit `action.execution_refused`), so a late call can never turn `UNKNOWN` into a guess; reconciliation decides it (T-011).
 - `lock_timeout = 5s` is set on the `gateway_app` and `executor_app` logins by `bootstrap-logins`.
@@ -139,6 +139,24 @@ Scheduling (cron or a compose loop) is out of scope for v0.1: the operator runs 
 - vs T1, T1 first: the request commits on the old version and is swept. Revocation first: T1 re-selects and denies `NO_POLICY`.
 - vs the reconciler (both orders): exactly one of them changes the request; the other skips (`RACED`) or finds it final.
 - 200-iteration seeded stress (`tests/integration/test_revocation_stress.py`): no `40P01`, at most one refund per request, balances consistent, `CONSUMED` ⇔ `SUCCEEDED`, no `ISSUED` grant on a final request, every chain verifies; lock timeouts are counted, not failures.
+
+### Read-only tools (TASK-013)
+**Decision.** A tool registered as `read_only` (`TOOL_SPECS`, `tool_definitions.read_only`, migration 0010; today `orders.read` only) is served by the gateway in its own transaction R, right after T1, and never gets a grant.
+
+**No effect, so no grant.** Grants, fingerprints and the separate executor exist so that an *effect* can only happen once, as authorised, under a service that cannot decide. A read changes nothing, so there is nothing to make single-use. Routing it through T3/T4 would add a state change and a second service for no protection; worse, the executor would need `SELECT` on everything a read can return.
+
+**The policy is still enforced.** T1 decides as for any tool (an out-of-scope or other-tenant order → `deny NO_MATCHING_RULE`; no rule `allow`s a read-only tool otherwise). R then takes the shared policy lock and re-checks that the version is still `published` (else `REVOKED POLICY_NOT_PUBLISHED`, nothing read), so a read cannot be served under a version revoked between T1 and R: `revoke policy` either sweeps the `AUTHORIZED` request first or waits for R to commit.
+
+**Same scoping as `get_order`.** R reads with `get_order` as `gateway_app` (tenant and agent subject scopes), the query T1's facts used; an order no longer visible ends `REVOKED ORDER_NOT_VISIBLE`. The result `{id, status, currency, total_minor, refunded_minor}` is returned in the response only: never persisted, never logged, never in an audit payload (`action.read_served` is `{request_id, reason_code}`).
+
+**R, one transaction:** shared policy lock → request `FOR UPDATE` (still `AUTHORIZED`, `effect = allow`, no grant, read-only tool; else refused with no change) → policy status → read → conditional `AUTHORIZED → SUCCEEDED` → `action.read_served` → commit. Pause points `read.after_locks`, `read.before_commit`. A database error → 503 and the request stays `AUTHORIZED`; the reconciler expires it (R5 `DISPATCH_ABANDONED`).
+
+**Database guard.** The 0010 trigger allows `AUTHORIZED → SUCCEEDED` only for a request whose tool is `read_only` and that has no grant (23514 `action_requests_read_only_success`, the owner included); no other transition was added; the downgrade restores the 0006 function. `verify_chain` accepts `action.read_served` only from `AUTHORIZED` and only on a read-only tool's chain, and reports a grant on a read-only tool as `TOOL_KIND_MISMATCH`. T3 refuses a read-only tool (`READ_ONLY_TOOL`, nothing changes); T4 turns a planted grant into `FAILED INTEGRITY_ERROR`.
+
+**Replay.** A replay returns the stored state and re-reads the result now, in a read-only transaction under the same scoping (`null` unless the stored state is `SUCCEEDED`). It writes no event and changes no state. Chosen over returning the first result (which would require persisting it) and over a 409 (the agent did nothing wrong): the stored decision is replayed; the data is simply current, and a replay after the agent lost scope returns `null`.
+
+### Fault injection (TASK-013)
+`docs/FAULT_MATRIX.md` lists F1–F15 (fault, where injected, expected outcome, invariant, test). Faults are injected into the real code path: `Crash` callbacks at pause points (an `SQLAlchemyError`, so every caller takes its real database-error path), test-only httpx transports in front of the real executor app, a failing database login, a test-only audit trigger and a held row lock. A shared invariant check runs after every row.
 
 ## Required deterministic tests
 - T4 blocked by a test-held lock past `expires_at` → aborts `EXPIRED`, 0 effects (TASK-012).

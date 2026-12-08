@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 from pydantic import SecretStr, ValidationError
+from sqlalchemy import create_engine, text
+from sqlalchemy.exc import SQLAlchemyError
 
 import agentguard
 from agentguard import main as gateway_main
@@ -36,7 +38,9 @@ from agentguard.executor import main as executor_main
 from agentguard.testing import hooks
 from agentguard.testing.hooks import (
     POINTS,
+    Crash,
     Gate,
+    InjectedCrashError,
     PausePointsNotAllowedError,
     PausePointTimeoutError,
     pause_point,
@@ -187,6 +191,7 @@ def test_installed_uninstalls_even_when_the_block_fails(monkeypatch: pytest.Monk
 def test_the_points_are_the_agreed_ones() -> None:
     assert {
         "t1.after_policy_lock",
+        "t1.before_commit",  # TASK-013 (fault matrix F2)
         "t2.after_locks",
         "t3.after_locks",
         "t4.after_locks",
@@ -194,6 +199,8 @@ def test_the_points_are_the_agreed_ones() -> None:
         "reconcile.after_locks",
         "revoke.after_policy_lock",
         "revoke.after_sweep",
+        "read.after_locks",  # TASK-013 (transaction R)
+        "read.before_commit",  # TASK-013 (fault matrix F15)
     } == POINTS
 
 
@@ -214,6 +221,8 @@ def test_every_point_is_reached_by_its_transaction() -> None:
     src = Path(agentguard.__file__).resolve().parent
     expected = {
         "persistence/policies.py": {hooks.T1_AFTER_POLICY_LOCK},
+        "persistence/actions.py": {hooks.T1_BEFORE_COMMIT},
+        "persistence/reads.py": {hooks.READ_AFTER_LOCKS, hooks.READ_BEFORE_COMMIT},
         "persistence/approvals.py": {hooks.T2_AFTER_LOCKS},
         "persistence/grants.py": {hooks.T3_AFTER_LOCKS},
         "executor/service.py": {hooks.T4_AFTER_LOCKS, hooks.T4_BEFORE_COMMIT},
@@ -288,6 +297,46 @@ def test_a_released_gate_lets_everyone_through() -> None:
     for _ in range(3):
         gate()
     assert gate.passed == 3 and not gate.reached
+
+
+# --- Crash (TASK-013 fault injection) -----------------------------------------------------
+
+
+def test_a_crash_raises_a_database_error_for_the_first_callers_only() -> None:
+    crash = Crash(times=2)
+    for _ in range(2):
+        with pytest.raises(InjectedCrashError):
+            crash()
+    crash()  # later callers pass
+    assert crash.hits == 2
+    # Handled by every caller exactly like a database failure.
+    assert issubclass(InjectedCrashError, SQLAlchemyError)
+
+
+def test_a_crash_at_a_point_rolls_the_open_transaction_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A real SQLAlchemy transaction (in-memory SQLite, no server): the write before the
+    # point is gone, because the injected error leaves `begin()` like any database error.
+    _test_env(monkeypatch)
+    engine = create_engine("sqlite://")
+    try:
+        with engine.begin() as connection:
+            connection.execute(text("CREATE TABLE effects (id INTEGER PRIMARY KEY)"))
+        crash = Crash()
+        with hooks.installed({hooks.T4_BEFORE_COMMIT: crash}):
+            with pytest.raises(InjectedCrashError), engine.begin() as connection:
+                connection.execute(text("INSERT INTO effects (id) VALUES (1)"))
+                pause_point(hooks.T4_BEFORE_COMMIT)
+            with engine.begin() as connection:  # the point passes the second time
+                connection.execute(text("INSERT INTO effects (id) VALUES (2)"))
+                pause_point(hooks.T4_BEFORE_COMMIT)
+        with engine.connect() as connection:
+            rows = connection.execute(text("SELECT id FROM effects")).scalars().all()
+        assert rows == [2]
+        assert crash.hits == 1
+    finally:
+        engine.dispose()
 
 
 # --- startup refusal --------------------------------------------------------------------------

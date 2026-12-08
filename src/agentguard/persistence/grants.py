@@ -9,7 +9,8 @@ AUTHORIZED request:
 3. read `clock_timestamp()` (and the approval's status and deadline, the policy
    status) now that every lock is held, and let
    `agentguard.domain.approvals.decide_grant` decide:
-   - request no longer AUTHORIZED, or an effect other than allow/require_approval:
+   - request no longer AUTHORIZED, an effect other than allow/require_approval, or a
+     read-only tool (served by the gateway in transaction R, never granted; TASK-013):
      no grant, nothing changes;
    - require_approval whose approval is not APPROVED or has passed its deadline: the
      request becomes EXPIRED (audit `action.expired`), no grant;
@@ -46,6 +47,7 @@ from agentguard.domain.approvals import (
     decide_grant,
 )
 from agentguard.domain.canonical import JsonValue, canonical_text
+from agentguard.domain.tools import is_read_only
 from agentguard.persistence.locks import lock_policy_shared
 from agentguard.testing.hooks import T3_AFTER_LOCKS, pause_point
 
@@ -81,8 +83,8 @@ _READ_POLICY_ID = text(
     "SELECT policy_version_id FROM action_requests WHERE tenant_id = :tenant_id AND id = :id"
 )
 _LOCK_REQUEST = text(
-    "SELECT state, effect, policy_version_id, args_fingerprint, correlation_id "
-    "FROM action_requests WHERE tenant_id = :tenant_id AND id = :id FOR UPDATE"
+    "SELECT state, effect, tool_id, tool_version, policy_version_id, args_fingerprint, "
+    "correlation_id FROM action_requests WHERE tenant_id = :tenant_id AND id = :id FOR UPDATE"
 )
 _LOCK_APPROVAL = text(
     "SELECT id FROM approvals WHERE tenant_id = :tenant_id AND action_request_id = :id FOR UPDATE"
@@ -198,6 +200,7 @@ def issue_grant(
         policy_status=policy_status,
         approval=approval,
         now=now,
+        read_only=is_read_only(str(row.tool_id), int(row.tool_version)),
     )
     if isinstance(decision, RefuseGrant):
         return GrantRefused(state, decision.reason.value)

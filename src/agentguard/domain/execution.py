@@ -7,8 +7,9 @@ this order and the first failure wins:
 
 1. the grant is `ISSUED` (else: refuse, change nothing) and unexpired (else: grant and
    request `EXPIRED`);
-2. the request is `EXECUTING` (else: refuse, change nothing), and authorized by its
-   effect:
+2. the request is `EXECUTING` (else: refuse, change nothing), its tool is not read-only
+   (else `FAILED`, integrity error: read-only tools are served by the gateway without a
+   grant, TASK-013), and it is authorized by its effect:
    - `allow`: nothing more to check here;
    - `require_approval`: its approval exists and is `APPROVED` (else `FAILED`,
      integrity error: an EXECUTING request cannot legitimately lack one) and its
@@ -18,7 +19,8 @@ this order and the first failure wins:
 3. the fingerprint recomputed from the stored row equals both the request's
    `args_fingerprint` and the grant's fingerprint (else `FAILED`, integrity error);
 4. the policy version is still `published` (else `REVOKED`);
-5. the tool has an executor handler, the order exists in the request's tenant, the
+5. the tool has an executor handler (an effectful tool without one: `FAILED
+   UNSUPPORTED_TOOL`), the order exists in the request's tenant, the
    currencies match and the refundable balance suffices (else `FAILED`).
 
 Only when all pass does the service apply the effect. The executor never receives
@@ -39,6 +41,7 @@ from agentguard.domain.tools import (
     ToolArgsError,
     ToolCall,
     UnknownToolError,
+    is_read_only,
     validate_tool_call,
 )
 
@@ -206,6 +209,10 @@ def decide_execution(
         return Conclude(ActionState.EXPIRED, ReasonCode.GRANT_EXPIRED)
     if request.state is not ActionState.EXECUTING:
         return Refuse(ReasonCode.REQUEST_NOT_EXECUTING)
+    if is_read_only(request.tool_id, request.tool_version):
+        # T3 never issues a grant for a read-only tool (the gateway serves it in R), so
+        # one that exists was made outside the code paths (TASK-013, defence in depth).
+        return Conclude(ActionState.FAILED, ReasonCode.INTEGRITY_ERROR)
     failure = _authorization_failure(request, approval)
     if failure is not None:
         return failure

@@ -60,12 +60,37 @@ class RefundCreateArgsV1(OrderToolArgs):
     currency: Currency
 
 
-TOOLS: Mapping[tuple[str, int], type[ToolArgs]] = MappingProxyType(
+@dataclass(frozen=True, slots=True)
+class ToolSpec:
+    """A registered tool version.
+
+    `read_only`: the tool can have no effect. Its `allow` requests are served by the
+    gateway in transaction R (`agentguard.persistence.reads`): no execution grant, no
+    executor call (TASK-013). It mirrors `tool_definitions.read_only` (migration 0010
+    and the seed); a unit test keeps them in sync.
+    """
+
+    model: type[ToolArgs]
+    read_only: bool
+
+
+TOOL_SPECS: Mapping[tuple[str, int], ToolSpec] = MappingProxyType(
     {
-        ("orders.read", 1): OrdersReadArgsV1,
-        ("refund.create", 1): RefundCreateArgsV1,
+        ("orders.read", 1): ToolSpec(OrdersReadArgsV1, read_only=True),
+        ("refund.create", 1): ToolSpec(RefundCreateArgsV1, read_only=False),
     }
 )
+
+TOOLS: Mapping[tuple[str, int], type[ToolArgs]] = MappingProxyType(
+    {key: spec.model for key, spec in TOOL_SPECS.items()}
+)
+
+
+def is_read_only(tool_id: str, version: int) -> bool:
+    """True only for a registered read-only tool version (unknown -> False, fail closed:
+    an unknown tool is never served without the executor's checks)."""
+    spec = TOOL_SPECS.get((tool_id, version)) if type(version) is int else None
+    return spec is not None and spec.read_only
 
 
 class UnknownToolError(LookupError):

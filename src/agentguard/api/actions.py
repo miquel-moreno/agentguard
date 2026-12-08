@@ -21,8 +21,17 @@ request input (only fixed text, machine codes and field locations):
    database errors become 503 through the global handler, with nothing recorded;
 7. new AUTHORIZED request only: dispatch (T3 + executor call), never failing the
    response once T1 has committed.
+
+Read-only tools (TASK-013, `agentguard.domain.tools.is_read_only`) never reach step 7:
+a new AUTHORIZED request is served by transaction R (`agentguard.persistence.reads`),
+without a grant or the executor, and the body gains `result` (the order fields
+`orders.read` defines; null when nothing was served). A database error in R is a 503
+(the request stays AUTHORIZED; the reconciler expires it). A replay of a served read
+returns the stored state with `result` re-read now under the same scoping, writing
+nothing. The result is never persisted and never logged.
 """
 
+import dataclasses
 import re
 import uuid
 from dataclasses import dataclass
@@ -38,10 +47,18 @@ from agentguard.auth.dependencies import require_agent
 from agentguard.auth.principal import Principal
 from agentguard.config import Settings
 from agentguard.correlation import CORRELATION_ID_HEADER, bind_correlation, current_correlation
-from agentguard.domain.actions import ActionState
+from agentguard.domain.actions import ActionState, resource_id
 from agentguard.domain.canonical import JsonValue
+from agentguard.domain.reads import OrderView, order_result
 from agentguard.domain.strict_json import StrictJsonError, StrictJsonErrorCode, parse_strict_json
-from agentguard.domain.tools import ArgError, ToolArgsError, UnknownToolError, validate_tool_call
+from agentguard.domain.tools import (
+    ArgError,
+    ToolArgsError,
+    ToolCall,
+    UnknownToolError,
+    is_read_only,
+    validate_tool_call,
+)
 from agentguard.executor.client import ExecutorClient
 from agentguard.persistence.actions import (
     ActionStore,
@@ -50,6 +67,7 @@ from agentguard.persistence.actions import (
     StoredAction,
 )
 from agentguard.persistence.grants import EngineGrantStore
+from agentguard.persistence.reads import EngineReadStore, ReadStore
 
 router = APIRouter(prefix="/v1", tags=["actions"])
 
@@ -130,6 +148,14 @@ def action_body(action: StoredAction) -> dict[str, JsonValue]:
     }
 
 
+def read_body(action: StoredAction, result: OrderView | None) -> dict[str, JsonValue]:
+    """The body for a read-only tool's request: `action_body` plus `result`, the order
+    as the agent may see it (null unless the read was served). Never stored or logged."""
+    body = action_body(action)
+    body["result"] = None if result is None else order_result(result)
+    return body
+
+
 def _errors_member(errors: tuple[ArgError, ...]) -> list[JsonValue]:
     return [{"path": e.path, "code": e.code} for e in errors]
 
@@ -169,6 +195,11 @@ def get_dispatcher(request: Request) -> ActionDispatcher:
     engine: Engine = request.app.state.engine
     client: ExecutorClient = request.app.state.executor_client
     return Dispatcher(EngineGrantStore(engine), client)
+
+
+def get_read_store(request: Request) -> ReadStore:
+    engine: Engine = request.app.state.engine
+    return EngineReadStore(engine)
 
 
 async def idempotency_key(request: Request) -> str:
@@ -235,6 +266,34 @@ def _action_response(status: int, action: StoredAction) -> Response:
     )
 
 
+def _read_response(status: int, action: StoredAction, result: OrderView | None) -> Response:
+    return JSONResponse(
+        status_code=status,
+        content=read_body(action, result),
+        headers={"Location": f"/v1/actions/{action.id}"},
+    )
+
+
+def _read_only_response(
+    principal: Principal, call: ToolCall, created: bool, action: StoredAction, reads: ReadStore
+) -> Response:
+    """A read-only tool's request after T1: never a grant, never the executor.
+
+    New and AUTHORIZED: transaction R serves it (a database error there is a 503; the
+    request then stays AUTHORIZED until the reconciler expires it). Replay of a served
+    read: the stored state, with `result` re-read now under the same scoping (nothing is
+    written). Anything else (denied, revoked, expired): `result` is null.
+    """
+    if created and action.state is ActionState.AUTHORIZED:
+        served = reads.serve(principal, action.id)
+        return _read_response(201, dataclasses.replace(action, state=served.state), served.result)
+    result: OrderView | None = None
+    order_id = resource_id(call)
+    if not created and action.state is ActionState.SUCCEEDED and order_id is not None:
+        result = reads.reread(principal, order_id)
+    return _read_response(201 if created else 200, action, result)
+
+
 # --- routes -------------------------------------------------------------------------------
 
 # Dependencies resolve in parameter order: authentication first, then headers, then body.
@@ -248,6 +307,7 @@ def submit_action(
     body: Annotated[bytes, Depends(limited_body)],
     store: Annotated[ActionStore, Depends(get_action_store)],
     dispatcher: Annotated[ActionDispatcher, Depends(get_dispatcher)],
+    reads: Annotated[ReadStore, Depends(get_read_store)],
 ) -> Response:
     try:
         submission = parse_submission(body)
@@ -289,6 +349,8 @@ def submit_action(
     # From here on, logs and the X-Correlation-Id response header name the request's
     # stored correlation id (a replay's may differ from this call's).
     bind_correlation(result.action.correlation_id)
+    if is_read_only(call.tool_id, call.version):
+        return _read_only_response(principal, call, result.created, result.action, reads)
     if not result.created:
         return _action_response(200, result.action)  # a replay never re-dispatches
     action = result.action

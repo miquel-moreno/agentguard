@@ -541,7 +541,7 @@ def test_trigger_rejects_content_changes_even_for_the_owner(db: Connection, sql:
     )
 
 
-@pytest.mark.parametrize("target", ["SUCCEEDED", "AUTHORIZED", "PENDING_APPROVAL", "RECEIVED"])
+@pytest.mark.parametrize("target", ["AUTHORIZED", "PENDING_APPROVAL", "RECEIVED"])
 def test_trigger_rejects_transitions_outside_the_state_machine(db: Connection, target: str) -> None:
     request_id = _authorized_request(db)
     expect_sqlstate(
@@ -550,6 +550,21 @@ def test_trigger_rejects_transitions_outside_the_state_machine(db: Connection, t
         {"id": request_id, "state": target},
         CHECK_VIOLATION,
         "action_requests_state_transition",
+    )
+
+
+def test_trigger_rejects_succeeded_without_execution_for_an_effectful_tool(
+    db: Connection,
+) -> None:
+    # AUTHORIZED -> SUCCEEDED exists only for read-only tools without a grant (0010,
+    # TASK-013); a refund must go through a grant and T4, even for the owner.
+    request_id = _authorized_request(db)
+    expect_sqlstate(
+        db,
+        _SET_STATE,
+        {"id": request_id, "state": "SUCCEEDED"},
+        CHECK_VIOLATION,
+        "action_requests_read_only_success",
     )
 
 

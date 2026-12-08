@@ -40,6 +40,7 @@ from agentguard.domain.canonical import JsonValue, canonical_text
 from agentguard.domain.policy import Effect
 from agentguard.domain.tools import ToolCall
 from agentguard.persistence.policies import decide
+from agentguard.testing.hooks import T1_BEFORE_COMMIT, pause_point
 
 AUDIT_ACTOR_TYPE = "agent"
 EVENT_REQUESTED = "action.requested"
@@ -285,6 +286,7 @@ def submit_action(
     )
     if action.effect == "require_approval":
         _request_approval(connection, action, principal.tenant_id, approval_ttl_seconds)
+    pause_point(T1_BEFORE_COMMIT)  # every T1 write done, nothing committed yet
     return SubmitResult(action, created=True)
 
 

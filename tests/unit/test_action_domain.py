@@ -1,8 +1,9 @@
 """Pure action-request logic: normalization, request hash, fingerprint, state machine.
 
-Also checks that migrations 0005 and 0006 (which may not import application code)
+Also checks that migrations 0005, 0006 and 0010 (which may not import application code)
 encode the same state machine and initial states as agentguard.domain.actions: 0005
-created the table and its decision/state CHECK, 0006 replaced the guard function.
+created the table and its decision/state CHECK, 0006 and 0010 replaced the guard
+function (0010 adds the conditional AUTHORIZED -> SUCCEEDED for read-only tools).
 """
 
 import hashlib
@@ -38,6 +39,7 @@ POLICY = uuid.UUID("00000000-0000-4000-8000-00000000000d")
 _VERSIONS = Path(__file__).resolve().parents[2] / "migrations/versions"
 MIGRATION = _VERSIONS / "0005_action_requests.py"
 GUARD_MIGRATION = _VERSIONS / "0006_execution_grants.py"
+LATEST_GUARD_MIGRATION = _VERSIONS / "0010_read_only_tools.py"
 
 
 def _refund_args(**overrides: JsonValue) -> dict[str, JsonValue]:
@@ -187,7 +189,9 @@ def test_initial_states_follow_the_decision() -> None:
     ("current", "target", "allowed"),
     [
         (ActionState.AUTHORIZED, ActionState.EXECUTING, True),
-        (ActionState.AUTHORIZED, ActionState.SUCCEEDED, False),
+        # Read-only tools without a grant only (TASK-013): the 0010 trigger and
+        # verify_chain enforce the condition; test_read_only.py covers both.
+        (ActionState.AUTHORIZED, ActionState.SUCCEEDED, True),
         (ActionState.AUTHORIZED, ActionState.AUTHORIZED, False),
         (ActionState.EXECUTING, ActionState.UNKNOWN, True),
         (ActionState.EXECUTING, ActionState.EXPIRED, True),  # grant expired before T4
@@ -236,13 +240,23 @@ def _reachable(start: ActionState) -> set[ActionState]:
     return seen
 
 
+def _transitions_with_read_only(module: ModuleType) -> dict[str, set[str]]:
+    """The 0010 guard's unconditional transitions plus its one conditional one."""
+    transitions = {k: set(v) for k, v in module.TRANSITIONS.items()}
+    source, target = module.READ_ONLY_TRANSITION
+    transitions[source].add(target)
+    return transitions
+
+
 def test_migration_encodes_the_domain_state_machine() -> None:
     migration = _load_migration()
-    latest = _load_migration(GUARD_MIGRATION)
+    latest = _load_migration(LATEST_GUARD_MIGRATION)
     assert set(migration.STATES) == {state.value for state in ActionState}
-    assert {k: set(v) for k, v in latest.TRANSITIONS.items()} == {
+    assert _transitions_with_read_only(latest) == {
         k.value: {t.value for t in v} for k, v in TRANSITIONS.items()
     }
+    # 0010 keeps 0006's unconditional state machine and adds only the conditional pair.
+    assert latest.TRANSITIONS == _load_migration(GUARD_MIGRATION).TRANSITIONS
     assert {k: v.value for k, v in INITIAL_STATE.items()} == migration.INITIAL_STATE
     assert latest.INITIAL_STATE == migration.INITIAL_STATE
     # The decision<->state CHECK allows exactly the states reachable from each start.
@@ -255,12 +269,20 @@ def test_0006_downgrade_restores_the_0005_state_machine() -> None:
     assert _load_migration(GUARD_MIGRATION).TRANSITIONS_0005 == _load_migration().TRANSITIONS
 
 
-def test_guard_function_sql_lists_exactly_the_domain_transitions() -> None:
-    sql = _load_migration(GUARD_MIGRATION)._guard_function_sql()
-    assert "CREATE OR REPLACE FUNCTION action_requests_guard()" in sql
+def _rendered_transitions(sql: str) -> dict[str, set[str]]:
     rendered: dict[str, set[str]] = {}
     for line in sql.splitlines():
         match = re.fullmatch(r"\s*WHEN '([A-Z_]+)' THEN NEW\.state IN \(([^)]*)\)", line)
         if match:
             rendered[match.group(1)] = {t.strip().strip("'") for t in match.group(2).split(",")}
+    return rendered
+
+
+def test_guard_function_sql_lists_exactly_the_domain_transitions() -> None:
+    latest = _load_migration(LATEST_GUARD_MIGRATION)
+    sql = latest._guard_function_sql()
+    assert "CREATE OR REPLACE FUNCTION action_requests_guard()" in sql
+    rendered = _rendered_transitions(sql)
+    source, target = latest.READ_ONLY_TRANSITION
+    rendered[source].add(target)  # rendered as its own rule (test_read_only.py)
     assert rendered == {k.value: {t.value for t in v} for k, v in TRANSITIONS.items()}

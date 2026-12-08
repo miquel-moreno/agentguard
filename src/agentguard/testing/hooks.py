@@ -15,6 +15,13 @@ Callbacks run in the thread that reached the point, inside its open transaction.
 `Gate` never waits forever: past its timeout it raises `PausePointTimeoutError` in that
 thread (which rolls its transaction back), and `wait_reached` raises in the test, so a
 stuck test fails fast.
+
+Fault injection (TASK-013, docs/FAULT_MATRIX.md): a `Crash` callback raises
+`InjectedCrashError` at its point, so the transaction fails at that exact step and is
+rolled back by its owner. It is a `SQLAlchemyError`: every caller handles it
+exactly like a database failure at that step (the gateway answers 503, the executor 503,
+the dispatcher reports DISPATCH_FAILED, the CLIs exit 1). That is the point: the test
+proves what a real failure there leaves behind, through the real error paths.
 """
 
 import threading
@@ -24,10 +31,12 @@ from types import MappingProxyType
 from typing import Final
 
 from pydantic import ValidationError
+from sqlalchemy.exc import SQLAlchemyError
 
 from agentguard.config import Settings, pause_points_permitted
 
 T1_AFTER_POLICY_LOCK: Final = "t1.after_policy_lock"
+T1_BEFORE_COMMIT: Final = "t1.before_commit"
 T2_AFTER_LOCKS: Final = "t2.after_locks"
 T3_AFTER_LOCKS: Final = "t3.after_locks"
 T4_AFTER_LOCKS: Final = "t4.after_locks"
@@ -35,10 +44,13 @@ T4_BEFORE_COMMIT: Final = "t4.before_commit"
 RECONCILE_AFTER_LOCKS: Final = "reconcile.after_locks"
 REVOKE_AFTER_POLICY_LOCK: Final = "revoke.after_policy_lock"
 REVOKE_AFTER_SWEEP: Final = "revoke.after_sweep"
+READ_AFTER_LOCKS: Final = "read.after_locks"
+READ_BEFORE_COMMIT: Final = "read.before_commit"
 
 POINTS: Final = frozenset(
     {
         T1_AFTER_POLICY_LOCK,
+        T1_BEFORE_COMMIT,
         T2_AFTER_LOCKS,
         T3_AFTER_LOCKS,
         T4_AFTER_LOCKS,
@@ -46,6 +58,8 @@ POINTS: Final = frozenset(
         RECONCILE_AFTER_LOCKS,
         REVOKE_AFTER_POLICY_LOCK,
         REVOKE_AFTER_SWEEP,
+        READ_AFTER_LOCKS,
+        READ_BEFORE_COMMIT,
     }
 )
 
@@ -163,3 +177,29 @@ class Gate:
 
     def release(self) -> None:
         self._released.set()
+
+
+class InjectedCrashError(SQLAlchemyError):
+    """Raised by a `Crash` callback: a simulated database failure at a pause point."""
+
+
+class Crash:
+    """A pause point callback that raises InjectedCrashError for the first `times` callers.
+
+    Later callers pass through, so a retry or a second transaction is not affected.
+    `hits` counts the crashes raised.
+    """
+
+    def __init__(self, *, times: int = 1) -> None:
+        self._remaining = times
+        self._lock = threading.Lock()
+        self.hits = 0
+
+    def __call__(self) -> None:
+        with self._lock:
+            crash = self._remaining > 0
+            if crash:
+                self._remaining -= 1
+                self.hits += 1
+        if crash:
+            raise InjectedCrashError("injected crash at a pause point")

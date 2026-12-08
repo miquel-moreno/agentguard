@@ -25,6 +25,7 @@ from enum import Enum, StrEnum
 from types import MappingProxyType
 
 from agentguard.domain.actions import INITIAL_STATE, ActionState, can_transition
+from agentguard.domain.tools import is_read_only
 
 
 class ActorType(StrEnum):
@@ -49,6 +50,7 @@ class EventType(StrEnum):
     INTEGRITY_ERROR = "action.integrity_error"
     OUTCOME_UNKNOWN = "action.outcome_unknown"
     EXECUTION_REFUSED = "action.execution_refused"
+    READ_SERVED = "action.read_served"
     # API credentials (operator CLI; no correlation id, not part of a request chain).
     CREDENTIAL_ISSUED = "api_credential.issued"
     CREDENTIAL_REVOKED = "api_credential.revoked"
@@ -87,6 +89,10 @@ class EventSpec:
     payload_shapes: tuple[frozenset[str], ...]  # each one an exact key set
     leads_to: ActionState | Initial | None  # None: the request's state does not change
     request_scoped: bool = True  # False: not part of an action request's chain
+    # States the event may be written in, on top of the state machine; None: any state
+    # the transition to `leads_to` is legal from. Used to keep AUTHORIZED -> SUCCEEDED
+    # (legal only for read-only tools) to `action.read_served`.
+    from_states: frozenset[ActionState] | None = None
 
 
 def _keys(*names: str) -> frozenset[str]:
@@ -132,7 +138,22 @@ _SPECS = (
     EventSpec(
         EventType.GRANT_ISSUED, _SERVICE, (_keys("request_id", "grant_id"),), ActionState.EXECUTING
     ),
-    EventSpec(EventType.EXECUTED, _SERVICE, (_T4 | {"refund_id"},), ActionState.SUCCEEDED),
+    EventSpec(
+        EventType.EXECUTED,
+        _SERVICE,
+        (_T4 | {"refund_id"},),
+        ActionState.SUCCEEDED,
+        from_states=frozenset({ActionState.EXECUTING, ActionState.UNKNOWN}),
+    ),
+    # Transaction R (gateway, persistence.reads): a read-only tool's request served
+    # without a grant or the executor (TASK-013). The payload never holds the result.
+    EventSpec(
+        EventType.READ_SERVED,
+        _SERVICE,
+        (_GATEWAY_END,),
+        ActionState.SUCCEEDED,
+        from_states=frozenset({ActionState.AUTHORIZED}),
+    ),
     # T3 (approval not valid), T4 (grant or approval expired) or the reconciler (stuck
     # execution: T4 shape; abandoned dispatch: gateway shape).
     EventSpec(EventType.EXPIRED, _SERVICE, (_GATEWAY_END, _T4, _T4_APPROVAL), ActionState.EXPIRED),
@@ -204,6 +225,9 @@ class ViolationKind(StrEnum):
     ACTOR_NOT_ALLOWED = "ACTOR_NOT_ALLOWED"
     PAYLOAD_KEYS_MISMATCH = "PAYLOAD_KEYS_MISMATCH"
     FORBIDDEN_PAYLOAD_KEY = "FORBIDDEN_PAYLOAD_KEY"
+    # action.read_served for a tool that is not read-only, or action.grant_issued for
+    # one that is (read-only tools never get a grant; TASK-013).
+    TOOL_KIND_MISMATCH = "TOOL_KIND_MISMATCH"
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,6 +292,24 @@ def _check_event(event: AuditRecord, spec: EventSpec) -> list[ChainViolation]:
     return found
 
 
+def _requested_tool_is_read_only(events: Sequence[AuditRecord]) -> bool:
+    """Whether the chain's `action.requested` names a registered read-only tool version
+    (False when there is none or it names anything else: fail closed)."""
+    if not events or events[0].event_type != EventType.REQUESTED.value:
+        return False
+    tool_id = events[0].payload.get("tool_id")
+    version = events[0].payload.get("tool_version")
+    return isinstance(tool_id, str) and type(version) is int and is_read_only(tool_id, version)
+
+
+def _tool_kind_mismatch(spec: EventSpec, read_only: bool) -> str | None:
+    if spec.event_type is EventType.READ_SERVED and not read_only:
+        return f"{spec.event_type}: the requested tool is not read-only"
+    if spec.event_type is EventType.GRANT_ISSUED and read_only:
+        return f"{spec.event_type}: the requested tool is read-only"
+    return None
+
+
 def verify_chain(events: Sequence[AuditRecord], current_state: ActionState) -> list[ChainViolation]:
     """Violations in one request's audit events (in id order) against its current state.
 
@@ -275,7 +317,9 @@ def verify_chain(events: Sequence[AuditRecord], current_state: ActionState) -> l
     catalogued request event with an allowed actor and an exact payload shape and no
     forbidden key, all events carry the same correlation id and request id, and
     replaying their state changes from RECEIVED is a legal path through the state
-    machine that ends in `current_state`.
+    machine (and through each event's `from_states`) that ends in `current_state`.
+    `action.read_served` must belong to a read-only tool and `action.grant_issued` must
+    not (`TOOL_KIND_MISMATCH`).
     """
     violations: list[ChainViolation] = []
     if not events or events[0].event_type != EventType.REQUESTED.value:
@@ -303,6 +347,7 @@ def verify_chain(events: Sequence[AuditRecord], current_state: ActionState) -> l
             )
         )
 
+    read_only = _requested_tool_is_read_only(events)
     state = ActionState.RECEIVED
     for event in events:
         spec = CATALOGUE.get(event.event_type)
@@ -314,6 +359,9 @@ def verify_chain(events: Sequence[AuditRecord], current_state: ActionState) -> l
             )
             continue
         violations.extend(_check_event(event, spec))
+        mismatch = _tool_kind_mismatch(spec, read_only)
+        if mismatch is not None:
+            violations.append(ChainViolation(ViolationKind.TOOL_KIND_MISMATCH, event.id, mismatch))
         if spec.leads_to is None:
             continue
         target = _target(spec, event)
@@ -322,7 +370,9 @@ def verify_chain(events: Sequence[AuditRecord], current_state: ActionState) -> l
                 ChainViolation(ViolationKind.INVALID_EFFECT, event.id, "effect is not a decision")
             )
             continue
-        if not can_transition(state, target):
+        if not can_transition(state, target) or (
+            spec.from_states is not None and state not in spec.from_states
+        ):
             violations.append(
                 ChainViolation(
                     ViolationKind.ILLEGAL_TRANSITION,

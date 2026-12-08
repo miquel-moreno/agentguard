@@ -158,6 +158,9 @@ class GrantReason(StrEnum):
     APPROVAL_REQUIRED = "APPROVAL_REQUIRED"
     APPROVAL_NOT_VALID = "APPROVAL_NOT_VALID"
     POLICY_NOT_PUBLISHED = "POLICY_NOT_PUBLISHED"
+    # Read-only tools are served by the gateway (transaction R) and never get a grant
+    # (TASK-013). Only reachable through an approval of a read-only tool's request.
+    READ_ONLY_TOOL = "READ_ONLY_TOOL"
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,10 +208,18 @@ def decide_grant(
     policy_status: str | None,
     approval: LockedApprovalForGrant | None,
     now: datetime.datetime,
+    read_only: bool = False,
 ) -> GrantDecision:
-    """What T3 must do; `now` is clock_timestamp() read after every lock is held."""
+    """What T3 must do; `now` is clock_timestamp() read after every lock is held.
+
+    `read_only`: the request's tool can have no effect; such a request never gets a
+    grant (RefuseGrant READ_ONLY_TOOL, nothing changes; the reconciler expires an
+    AUTHORIZED request that is never served).
+    """
     if request_state is not ActionState.AUTHORIZED:
         return RefuseGrant(GrantReason.NOT_AUTHORIZED)
+    if read_only:
+        return RefuseGrant(GrantReason.READ_ONLY_TOOL)
     if effect == "require_approval":
         if (
             approval is None

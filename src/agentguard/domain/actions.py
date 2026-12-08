@@ -1,7 +1,10 @@
 """Action requests: state machine, normalized arguments, request hash and fingerprint.
 
 Pure: no I/O. The state machine mirrors docs/ARCHITECTURE.md "State machine" and the
-trigger installed by migration 0005 and replaced by 0006 (a unit test keeps them in sync).
+trigger installed by migration 0005 and replaced by 0006 and 0010 (a unit test keeps them
+in sync). The one conditional transition, AUTHORIZED -> SUCCEEDED (read-only tools
+without a grant, TASK-013), is listed in TRANSITIONS; its condition lives in migration
+0010's trigger and, for audit chains, in `agentguard.domain.audit.verify_chain`.
 
 - `normalized_args`: the validated arguments re-serialized by their model, e.g. a UUID
   in its lower-case hyphenated form. This is what is stored (`args_canonical`), what
@@ -45,7 +48,9 @@ TRANSITIONS: Mapping[ActionState, frozenset[ActionState]] = MappingProxyType(
     {
         _S.RECEIVED: frozenset({_S.DENIED, _S.PENDING_APPROVAL, _S.AUTHORIZED}),
         _S.PENDING_APPROVAL: frozenset({_S.AUTHORIZED, _S.REJECTED, _S.EXPIRED, _S.REVOKED}),
-        _S.AUTHORIZED: frozenset({_S.EXECUTING, _S.EXPIRED, _S.REVOKED}),
+        # SUCCEEDED: only a read-only tool's request served by the gateway (transaction R,
+        # TASK-013), and only without a grant; the 0010 trigger enforces both conditions.
+        _S.AUTHORIZED: frozenset({_S.EXECUTING, _S.EXPIRED, _S.REVOKED, _S.SUCCEEDED}),
         # EXPIRED: the execution grant expired before the executor transaction committed.
         _S.EXECUTING: frozenset({_S.SUCCEEDED, _S.FAILED, _S.EXPIRED, _S.REVOKED, _S.UNKNOWN}),
         _S.UNKNOWN: frozenset({_S.SUCCEEDED, _S.FAILED, _S.EXPIRED}),  # reconciliation only

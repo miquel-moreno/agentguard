@@ -14,7 +14,9 @@ Invariants checked after every iteration:
 - no deadlock (SQLSTATE 40P01) anywhere: raised by T2/T3/T4/revocation, or swallowed by
   the reconciler as LOCKED (its `is_lock_failure` is wrapped to record the SQLSTATE);
 - at most one refund per request; `refunded_minor` = sum of refunds <= `total_minor`;
-- a refund only for a SUCCEEDED request; grant CONSUMED <=> request SUCCEEDED;
+- a refund only for a SUCCEEDED request; grant CONSUMED <=> request SUCCEEDED for
+  effectful tools, and no grant ever for read-only tools (TASK-013; the shared checks
+  live in tests/integration/invariants.py);
 - no ISSUED grant on a final request;
 - after a committed policy revocation, no revocable request left on that version;
 - every request's audit chain verifies.
@@ -48,12 +50,12 @@ from agentguard.persistence import reconcile as reconcile_module
 from agentguard.persistence.grants import EngineGrantStore, GrantIssued
 from agentguard.persistence.reconcile import run_reconciliation
 from agentguard.persistence.revocation import PolicyRevocation
+from tests.integration.invariants import assert_global_invariants
 from tests.integration.revocation_support import (
     DEADLOCK_DETECTED,
     LOCK_NOT_AVAILABLE,
     approval_of,
     approve,
-    chain_violations,
     enable_pause_points,
     executing,
     move_grant_expiry,
@@ -221,59 +223,14 @@ def _rows(admin: Engine, sql: str, **params: Any) -> list[Any]:
         return list(connection.execute(text(sql), params).all())
 
 
-def _assert_none(admin: Engine, message: str, sql: str, **params: Any) -> None:
-    """The query finds the rows that violate an invariant; there must be none."""
-    offending = _rows(admin, sql, **params)
-    assert offending == [], f"{message}: {offending}"
-
-
 def _check_invariants(admin: Engine, scenario: Scenario, policy_revoked: bool) -> None:
-    t = scenario.tenant.tenant_id
-    _assert_none(
-        admin,
-        "more than one refund for a request",
-        "SELECT action_request_id FROM refunds WHERE tenant_id = :t "
-        "GROUP BY action_request_id HAVING count(*) > 1",
-        t=t,
-    )
-    [order] = _rows(
-        admin,
-        "SELECT o.total_minor, o.refunded_minor, "
-        "(SELECT COALESCE(sum(f.amount_minor), 0) FROM refunds f WHERE f.order_id = o.id) AS s "
-        "FROM orders o WHERE o.tenant_id = :t",
-        t=t,
-    )
-    assert order.refunded_minor == order.s <= order.total_minor, "balance and refunds disagree"
-    _assert_none(
-        admin,
-        "a refund for a request that is not SUCCEEDED",
-        "SELECT f.id FROM refunds f JOIN action_requests r ON r.id = f.action_request_id "
-        "WHERE f.tenant_id = :t AND r.state <> 'SUCCEEDED'",
-        t=t,
-    )
-    _assert_none(
-        admin,
-        "CONSUMED <=> SUCCEEDED violated",
-        "SELECT r.id FROM action_requests r LEFT JOIN execution_grants g "
-        "ON g.tenant_id = r.tenant_id AND g.action_request_id = r.id "
-        "WHERE r.tenant_id = :t "
-        "AND (g.status = 'CONSUMED') IS DISTINCT FROM (r.state = 'SUCCEEDED') "
-        "AND (g.id IS NOT NULL OR r.state = 'SUCCEEDED')",
-        t=t,
-    )
-    _assert_none(
-        admin,
-        "an ISSUED grant on a final request",
-        "SELECT g.id FROM execution_grants g "
-        "JOIN action_requests r ON r.tenant_id = g.tenant_id AND r.id = g.action_request_id "
-        "WHERE g.tenant_id = :t AND g.status = 'ISSUED' "
-        "AND r.state IN ('DENIED', 'REJECTED', 'EXPIRED', 'REVOKED', 'SUCCEEDED', 'FAILED')",
-        t=t,
-    )
+    # TASK-013: the shared invariants (tests/integration/invariants.py): at most one
+    # refund per request, balance = sum of refunds <= total, refunds only for SUCCEEDED,
+    # no ISSUED grant on a final request, CONSUMED <=> SUCCEEDED for effectful tools, no
+    # grant ever for read-only tools, every chain verifies.
+    assert_global_invariants(admin, scenario.tenant.slug, scenario.tenant.tenant_id)
     if policy_revoked:
         assert open_requests_on_policy(admin, scenario.tenant) == 0, "open request on revoked"
-    for row in _rows(admin, "SELECT id FROM action_requests WHERE tenant_id = :t", t=t):
-        assert chain_violations(admin, scenario.tenant, row.id) == (), "chain violation"
 
 
 def _policy_revoked(admin: Engine, scenario: Scenario) -> bool:

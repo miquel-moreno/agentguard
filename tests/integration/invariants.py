@@ -1,0 +1,89 @@
+"""Global invariants, checked after every fault-matrix row, every end-to-end scenario and
+every stress iteration (TASK-013; owner-run: needs PostgreSQL).
+
+For one tenant (tests build isolated tenants, so nothing else can interfere):
+
+1. at most one refund per request;
+2. every order's `refunded_minor` equals the sum of its refunds and is `<= total_minor`;
+3. a refund exists only for a SUCCEEDED request;
+4. no ISSUED grant on a request in a final state;
+5. effectful tools: grant CONSUMED <=> request SUCCEEDED;
+6. read-only tools: no grant, ever (TASK-013);
+7. every request's audit chain verifies (`agentguard.cli.audit.trace_request`, the same
+   `verify_chain` the operator runs), against the request's stored state.
+
+Each query returns the offending rows; the assertion message names the invariant.
+"""
+
+import uuid
+from typing import Any
+
+from sqlalchemy import Engine, text
+
+from agentguard.cli import audit as audit_cli
+
+_QUERIES: tuple[tuple[str, str], ...] = (
+    (
+        "more than one refund for a request",
+        "SELECT action_request_id FROM refunds WHERE tenant_id = :t "
+        "GROUP BY action_request_id HAVING count(*) > 1",
+    ),
+    (
+        "refunded_minor differs from the sum of refunds or exceeds the total",
+        "SELECT o.id FROM orders o WHERE o.tenant_id = :t AND ("
+        "o.refunded_minor <> (SELECT COALESCE(sum(f.amount_minor), 0) FROM refunds f "
+        "WHERE f.tenant_id = o.tenant_id AND f.order_id = o.id) "
+        "OR o.refunded_minor > o.total_minor)",
+    ),
+    (
+        "a refund for a request that is not SUCCEEDED",
+        "SELECT f.id FROM refunds f JOIN action_requests r "
+        "ON r.tenant_id = f.tenant_id AND r.id = f.action_request_id "
+        "WHERE f.tenant_id = :t AND r.state <> 'SUCCEEDED'",
+    ),
+    (
+        "an ISSUED grant on a final request",
+        "SELECT g.id FROM execution_grants g "
+        "JOIN action_requests r ON r.tenant_id = g.tenant_id AND r.id = g.action_request_id "
+        "WHERE g.tenant_id = :t AND g.status = 'ISSUED' AND r.state IN "
+        "('DENIED', 'REJECTED', 'EXPIRED', 'REVOKED', 'SUCCEEDED', 'FAILED')",
+    ),
+    (
+        "effectful tool: grant CONSUMED <=> request SUCCEEDED violated",
+        "SELECT r.id FROM action_requests r "
+        "JOIN tool_definitions d ON d.tool_id = r.tool_id AND d.version = r.tool_version "
+        "LEFT JOIN execution_grants g ON g.tenant_id = r.tenant_id AND g.action_request_id = r.id "
+        "WHERE r.tenant_id = :t AND NOT d.read_only "
+        "AND (g.status = 'CONSUMED') IS DISTINCT FROM (r.state = 'SUCCEEDED') "
+        "AND (g.id IS NOT NULL OR r.state = 'SUCCEEDED')",
+    ),
+    (
+        "read-only tool with a grant",
+        "SELECT g.id FROM execution_grants g "
+        "JOIN action_requests r ON r.tenant_id = g.tenant_id AND r.id = g.action_request_id "
+        "JOIN tool_definitions d ON d.tool_id = r.tool_id AND d.version = r.tool_version "
+        "WHERE g.tenant_id = :t AND d.read_only",
+    ),
+)
+
+
+def _rows(admin: Engine, sql: str, **params: Any) -> list[Any]:
+    with admin.connect() as connection:
+        return list(connection.execute(text(sql), params).all())
+
+
+def assert_global_invariants(
+    admin: Engine, tenant_slug: str, tenant_id: uuid.UUID, *, chains: bool = True
+) -> None:
+    """Assert every invariant above for the tenant; `chains=False` skips (7) (a test that
+    planted rows outside the code paths on purpose)."""
+    for message, sql in _QUERIES:
+        offending = _rows(admin, sql, t=tenant_id)
+        assert offending == [], f"{message}: {offending}"
+    if not chains:
+        return
+    for row in _rows(admin, "SELECT id FROM action_requests WHERE tenant_id = :t", t=tenant_id):
+        with admin.connect() as connection:
+            trace = audit_cli.trace_request(connection, tenant_slug, row.id)
+        assert trace is not None and trace.verdict is not None
+        assert trace.verdict.violations == (), f"chain of {row.id}: {trace.verdict.violations}"

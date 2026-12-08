@@ -28,6 +28,7 @@ from agentguard.domain.reconcile import Resolve, ResolveReason
 from agentguard.domain.revocation import RevocationReason, RevocationScope
 from agentguard.persistence import approvals as approvals_module
 from agentguard.persistence import grants as grants_module
+from agentguard.persistence import reads as reads_module
 from agentguard.persistence import reconcile as reconcile_module
 from agentguard.persistence import revocation as revocation_module
 
@@ -95,6 +96,7 @@ def test_the_scan_finds_the_known_emitters() -> None:
         "persistence/actions.py",
         "persistence/approvals.py",
         "persistence/grants.py",
+        "persistence/reads.py",
         "persistence/reconcile.py",
         "persistence/revocation.py",
         "executor/service.py",
@@ -218,6 +220,7 @@ def test_state_changes_of_the_catalogue() -> None:
         "action.integrity_error": ActionState.FAILED,
         "action.outcome_unknown": ActionState.UNKNOWN,
         "action.execution_refused": None,
+        "action.read_served": ActionState.SUCCEEDED,
         "api_credential.issued": None,
         "api_credential.revoked": None,
         "policy.revoked": None,
@@ -240,6 +243,36 @@ def test_emitter_state_maps_agree_with_the_catalogue() -> None:
     # Reconciler: every resolution expires the request.
     for event in reconcile_module.RESOLUTION_EVENTS.values():
         assert CATALOGUE[event].leads_to is ActionState.EXPIRED
+    # Transaction R (TASK-013): served -> SUCCEEDED, policy or scope gone -> REVOKED.
+    for state, event in reads_module._END_EVENTS.items():
+        assert CATALOGUE[event].leads_to is state
+
+
+def test_read_served_is_catalogued_for_the_gateway_without_result_data() -> None:
+    spec = CATALOGUE["action.read_served"]
+    assert spec.actor_types == {ActorType.SERVICE}
+    assert spec.payload_shapes == (frozenset({"request_id", "reason_code"}),)
+    assert spec.leads_to is ActionState.SUCCEEDED
+    assert spec.from_states == {ActionState.AUTHORIZED}
+    assert spec.request_scoped
+    # The result fields can never be a payload key of any event.
+    for shape in (s for entry in CATALOGUE.values() for s in entry.payload_shapes):
+        assert shape.isdisjoint({"result", "status", "total_minor", "refunded_minor"})
+
+
+def test_only_read_served_may_leave_authorized_for_succeeded() -> None:
+    # AUTHORIZED -> SUCCEEDED is in the state machine for read-only tools only; every
+    # other event leading to SUCCEEDED must come from EXECUTING (or UNKNOWN).
+    into_succeeded = {
+        name: spec.from_states
+        for name, spec in CATALOGUE.items()
+        if spec.leads_to is ActionState.SUCCEEDED
+    }
+    assert into_succeeded == {
+        "action.read_served": {ActionState.AUTHORIZED},
+        "action.executed": {ActionState.EXECUTING, ActionState.UNKNOWN},
+    }
+    assert ActionState.SUCCEEDED in TRANSITIONS[ActionState.AUTHORIZED]
 
 
 def test_reconciler_payload_shapes_are_catalogued() -> None:

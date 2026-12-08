@@ -45,7 +45,12 @@ No secret defaults in code; fake dev defaults only in `compose.yaml`.
 - `GET /v1/whoami` — the authenticated principal.
 - `POST /v1/actions` (Idempotency-Key) — decide, persist; a new `allow` is executed before
   the response (final state reported); `require_approval` creates a PENDING approval in the
-  same transaction; `GET /v1/actions/{id}`.
+  same transaction; `GET /v1/actions/{id}` (never a result).
+- Read-only tools (`orders.read`; `read_only` in `TOOL_SPECS` and `tool_definitions`, 0010):
+  a new `allow` is served by the gateway in transaction R (no grant, no executor) and the
+  body adds `"result": {id, status, currency, total_minor, refunded_minor}`; a replay re-reads
+  it under the same scoping and writes nothing; `null` when nothing was served. Results are
+  never persisted, logged or audited (`action.read_served` is `{request_id, reason_code}`).
 - Reviewer keys only (agent keys → 403): `GET /v1/approvals?status=&limit=&after=`,
   `GET /v1/approvals/{id}` (arguments = stored canonical form), `POST /v1/approvals/{id}/approve`
   (T2, then executed before the response) and `/reject` (body empty or `{}`). Other tenant,

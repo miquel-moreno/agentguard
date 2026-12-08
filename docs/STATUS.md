@@ -2,7 +2,7 @@
 
 Updated: 2026-12-08
 
-Phase status lives in `docs/ROADMAP.md`. Phase 2 (vertical slice) is complete in code with TASK-010; it is done once TASK-010's owner run passes. Phase 3 (security hardening) is in progress: T-011 and T-012 are done in code, pending their owner runs.
+Phase status lives in `docs/ROADMAP.md`. Phase 2 (vertical slice) is complete in code with TASK-010; it is done once TASK-010's owner run passes. Phase 3 (security hardening) is complete in code with TASK-013 (T-011, T-012, T-013 and read-only tools); it is done once the owner runs of TASK-011 to TASK-013 pass. Next: the independent external audit checkpoint.
 
 ## Done
 - TASK-001 bootstrap — PASS. FastAPI app with `/healthz` and `/readyz`, Alembic baseline, Docker Compose (db unpublished, app on 127.0.0.1), `make verify`, unit and integration tests passing, clean-clone check passing.
@@ -26,10 +26,10 @@ Phase status lives in `docs/ROADMAP.md`. Phase 2 (vertical slice) is complete in
 
 - TASK-012 (Phase 3) revocation, T1 policy lock and deterministic race tests — implemented, `make verify` green; integration tests pending owner run (`ag-check review 012`, then `sudo docker compose down -v`, then `ag-check test 012`). Migration 0009 (`agentguard_policy_admin`: `SELECT` on `tenants`, `SELECT` and `UPDATE (status)` on `execution_grants`; nothing effectful). Pure rule `agentguard.domain.revocation`, `agentguard.persistence.revocation` (every transaction `SET LOCAL ROLE agentguard_policy_admin`, `lock_timeout = 5s`; `revoke policy` under the exclusive policy lock in one transaction, `revoke action` under the shared one; `UNKNOWN` left to the reconciler). Operator CLI `python -m agentguard.cli.revoke policy|action … --reason-code … --operator … [--dry-run]` (exit 0 / 4 nothing to revoke / 2 unknown target or invalid input / 1 database error). New event `policy.revoked`; `action.revoked` gains actor `operator-cli` with `{request_id, reason_code, revocation}`. T1 now takes the shared policy lock and re-selects once if the version was revoked meanwhile (fail-closed `NO_POLICY` otherwise). Pause points `agentguard.testing.hooks` (eight points; only with `AGENTGUARD_TEST_HOOKS=1` and `AGENTGUARD_ENV=test`, new setting `env` default `dev`; the gateway, executor and every CLI refuse to start otherwise). Integration race tests (`test_revocation.py`) and a seeded 200-iteration stress test (`test_revocation_stress.py`, `AGENTGUARD_STRESS_ITERATIONS`, `AGENTGUARD_STRESS_SEED`).
 
-## Next (Phase 3, security hardening — see `docs/ROADMAP.md`)
-- T-013 fault-injection matrix and hand-written scenario fixtures.
-- Read-only tools (`orders.read`) bypass the executor.
-- Then the mandatory independent external audit checkpoint before Phase 4 (T-002 CI on GitHub Actions moves to Phase 4; it needs the GitHub repository and a corrected git author email).
+- TASK-013 (Phase 3, last task) read-only tools bypass the executor, fault-injection matrix, hand-written end-to-end scenarios — implemented, `make verify` green; integration tests pending owner run (`ag-check review 013`, then `sudo docker compose down -v`, then `ag-check test 013`). Migration 0010 (`tool_definitions.read_only`, backfilled `orders.read` true / `refund.create` false; the request guard allows `AUTHORIZED → SUCCEEDED` only for a read-only tool without a grant, 23514 `action_requests_read_only_success`; downgrade restores the 0006 function). Registry `TOOL_SPECS` with `read_only`, kept in sync with the seed and the migration by a unit test. Gateway transaction R (`agentguard.domain.reads`, `agentguard.persistence.reads`): shared policy lock → request → policy still published → `get_order` → `SUCCEEDED` + `action.read_served` `{request_id, reason_code}`; the response adds `result` `{id, status, currency, total_minor, refunded_minor}`, never persisted or logged; a replay re-reads it under the same scoping and writes nothing. T3 refuses read-only tools (`READ_ONLY_TOOL`); T4 turns a grant for one into `FAILED INTEGRITY_ERROR`. `verify_chain` gains per-event source states and `TOOL_KIND_MISMATCH`. Pause points `t1.before_commit`, `read.after_locks`, `read.before_commit` and the `Crash` callback (an injected `SQLAlchemyError`). `docs/FAULT_MATRIX.md` (F1–F15, `tests/integration/test_faults.py`, shared invariants in `tests/integration/invariants.py`, also used by the stress test), 51 hand-written scenarios in `tests/integration/scenarios/e2e.json` run over HTTP by `tests/integration/test_e2e_scenarios.py`, schema-checked by a unit test.
+
+## Next (see `docs/ROADMAP.md`)
+- The mandatory independent external audit checkpoint before Phase 4, once the owner runs of TASK-011 to TASK-013 pass (T-002 CI on GitHub Actions moves to Phase 4; it needs the GitHub repository and a corrected git author email).
 - A dedicated operator role for key issue/revoke and the trace CLI (CLIs use the migration owner today).
 
 ## Known follow-ups
@@ -37,5 +37,4 @@ Phase status lives in `docs/ROADMAP.md`. Phase 2 (vertical slice) is complete in
 - Set `path_separator = os` in `alembic.ini` (Alembic deprecation warning).
 - The TASK-008 to TASK-011 race tests still use barriers and committed setup; they could move to the TASK-012 pause points.
 - A dedicated `agentguard_policy_admin` login (today the revoke CLI connects as the migration owner and drops to the role with `SET LOCAL ROLE`).
-- `orders.read` allow requests are dispatched and end `FAILED UNSUPPORTED_TOOL` (no executor handler); Phase 3 makes read-only tools bypass the executor.
 - Audit trail: no hash chain or external anchor yet (v0.2); a database superuser can still disable the append-only triggers.

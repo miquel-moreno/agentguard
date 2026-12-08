@@ -60,6 +60,7 @@ class ToolSeed:
     tool_id: str
     version: int
     args_schema: dict[str, JsonValue]
+    read_only: bool  # mirrors agentguard.domain.tools.TOOL_SPECS (unit-tested)
 
 
 ORDERS_READ_SCHEMA: dict[str, JsonValue] = {
@@ -83,8 +84,8 @@ REFUND_CREATE_SCHEMA: dict[str, JsonValue] = {
 }
 
 TOOLS: tuple[ToolSeed, ...] = (
-    ToolSeed("orders.read", 1, ORDERS_READ_SCHEMA),
-    ToolSeed("refund.create", 1, REFUND_CREATE_SCHEMA),
+    ToolSeed("orders.read", 1, ORDERS_READ_SCHEMA, read_only=True),
+    ToolSeed("refund.create", 1, REFUND_CREATE_SCHEMA, read_only=False),
 )
 
 REVIEWER_TOOLS: tuple[str, ...] = ("refund.create",)
@@ -202,8 +203,8 @@ _INSERT_SCOPE = text(
     "ON CONFLICT (tenant_id, agent_id, customer_id) DO NOTHING"
 )
 _INSERT_TOOL = text(
-    "INSERT INTO tool_definitions (tool_id, version, args_schema) "
-    "VALUES (:tool_id, :version, CAST(:args_schema AS jsonb)) "
+    "INSERT INTO tool_definitions (tool_id, version, args_schema, read_only) "
+    "VALUES (:tool_id, :version, CAST(:args_schema AS jsonb), :read_only) "
     "ON CONFLICT (tool_id, version) DO NOTHING"
 )
 _INSERT_REVIEWER_PERMISSION = text(
@@ -256,6 +257,7 @@ def apply_seed(connection: Connection) -> dict[str, int]:
                 "tool_id": tool.tool_id,
                 "version": tool.version,
                 "args_schema": json.dumps(tool.args_schema),
+                "read_only": tool.read_only,
             },
         )
 

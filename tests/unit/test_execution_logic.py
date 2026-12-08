@@ -257,16 +257,26 @@ def test_integrity_is_checked_before_the_policy() -> None:
     assert _decide(request=request, policy_status="revoked") == INTEGRITY
 
 
-def test_read_tool_has_no_executor_handler() -> None:
+def test_a_grant_for_a_read_only_tool_is_an_integrity_error() -> None:
+    # TASK-013: read-only tools are served by the gateway and never get a grant, so a
+    # grant for one was made outside the code paths. Even a perfectly consistent row
+    # (valid fingerprints, published policy, allow) fails closed, without any effect.
     args = f'{{"order_id":"{ORDER}"}}'
     fingerprint = _fingerprint(args, tool_id="orders.read")
     request = dataclasses.replace(
         REQUEST_ROW, tool_id="orders.read", args_canonical=args, args_fingerprint=fingerprint
     )
     grant = dataclasses.replace(GRANT_ROW, fingerprint=fingerprint)
-    assert _decide(grant=grant, request=request) == Conclude(
-        ActionState.FAILED, ReasonCode.UNSUPPORTED_TOOL
-    )
+    assert _decide(grant=grant, request=request) == INTEGRITY
+
+
+def test_a_read_only_grant_is_still_refused_when_not_usable() -> None:
+    # Refusals (nothing changes) keep their precedence over the read-only check.
+    request = dataclasses.replace(REQUEST_ROW, tool_id="orders.read")
+    used = dataclasses.replace(GRANT_ROW, status=GrantStatus.CONSUMED)
+    assert _decide(grant=used, request=request) == Refuse(ReasonCode.GRANT_NOT_USABLE)
+    unknown = dataclasses.replace(request, state=ActionState.UNKNOWN)
+    assert _decide(request=unknown) == Refuse(ReasonCode.REQUEST_NOT_EXECUTING)
 
 
 def test_missing_order_fails() -> None:

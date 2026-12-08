@@ -1114,6 +1114,16 @@ _RAW_REQUEST = (
     "effect, reason_code) VALUES (:id, :t, :agent, 'refund.create', 1, '{}', repeat('0', 64), "
     "repeat('0', 64), :key, gen_random_uuid(), :state, :effect, 'PRE_MIGRATION')"
 )
+# The rows the raw requests reference, in SQL valid at 0006: `apply_seed` targets the head
+# schema (it writes `tool_definitions.read_only`, added in 0010). Same ids and names as
+# the seed, so the seed run after the upgrade adds the rest and skips these.
+_PRE_MIGRATION_ROWS = (
+    "INSERT INTO tool_definitions (tool_id, version, args_schema) "
+    "VALUES ('refund.create', 1, '{}'::jsonb)",
+    "INSERT INTO tenants (id, slug, name) VALUES (:t, 'acme', 'acme')",
+    "INSERT INTO agent_principals (id, tenant_id, name, status) "
+    "VALUES (:agent, :t, 'support-bot', 'active')",
+)
 
 
 def test_backfill_gives_pre_migration_pending_requests_an_expired_approval(
@@ -1128,7 +1138,9 @@ def test_backfill_gives_pre_migration_pending_requests_an_expired_approval(
     try:
         migrate(fresh_database_url, "0006_execution_grants")
         with engine.begin() as connection:
-            apply_seed(connection)
+            ids = {"t": seed_id("acme/tenant"), "agent": seed_id("acme/agent/support-bot")}
+            for statement in _PRE_MIGRATION_ROWS:
+                connection.execute(text(statement), ids)
             for request_id, state, effect in (
                 (pending, "PENDING_APPROVAL", "require_approval"),
                 (allowed, "AUTHORIZED", "allow"),
@@ -1146,6 +1158,8 @@ def test_backfill_gives_pre_migration_pending_requests_an_expired_approval(
                 )
 
         migrate(fresh_database_url)
+        with engine.begin() as connection:
+            apply_seed(connection)  # head schema: reviewer-alice and her tool permissions
 
         with engine.connect() as connection:
             rows = connection.execute(
