@@ -24,7 +24,9 @@ null unless revoked), then a summary `{["policy",] "requests_revoked", "not_revo
 Exit codes: 0 done; 4 nothing to revoke (policy already revoked or never published;
 the request is final, UNKNOWN or an anomaly: the line says which); 2 unknown tenant,
 version or request, invalid arguments or settings (one fixed message, no input echoed);
-1 database error, including a lock timeout (fixed message; nothing was changed).
+1 database error, including a lock timeout or a refused role (fixed message; nothing was
+changed). `SET LOCAL ROLE agentguard_policy_admin` is the first statement of the
+transaction (`agentguard.persistence.roles`, TASK-020).
 """
 
 import argparse
@@ -55,6 +57,7 @@ from agentguard.persistence.revocation import (
     revoke_action,
     revoke_policy,
 )
+from agentguard.persistence.roles import ROLE_REFUSED_MESSAGE, RoleRefusedError
 
 EXIT_OK = 0
 EXIT_DATABASE_ERROR = 1
@@ -193,6 +196,9 @@ def run(args: argparse.Namespace, policy: PolicyRunner, action: ActionRunner) ->
                 operator=operator,
                 dry_run=dry_run,
             )
+    except RoleRefusedError:
+        print(ROLE_REFUSED_MESSAGE, file=sys.stderr)
+        return EXIT_DATABASE_ERROR
     except DBAPIError as error:
         print(LOCKED_MESSAGE if is_lock_failure(error) else DATABASE_ERROR_MESSAGE, file=sys.stderr)
         return EXIT_DATABASE_ERROR

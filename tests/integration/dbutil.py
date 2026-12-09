@@ -26,6 +26,11 @@ GATEWAY = "agentguard_gateway"
 EXECUTOR = "agentguard_executor"
 POLICY_ADMIN = "agentguard_policy_admin"
 APP_ROLES = (GATEWAY, EXECUTOR, POLICY_ADMIN)
+# The operator CLIs' own roles (0013, TASK-020); revoke and reconcile use APP_ROLES ones.
+AUDITOR = "agentguard_auditor"
+KEY_ADMIN = "agentguard_key_admin"
+OPERATOR_ROLES = (AUDITOR, KEY_ADMIN)
+ALL_ROLES = (*APP_ROLES, *OPERATOR_ROLES)
 
 # Every application table at head: the 0002 core schema, api_credentials (0004),
 # action_requests (0005), execution_grants (0006) and approvals (0007).
@@ -92,7 +97,7 @@ def downgrade(database_url: str, revision: str) -> None:
 
 def set_local_role(connection: Connection, role: str) -> None:
     """SET LOCAL ROLE for the current transaction; `role` must be a known constant."""
-    assert role in APP_ROLES
+    assert role in ALL_ROLES
     connection.execute(text(f"SET LOCAL ROLE {role}"))
 
 

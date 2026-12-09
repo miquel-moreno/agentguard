@@ -2,6 +2,7 @@
 SQL and transition table, and the executor's one new grant. The trigger's behaviour is
 covered by the owner-run tests/integration/test_policy_lifecycle.py."""
 
+import functools
 import importlib.util
 from pathlib import Path
 from types import ModuleType
@@ -18,28 +19,31 @@ def _load(name: str) -> ModuleType:
     return module
 
 
-MIGRATION = _load("0011_scope_guard_policy_lifecycle.py")
+@functools.cache
+def _migration() -> ModuleType:
+    """Migration 0011, loaded on first use (never at import)."""
+    return _load("0011_scope_guard_policy_lifecycle.py")
 
 
 def test_revision_chain() -> None:
-    assert (MIGRATION.revision, MIGRATION.down_revision) == (
+    assert (_migration().revision, _migration().down_revision) == (
         "0011_policy_lifecycle",
         "0010_read_only_tools",
     )
 
 
 def test_the_transition_table_is_monotonic_towards_revocation() -> None:
-    assert dict(MIGRATION.STATUS_TRANSITIONS) == {
+    assert dict(_migration().STATUS_TRANSITIONS) == {
         "draft": ("draft", "published"),
         "published": ("published", "revoked"),
         "revoked": ("revoked",),
     }
-    assert MIGRATION.FROZEN_STATUSES == ("published", "revoked")
-    assert MIGRATION.REVOCATION == ("published", "revoked")
+    assert _migration().FROZEN_STATUSES == ("published", "revoked")
+    assert _migration().REVOCATION == ("published", "revoked")
 
 
 def test_the_function_renders_every_transition_and_the_constraint_name() -> None:
-    sql = MIGRATION._function_sql()
+    sql = _migration()._function_sql()
     assert "WHEN 'draft' THEN NEW.status IN ('draft', 'published')" in sql
     assert "WHEN 'published' THEN NEW.status IN ('published', 'revoked')" in sql
     assert "WHEN 'revoked' THEN NEW.status IN ('revoked')" in sql
@@ -52,9 +56,9 @@ def test_the_function_renders_every_transition_and_the_constraint_name() -> None
 
 
 def test_the_grant_and_its_downgrade_are_exact_inverses() -> None:
-    assert MIGRATION.GRANT_SCOPE_READ == (
+    assert _migration().GRANT_SCOPE_READ == (
         "GRANT SELECT ON TABLE agent_subject_scopes TO agentguard_executor"
     )
-    assert MIGRATION.REVOKE_SCOPE_READ == (
+    assert _migration().REVOKE_SCOPE_READ == (
         "REVOKE SELECT ON TABLE agent_subject_scopes FROM agentguard_executor"
     )

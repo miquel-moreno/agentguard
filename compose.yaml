@@ -2,6 +2,10 @@
 # default; override them via environment variables or an untracked .env file.
 # Service passwords must be 16-128 characters of [A-Za-z0-9._~-] (they are embedded in
 # database URLs unescaped; bootstrap-logins enforces this).
+# These defaults are development values: with AGENTGUARD_ENV=prod the gateway, the
+# executor and bootstrap-logins refuse them (agentguard.config.KNOWN_DEVELOPMENT_SECRETS
+# lists them; a unit test keeps that list equal to this file). The isolated demo profile
+# is the overlay compose.demo.yaml with generated secrets (docs/DEMO.md).
 name: agentguard
 
 x-db-env: &db-env
@@ -53,6 +57,8 @@ services:
       AGENTGUARD_DATABASE_URL: postgresql+psycopg://executor_app:${AGENTGUARD_EXECUTOR_DB_PASSWORD:-dev-only-not-a-secret-executor-db}@db:5432/${POSTGRES_DB:-agentguard}
       AGENTGUARD_EXECUTOR_TOKEN: ${AGENTGUARD_EXECUTOR_TOKEN:-dev-only-not-a-secret-executor-token-0123456789}
       AGENTGUARD_DEBUG: "false"
+      # Explicit: the development defaults above are accepted only outside prod.
+      AGENTGUARD_ENV: dev
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -70,6 +76,8 @@ services:
       AGENTGUARD_EXECUTOR_URL: http://executor:8001
       AGENTGUARD_EXECUTOR_TOKEN: ${AGENTGUARD_EXECUTOR_TOKEN:-dev-only-not-a-secret-executor-token-0123456789}
       AGENTGUARD_DEBUG: "false"
+      # Explicit: the development defaults above are accepted only outside prod.
+      AGENTGUARD_ENV: dev
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -104,7 +112,9 @@ networks:
   # internal: no route to the outside world; db, migrate, executor and tests live only here.
   backend:
     internal: true
-  # Only the gateway joins this network, so that its 127.0.0.1 port can be published.
+  # The gateway joins this network, so that its 127.0.0.1 port can be published. In the
+  # demo profile (compose.demo.yaml) the agent sandbox is the only other member: it can
+  # reach the gateway and nothing on backend (no db, no executor).
   frontend: {}
 
 volumes:

@@ -195,15 +195,27 @@ comes from the mandatory scope guard (TASK-015), not from the policy text.
 - The executor role cannot change policies, approvals or request content.
 - No application role can `DELETE`.
 - The real logins are tested to get 42501 for each of these.
+- Every operator CLI's transaction runs under its own role, set as its first statement
+  (TASK-020, M07; migration 0013): `audit trace` as `agentguard_auditor` (SELECT on the
+  six tables it reads, nothing else), `keys issue | revoke` as `agentguard_key_admin`
+  (resolve the principal, insert a credential, set `revoked_at`, append audit events;
+  never the key hash after the insert, nothing on orders, refunds, requests, grants,
+  approvals or policies), `revoke` as `agentguard_policy_admin`, `reconcile` as
+  `agentguard_gateway`. A refused role ends the CLI before anything runs.
 
 **Scope.** These are per-role DML limits, not per-operation or per-row authorization.
 Within its grants a role can run any statement, for example the executor's refund for a
-`DENIED` request in I1. The migration owner, used by the operator CLIs through
-`SET LOCAL ROLE`, keeps full authority (M07, gate C7). "No role deletes" describes the
-application roles only.
+`DENIED` request in I1. The operator roles limit each CLI transaction, not the
+credential: the CLIs connect as the migration owner, which could `RESET ROLE`; migrations,
+`bootstrap-logins` and the seed run as the owner by design. Separate operator logins are
+the production step. "No role deletes" describes the application and operator roles,
+not the owner.
 
 **Evidence.**
-- `tests/integration/test_roles.py`.
+- `tests/integration/test_roles.py` (exact grant inventory, operator roles included).
+- `tests/integration/test_operator_roles.py` (the effective role inside each CLI's
+  transaction, 42501 for out-of-grant statements, refusal on a real login).
+- `tests/unit/test_cli_roles.py` (the role statement is each CLI's first).
 - `tests/integration/test_execution.py` (privilege tests as the real logins).
 - `tests/integration/test_policy_lifecycle.py`.
 - `tests/integration/test_cumulative_limit.py::test_i7_no_app_role_may_update_the_cumulative`.

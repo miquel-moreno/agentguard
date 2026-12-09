@@ -122,7 +122,12 @@ def test_catalogue_keys_are_the_event_types() -> None:
     assert all(CATALOGUE[name].event_type.value == name for name in CATALOGUE)
 
 
-@pytest.mark.parametrize("path", _writers(), ids=lambda p: p.relative_to(SRC).as_posix())
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
+    """One case per module that writes audit_events, found at collection (never at import)."""
+    if "path" in metafunc.fixturenames:
+        metafunc.parametrize("path", _writers(), ids=lambda p: p.relative_to(SRC).as_posix())
+
+
 def test_audit_writers_name_their_events_with_used_event_constants(path: Path) -> None:
     tree = _tree(path)
     constants = {

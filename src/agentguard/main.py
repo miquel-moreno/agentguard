@@ -13,8 +13,10 @@ from agentguard.api import actions, approvals, health, whoami
 from agentguard.api.correlation import GuardedFastAPI
 from agentguard.api.problems import install_problem_handlers
 from agentguard.config import (
+    SERVICE_SECRETS,
     Settings,
     refuse_debug_outside_dev_or_test,
+    refuse_development_secrets,
     refuse_test_hooks_outside_test,
     require_executor_token,
 )
@@ -30,6 +32,7 @@ def create_app(
     resolved = settings if settings is not None else Settings()
     refuse_test_hooks_outside_test(resolved)  # pause points only ever in AGENTGUARD_ENV=test
     refuse_debug_outside_dev_or_test(resolved)  # debug only with AGENTGUARD_ENV=dev|test
+    refuse_development_secrets(resolved, SERVICE_SECRETS)  # prod: no development secret
     client: ExecutorClient = (
         executor_client
         if executor_client is not None

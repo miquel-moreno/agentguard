@@ -46,7 +46,7 @@ from types import MappingProxyType
 from typing import Final, get_args
 
 from agentguard.auth.keys import PREFIX_PATTERN
-from agentguard.auth.principal import PrincipalType
+from agentguard.auth.principal import PRINCIPAL_NAME_PATTERN, PrincipalType
 from agentguard.domain.actions import FINAL_STATES, INITIAL_STATE, ActionState, can_transition
 from agentguard.domain.approvals import ApprovalStatus, GrantReason, ReviewReason
 from agentguard.domain.execution import GrantStatus
@@ -342,7 +342,10 @@ class ViolationKind(StrEnum):
     PAYLOAD_VALUE_INVALID = "PAYLOAD_VALUE_INVALID"  # validate_payload_values (TASK-018)
 
     # --- verify_request_evidence: the chain against the stored rows --------------------
-    APPROVAL_ROW_MISMATCH = "APPROVAL_ROW_MISMATCH"  # an approval_id is not the row's
+    # An approval_id is not the row's, or an approval row has no approval_requested.
+    APPROVAL_ROW_MISMATCH = "APPROVAL_ROW_MISMATCH"
+    # An event's correlation id is not the request row's `correlation_id` (TASK-020).
+    CORRELATION_ID_MISMATCH = "CORRELATION_ID_MISMATCH"
     GRANT_ROW_MISMATCH = "GRANT_ROW_MISMATCH"  # a grant_id is not the row's, or no event
     REFUND_ROW_MISMATCH = "REFUND_ROW_MISMATCH"  # executed.refund_id is not the row's
     REFUND_ROW_MISSING = "REFUND_ROW_MISSING"  # SUCCEEDED refund.create without a refund
@@ -374,6 +377,7 @@ class RequestSnapshot:
     effect: str
     state: ActionState
     args_canonical: str
+    correlation_id: uuid.UUID  # every event of the request carries it (TASK-020)
 
     def chain_context(self) -> ChainContext:
         return ChainContext(self.id, self.agent_id, self.tool_id, self.tool_version, self.effect)
@@ -450,8 +454,8 @@ _HEX = "[0-9a-fA-F]"
 _UUID_TEXT = re.compile(f"{_HEX}{{8}}-{_HEX}{{4}}-{_HEX}{{4}}-{_HEX}{{4}}-{_HEX}{{12}}")
 _RULE_REASON_CODE = re.compile(REASON_CODE_PATTERN)
 # Principal names as operators create them (`support-bot`, `reviewer-alice`): no spaces,
-# no free text.
-_PRINCIPAL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+# no free text. The same pattern is the database's CHECK on both principal tables (0013).
+_PRINCIPAL_NAME = re.compile(PRINCIPAL_NAME_PATTERN)
 _EFFECTS: Final = frozenset(get_args(Effect))
 _TOOL_IDS: Final = frozenset(tool_id for tool_id, _version in TOOL_SPECS)
 _PRINCIPAL_TYPES: Final = frozenset(t.value for t in PrincipalType)
@@ -809,10 +813,11 @@ def verify_chain(
       and effect; at most one `action.approval_requested` and one `action.grant_issued`;
       at most one event into a final state, and after it only `action.execution_refused`
       (which changes nothing) — so at most one T4 conclusion;
-    - **presence by path**: a `require_approval` request has its
-      `action.approval_requested` before any reviewer, grant, T4 or other event that
-      takes it out of PENDING_APPROVAL; any other effect has none; every T4 event (and
-      any event carrying a grant_id) has an earlier `action.grant_issued`;
+    - **presence by path**: a `require_approval` request has exactly one
+      `action.approval_requested`, in every state (PENDING_APPROVAL included: T1 writes
+      it with `action.requested`; TASK-020), before any reviewer, grant, T4 or other
+      event that takes it out of PENDING_APPROVAL; any other effect has none; every T4
+      event (and any event carrying a grant_id) has an earlier `action.grant_issued`;
     - **identity**: one correlation id; every request_id is the row's id; every later
       approval_id and grant_id equals the one in `action.approval_requested` /
       `action.grant_issued`;
@@ -826,6 +831,8 @@ def verify_chain(
 
     Legitimate incomplete chains of open requests (PENDING_APPROVAL, AUTHORIZED,
     EXECUTING, UNKNOWN) verify. The rows themselves are `verify_request_evidence`'s.
+    v0.1 is clean-install only (B05): a chain backfilled by migration 0007 has no
+    `action.approval_requested` and does not verify.
     """
     violations = _check_requested(events, context)
     violations.extend(_check_ids(events, context))
@@ -887,6 +894,18 @@ def verify_chain(
                     )
                 )
         state = target  # follow what the trail claims happened
+
+    if links.effect == _APPROVAL and not links.approval_requested and not links.left_pending:
+        # T1 writes action.requested and action.approval_requested in one transaction,
+        # so even a chain still PENDING_APPROVAL has both (TASK-020). When a later event
+        # took the request out of PENDING_APPROVAL, that event was reported already.
+        violations.append(
+            ChainViolation(
+                ViolationKind.MISSING_APPROVAL_REQUESTED,
+                None,
+                f"require_approval without {EventType.APPROVAL_REQUESTED.value}",
+            )
+        )
 
     if state is not current_state:
         violations.append(
@@ -952,6 +971,25 @@ def _id_mismatches(
     return found
 
 
+def _correlation_mismatches(
+    events: Sequence[AuditRecord], correlation_id: uuid.UUID
+) -> list[ChainViolation]:
+    """Every event whose correlation id is set and is not the request row's."""
+    found: list[ChainViolation] = []
+    for event in events:
+        if event.correlation_id is None or event.correlation_id == correlation_id:
+            continue
+        name = event.event_type if event.event_type in CATALOGUE else "event"
+        found.append(
+            ChainViolation(
+                ViolationKind.CORRELATION_ID_MISMATCH,
+                event.id,
+                f"{name}: correlation id is not the request's",
+            )
+        )
+    return found
+
+
 def verify_request_evidence(
     request: RequestSnapshot,
     approval: ApprovalSnapshot | None,
@@ -964,8 +1002,11 @@ def verify_request_evidence(
     An empty list means:
 
     - every `approval_id` in the events is the approval row's id (no approval_id when
-      there is no row); every `grant_id` is the grant row's id, and a grant row has its
+      there is no row), and an approval row has its `action.approval_requested`
+      (TASK-020); every `grant_id` is the grant row's id, and a grant row has its
       `action.grant_issued`; `action.executed`'s `refund_id` is the refund row's id;
+    - every event with a correlation id carries the request row's `correlation_id`
+      (TASK-020; an event without one is `verify_chain`'s MISSING_CORRELATION_ID);
     - a refund row exists iff the request is a SUCCEEDED `refund.create`, and its
       order, amount and currency equal the request's stored canonical arguments;
     - effectful tools: the grant is CONSUMED iff the request is SUCCEEDED, and no
@@ -974,12 +1015,25 @@ def verify_request_evidence(
 
     Details name keys, fields and states only, never a stored value.
     """
-    found = _id_mismatches(
-        events,
-        "approval_id",
-        None if approval is None else approval.id,
-        ViolationKind.APPROVAL_ROW_MISMATCH,
+    found = _correlation_mismatches(events, request.correlation_id)
+    found.extend(
+        _id_mismatches(
+            events,
+            "approval_id",
+            None if approval is None else approval.id,
+            ViolationKind.APPROVAL_ROW_MISMATCH,
+        )
     )
+    if approval is not None and not any(
+        e.event_type == EventType.APPROVAL_REQUESTED.value for e in events
+    ):
+        found.append(
+            ChainViolation(
+                ViolationKind.APPROVAL_ROW_MISMATCH,
+                None,
+                f"an approval row without {EventType.APPROVAL_REQUESTED.value}",
+            )
+        )
     found.extend(
         _id_mismatches(
             events,

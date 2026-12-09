@@ -1,9 +1,9 @@
 """U8 (TASK-018, external audit M02): `keys issue` prints the new key once, on stdout,
 and no log record at any level ever contains the key, its secret or its hash.
 
-The CLI runs end to end (`main`) against an in-memory engine that answers its three
-statements, so the real `issue_key` builds the credential and the audit payload. Every
-record of every logger is captured at DEBUG.
+The CLI runs end to end (`main`) against an in-memory engine that answers its role
+switch and its three statements, so the real `issue_key` builds the credential and the
+audit payload. Every record of every logger is captured at DEBUG.
 """
 
 import json
@@ -41,8 +41,11 @@ class FakeConnection:
         self.credential: Mapping[str, Any] = {}
         self.audit: list[Mapping[str, Any]] = []
 
-    def execute(self, statement: object, params: Mapping[str, Any]) -> _Result:
+    def execute(self, statement: object, params: Mapping[str, Any] | None = None) -> _Result:
         sql = str(statement)
+        if sql == "SET LOCAL ROLE agentguard_key_admin":  # TASK-020: the CLI's first statement
+            return _Result()
+        assert params is not None
         if sql.startswith("SELECT t.id AS tenant_id"):
             row = SimpleNamespace(tenant_id=TENANT, principal_id=PRINCIPAL, status="active")
             return _Result(row=row)

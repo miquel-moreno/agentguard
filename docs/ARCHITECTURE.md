@@ -20,7 +20,7 @@ flowchart LR
     X --> DB
   end
   R[Reviewer] -->|reviewer credential| G
-  O[Owner / operator CLI] -->|policy_admin role| DB
+  O[Owner / operator CLI] -->|SET LOCAL ROLE per CLI| DB
   A -->|agent API key| G
 ```
 
@@ -29,9 +29,9 @@ flowchart LR
 | gateway (FastAPI) | AuthN, tenant resolution, schema validation, policy decision, approvals, grant issuance, audit | login `gateway_app` (member of `agentguard_gateway`), service token to call the executor |
 | executor (`agentguard.executor.main`) | Performs the effect in one transaction after independently re-checking the authorization and business state | login `executor_app` (member of `agentguard_executor`), the same service token to check callers |
 | PostgreSQL | Source of truth; enforces immutability, uniqueness and role privileges | — |
-| operator CLI | Minimal admin actions in v0.1: service logins (`agentguard.cli.db bootstrap-logins`), API key issue/revoke (`agentguard.cli.keys`), audit trace (`agentguard.cli.audit trace`, read-only), reconciliation (`agentguard.cli.reconcile run`, TASK-011), policy/action revocation (`agentguard.cli.revoke`, TASK-012) | the migration owner's connection (`AGENTGUARD_ADMIN_DATABASE_URL`); the reconciler drops to `agentguard_gateway` and the revocation to `agentguard_policy_admin` in every transaction; a dedicated operator login is a follow-up |
+| operator CLI | Minimal admin actions in v0.1: service logins (`agentguard.cli.db bootstrap-logins`), API key issue/revoke (`agentguard.cli.keys`), audit trace (`agentguard.cli.audit trace`, read-only), reconciliation (`agentguard.cli.reconcile run`, TASK-011), policy/action revocation (`agentguard.cli.revoke`, TASK-012) | the migration owner's connection (`AGENTGUARD_ADMIN_DATABASE_URL`); every CLI transaction except bootstrap-logins (and migrations, seed) starts with `SET LOCAL ROLE` to its operator role (TASK-020, table under "Database roles"); separate operator logins are a production follow-up |
 
-The gateway and executor share one codebase and image (modular monolith) but run as separate processes with separate database logins (`AGENTGUARD_DATABASE_URL` is each service's own login; migrations, seed and operator CLIs use `AGENTGUARD_ADMIN_DATABASE_URL`). The executor publishes no port and sits only on the internal Compose network `backend` (`internal: true`); only the gateway also joins `frontend` to publish `127.0.0.1:8000`. The executor's protection is its service token (checked with `hmac.compare_digest`, the app refuses to start without one of at least 32 characters) plus the validity of the grant it is given; the network isolation is defence in depth and is not relied on.
+The gateway and executor share one codebase and image (modular monolith) but run as separate processes with separate database logins (`AGENTGUARD_DATABASE_URL` is each service's own login; migrations, seed and operator CLIs use `AGENTGUARD_ADMIN_DATABASE_URL`). The executor publishes no port and sits only on the internal Compose network `backend` (`internal: true`); only the gateway also joins `frontend` to publish `127.0.0.1:8000`. The executor's protection is its service token (checked with `hmac.compare_digest`, the app refuses to start without one of at least 32 characters) plus the validity of the grant it is given; the network isolation is defence in depth and is not relied on. In the demo profile (`compose.demo.yaml`, TASK-020) the agent runs in `agent-sandbox`, the only other member of `frontend`: it reaches the gateway and nothing on `backend` (`docs/DEMO.md`).
 
 Reviewer API (gateway, reviewer API keys only; agent keys get 403, missing/invalid keys 401):
 - `GET /v1/approvals?status=PENDING&limit=20&after=<approval id>`: the reviewer's tenant and permitted tools (`reviewer_tool_permissions`) only, oldest first, keyset pagination by `(created_at, id)` (`next_cursor` is the next page's `after`), `limit` 1–100 (default 20), `status` default `PENDING`; a `PENDING` approval past its deadline is not listed.
@@ -194,8 +194,21 @@ The application roles are `NOLOGIN` group roles created by migration 0003 (grant
 | `agentguard_gateway` | Read identity/tools/policies/orders/grants/refunds/approvals and `api_credentials` (SELECT only); insert requests (with their decision), approvals, grants, audit; update only state/status columns (`action_requests`: `state`, `updated_at`; `execution_grants`: `status`; `approvals`: `status`, `reviewer_id`, `decided_at`) | Update orders, insert refunds, write `api_credentials`, change request, approval (`expires_at`, request, tenant) or grant content, delete anything, update or delete audit events, update policy status |
 | `agentguard_executor` | Read requests, approvals, grants, policies, orders, refunds, agent subject scopes (0011, TASK-015: T4's scope re-check); update grant `status`/`consumed_at`, request state (`state`, `updated_at`), `orders.refunded_minor`; insert refunds and audit | Change policies, approvals, request or grant content; insert or delete requests or grants; read `api_credentials` |
 | `agentguard_policy_admin` | Read policies and update `policy_versions.status`/`revoked_at`; read requests and update their `state`/`updated_at`; read approvals and update their `status`; read tenants and grants and update grant `status` (0009, TASK-012); insert audit. Used only by the revoke CLI (`SET LOCAL ROLE`) | Insert refunds, write orders, read or write `api_credentials`, change policy documents, insert grants, change grant content (`consumed_at`, `expires_at`, fingerprint), delete anything |
+| `agentguard_auditor` | SELECT `tenants`, `action_requests`, `approvals`, `execution_grants`, `refunds`, `audit_events` (0013, TASK-020). Used only by the trace CLI | Write anything; read credentials, principals, orders, policies |
+| `agentguard_key_admin` | SELECT `tenants`, `agent_principals`, `reviewer_principals`; on `api_credentials` INSERT of the six issued columns, SELECT of every column but `key_hash`/`created_at`, UPDATE of `revoked_at` only; INSERT `audit_events` (0013, TASK-020). Used only by the key CLI | Read a key hash back, change a credential's prefix, hash or principal, delete credentials; read or write orders, refunds, requests, grants, approvals, policies, audit history |
 
-Grants not yet in place for tables that arrive later (approvals, grants) are added by the migration that creates each table; `action_requests` grants come with 0005. Immutable request content (arguments, fingerprint, policy version) is protected by column-level privileges.
+Grants not yet in place for tables that arrive later (approvals, grants) are added by the migration that creates each table; `action_requests` grants come with 0005. Immutable request content (arguments, fingerprint, policy version) is protected by column-level privileges. Migration 0013 also adds `ck_agent_principals_name_format` / `ck_reviewer_principals_name_format`: principal names match `PRINCIPAL_NAME_PATTERN` (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, `agentguard.auth.principal`).
+
+### Operator CLI → role
+Every operator CLI connects with `AGENTGUARD_ADMIN_DATABASE_URL` (the migration owner) and runs `SET LOCAL ROLE <role>` as the first statement of each transaction (`agentguard.persistence.roles`). If the database refuses the role the CLI prints `error: the database refused the operator role; nothing was done` and exits 1 before any other statement. `SET LOCAL ROLE` bounds the transaction, not the credential (the session could `RESET ROLE`); separate operator logins are the production step.
+
+| CLI | Role | Why this role |
+|---|---|---|
+| `agentguard.cli.audit trace` | `agentguard_auditor` | reads the trace, writes nothing |
+| `agentguard.cli.keys issue \| revoke` | `agentguard_key_admin` | credentials and their audit events only |
+| `agentguard.cli.revoke policy \| action` | `agentguard_policy_admin` | revocation's state changes, no effect |
+| `agentguard.cli.reconcile run` | `agentguard_gateway` | the reconciler can do nothing the gateway cannot |
+| `alembic`, `agentguard.cli.db bootstrap-logins`, `agentguard.seed` | owner (no role switch) | schema, logins and setup: DDL and role management need the owner |
 
 ## Guarantees and non-guarantees
 The full statement (G1–G8: wording, scope, evidence; deferred hardening with reasons) is [`GUARANTEES.md`](GUARANTEES.md). Every guarantee is a property of the service's authorized transactions (T1–T4, R, the reconciler, revocation) under trusted code, not of every SQL statement the roles allow; out-of-protocol states are detected by the trace and the SQL oracle, not prevented.

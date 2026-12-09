@@ -6,12 +6,17 @@ operator CLIs connect with `AGENTGUARD_ADMIN_DATABASE_URL` (the migration owner)
 
 Secrets have no defaults here: the executor token and the login passwords must come
 from the environment. They are `SecretStr`, so they never appear in a repr or a log.
+With AGENTGUARD_ENV=prod a development secret (a compose.yaml default, a `dev-only-`
+value or one too short) is refused at startup (`refuse_development_secrets`, TASK-020).
 """
 
-from typing import Literal
+from collections.abc import Iterable
+from typing import Final, Literal
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 
 from agentguard.domain.approvals import (
     DEFAULT_APPROVAL_TTL_SECONDS,
@@ -28,7 +33,7 @@ from agentguard.domain.reconcile import (
 # deployments set both URLs.
 _PLACEHOLDER_URL = "postgresql+psycopg://agentguard:not-a-real-password@localhost:5432/agentguard"
 
-MIN_EXECUTOR_TOKEN_LENGTH = 32
+MIN_EXECUTOR_TOKEN_LENGTH: Final = 32
 
 
 class Settings(BaseSettings):
@@ -116,6 +121,92 @@ def refuse_debug_outside_dev_or_test(settings: Settings) -> None:
     explicit = "env" in settings.model_fields_set
     if settings.debug and not (explicit and settings.env in _DEBUG_ENVS):
         raise ConfigurationError(DEBUG_OUTSIDE_DEV_MESSAGE)
+
+
+# --- development secrets outside dev/test (TASK-020, external audit M08) -----------------
+
+# The single list of the development values shipped in compose.yaml (its `${VAR:-…}`
+# defaults of POSTGRES_PASSWORD, the two login passwords and the executor token).
+# tests/unit/test_development_secrets.py parses compose.yaml and keeps both equal.
+KNOWN_DEVELOPMENT_SECRETS: Final = frozenset(
+    {
+        "not-a-real-password",
+        "dev-only-not-a-secret-gateway-db",
+        "dev-only-not-a-secret-executor-db",
+        "dev-only-not-a-secret-executor-token-0123456789",
+    }
+)
+# Every development value is marked with this prefix (the convention of compose.yaml).
+DEVELOPMENT_SECRET_PREFIX: Final = "dev-only-"  # noqa: S105 - a marker, not a secret
+# bootstrap-logins' own minimum for the login passwords (`agentguard.cli.db`).
+MIN_DB_PASSWORD_LENGTH: Final = 16
+
+# What each process checks: the apps their token and their own database URL's password,
+# bootstrap-logins the two login passwords it sets.
+SERVICE_SECRETS: Final = ("AGENTGUARD_EXECUTOR_TOKEN", "AGENTGUARD_DATABASE_URL")
+LOGIN_SECRETS: Final = ("AGENTGUARD_GATEWAY_DB_PASSWORD", "AGENTGUARD_EXECUTOR_DB_PASSWORD")
+
+_SECRET_MINIMUMS: Final = {
+    "AGENTGUARD_EXECUTOR_TOKEN": MIN_EXECUTOR_TOKEN_LENGTH,
+    "AGENTGUARD_DATABASE_URL": MIN_DB_PASSWORD_LENGTH,
+    "AGENTGUARD_GATEWAY_DB_PASSWORD": MIN_DB_PASSWORD_LENGTH,
+    "AGENTGUARD_EXECUTOR_DB_PASSWORD": MIN_DB_PASSWORD_LENGTH,
+}
+
+
+def development_secret_message(name: str) -> str:
+    """The fixed refusal for one setting: its name, the rule, never its value."""
+    subject = f"the password in {name}" if name == "AGENTGUARD_DATABASE_URL" else name
+    return (
+        f"{subject} is a development value: AGENTGUARD_ENV=prod needs a generated secret "
+        f"(not a compose.yaml default, not {DEVELOPMENT_SECRET_PREFIX}*, at least "
+        f"{_SECRET_MINIMUMS[name]} characters; scripts/gen-demo-secrets)"
+    )
+
+
+def is_development_secret(value: str, minimum: int) -> bool:
+    """True if `value` is a known development value, marked `dev-only-`, or too short.
+
+    A rule against shipped and marked values, not an entropy test: generate secrets with
+    scripts/gen-demo-secrets."""
+    return (
+        value in KNOWN_DEVELOPMENT_SECRETS
+        or value.startswith(DEVELOPMENT_SECRET_PREFIX)
+        or len(value) < minimum
+    )
+
+
+def _secret_value(settings: Settings, name: str) -> str | None:
+    """The value to check for `name`; None when it is not set (a missing token or login
+    password is refused by its own check). A database URL without a password counts as
+    the empty password."""
+    if name == "AGENTGUARD_DATABASE_URL":
+        try:
+            password = make_url(settings.database_url).password
+        except ArgumentError:
+            return ""  # unparsable: refused as an empty password, never echoed
+        return "" if password is None else str(password)
+    secret = {
+        "AGENTGUARD_EXECUTOR_TOKEN": settings.executor_token,
+        "AGENTGUARD_GATEWAY_DB_PASSWORD": settings.gateway_db_password,
+        "AGENTGUARD_EXECUTOR_DB_PASSWORD": settings.executor_db_password,
+    }[name]
+    return None if secret is None else secret.get_secret_value()
+
+
+def refuse_development_secrets(settings: Settings, names: Iterable[str]) -> None:
+    """ConfigurationError (fixed message, never the value) if AGENTGUARD_ENV=prod and one
+    of `names` (SERVICE_SECRETS, LOGIN_SECRETS) holds a development value. `dev` and
+    `test` accept anything: their fake values are the point of those environments.
+
+    Called at startup by the gateway, the executor (SERVICE_SECRETS) and bootstrap-logins
+    (LOGIN_SECRETS) (TASK-020, external audit M08)."""
+    if settings.env != "prod":
+        return
+    for name in names:
+        value = _secret_value(settings, name)
+        if value is not None and is_development_secret(value, _SECRET_MINIMUMS[name]):
+            raise ConfigurationError(development_secret_message(name))
 
 
 def require_executor_token(settings: Settings) -> SecretStr:

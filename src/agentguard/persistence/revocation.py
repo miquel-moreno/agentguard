@@ -60,13 +60,13 @@ from agentguard.domain.revocation import (
     valid_operator,
 )
 from agentguard.persistence.locks import lock_policy_exclusive, lock_policy_shared
+from agentguard.persistence.roles import POLICY_ADMIN_ROLE, SET_ROLE, enter_role
 from agentguard.testing.hooks import REVOKE_AFTER_POLICY_LOCK, REVOKE_AFTER_SWEEP, pause_point
 
 ACTOR_TYPE = "operator-cli"
 EVENT_ACTION_REVOKED = "action.revoked"
 EVENT_POLICY_REVOKED = "policy.revoked"
 
-POLICY_ADMIN_ROLE: Final = "agentguard_policy_admin"
 LOCK_TIMEOUT: Final = "5s"
 # lock_not_available (lock_timeout), serialization_failure, deadlock_detected.
 LOCK_FAILURE_SQLSTATES: Final = frozenset({"55P03", "40001", "40P01"})
@@ -129,7 +129,7 @@ class RevocationInvariantError(RuntimeError):
 # --- statements ---------------------------------------------------------------------------
 
 # Literal role and timeout: nothing is interpolated.
-_SET_ROLE = text("SET LOCAL ROLE agentguard_policy_admin")
+_SET_ROLE = SET_ROLE[POLICY_ADMIN_ROLE]
 _SET_LOCK_TIMEOUT = text("SET LOCAL lock_timeout = '5s'")
 _TENANT = text("SELECT id FROM tenants WHERE slug = :slug")
 _POLICY_STATUS = text(
@@ -184,8 +184,9 @@ _INSERT_AUDIT = text(
 
 def enter_policy_admin_role(connection: Connection) -> None:
     """Drop to `agentguard_policy_admin` and set the lock timeout until the transaction
-    ends. Every revocation transaction starts with this."""
-    connection.execute(_SET_ROLE)
+    ends. Every revocation transaction starts with this; a refused role raises
+    `RoleRefusedError` before anything else runs (`agentguard.persistence.roles`)."""
+    enter_role(connection, POLICY_ADMIN_ROLE)
     connection.execute(_SET_LOCK_TIMEOUT)
 
 

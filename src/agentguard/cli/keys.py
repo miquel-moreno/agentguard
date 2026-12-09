@@ -15,9 +15,13 @@ checked on each call), but requests the key already got authorized or pending ap
 are not cancelled. `revoke` says so on stderr with the fixed line `REVOKE_HINT`, which
 never echoes any input.
 
-Connects with AGENTGUARD_ADMIN_DATABASE_URL (the migration owner): the service logins
-cannot write api_credentials (gateway_app may only SELECT it). A dedicated operator
-role is a follow-up.
+Connects with AGENTGUARD_ADMIN_DATABASE_URL (the migration owner; the service logins
+cannot write api_credentials) and drops to `agentguard_key_admin` as the first statement
+of its transaction (TASK-020, M07; migration 0013): it can read tenants and principals,
+insert a credential, read it back without its hash, set `revoked_at`, and append audit
+events; nothing on orders, refunds, requests, grants, approvals or policies. A refused
+role prints `ROLE_REFUSED_MESSAGE` and exits 1 with nothing done; any other database
+error prints `DATABASE_ERROR_MESSAGE` and exits 1 (never the driver's text).
 """
 
 import argparse
@@ -28,15 +32,23 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
-from sqlalchemy import Connection, text
+from sqlalchemy import Connection, Engine, text
+from sqlalchemy.exc import SQLAlchemyError
 
 from agentguard.auth.keys import ApiKey, generate_key, hash_key, is_valid_prefix
 from agentguard.auth.principal import PrincipalType
 from agentguard.cli.startup import refuse_unsafe_test_hooks
 from agentguard.config import Settings
 from agentguard.db import build_admin_engine
+from agentguard.persistence.roles import (
+    KEY_ADMIN_ROLE,
+    ROLE_REFUSED_MESSAGE,
+    RoleRefusedError,
+    enter_role,
+)
 
 ACTOR_TYPE = "operator-cli"
+DATABASE_ERROR_MESSAGE = "error: the database could not complete the key command"
 ACTOR_ID = "agentguard.cli.keys"
 EVENT_ISSUED = "api_credential.issued"
 EVENT_REVOKED = "api_credential.revoked"
@@ -195,30 +207,38 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _run(args: argparse.Namespace, settings: Settings) -> IssuedKey | RevokeOutcome:
-    engine = build_admin_engine(settings)
-    try:
-        with engine.begin() as connection:
-            if args.command == "issue":
-                if args.agent is not None:
-                    principal_type, name = PrincipalType.AGENT, str(args.agent)
-                else:
-                    principal_type, name = PrincipalType.REVIEWER, str(args.reviewer)
-                return issue_key(connection, str(args.tenant), principal_type, name)
-            return revoke_key(connection, str(args.prefix))
-    finally:
-        engine.dispose()
+def _run(engine: Engine, args: argparse.Namespace) -> IssuedKey | RevokeOutcome:
+    with engine.begin() as connection:
+        enter_role(connection, KEY_ADMIN_ROLE)  # first statement (TASK-020, M07)
+        if args.command == "issue":
+            if args.agent is not None:
+                principal_type, name = PrincipalType.AGENT, str(args.agent)
+            else:
+                principal_type, name = PrincipalType.REVIEWER, str(args.reviewer)
+            return issue_key(connection, str(args.tenant), principal_type, name)
+        return revoke_key(connection, str(args.prefix))
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None, *, engine: Engine | None = None) -> int:
+    """`engine` replaces the admin engine (tests)."""
     args = _parser().parse_args(argv)
     settings = Settings()
     refuse_unsafe_test_hooks(settings)
+    admin = engine if engine is not None else build_admin_engine(settings)
     try:
-        result = _run(args, settings)
+        result = _run(admin, args)
     except KeyCommandError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
+    except RoleRefusedError:
+        print(ROLE_REFUSED_MESSAGE, file=sys.stderr)
+        return 1
+    except SQLAlchemyError:
+        print(DATABASE_ERROR_MESSAGE, file=sys.stderr)  # never the driver's message
+        return 1
+    finally:
+        if engine is None:
+            admin.dispose()
 
     # Reached only after the transaction committed, so a printed key is always usable.
     if isinstance(result, IssuedKey):

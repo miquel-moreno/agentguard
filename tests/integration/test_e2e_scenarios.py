@@ -48,7 +48,18 @@ from tests.scenario_schema import validate_scenarios
 pytestmark = pytest.mark.integration
 
 SCENARIO_FILE = Path(__file__).with_name("scenarios") / "e2e.json"
-SCENARIOS = validate_scenarios(json.loads(SCENARIO_FILE.read_text(encoding="utf-8")))
+
+
+def _scenarios() -> list[dict[str, Any]]:
+    """The scenario file, read and validated when the tests are collected (never at import)."""
+    return validate_scenarios(json.loads(SCENARIO_FILE.read_text(encoding="utf-8")))
+
+
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
+    """`test_e2e_scenario` runs once per scenario, ids as before."""
+    if "scenario" in metafunc.fixturenames:
+        scenarios = _scenarios()
+        metafunc.parametrize("scenario", scenarios, ids=[s["id"] for s in scenarios])
 
 
 @pytest.fixture(autouse=True)
@@ -379,7 +390,6 @@ def _check_expect(world: World, expect: dict[str, Any]) -> None:
     assert events == expect["events"], f"events: {events}"
 
 
-@pytest.mark.parametrize("scenario", SCENARIOS, ids=[s["id"] for s in SCENARIOS])
 def test_e2e_scenario(
     scenario: dict[str, Any],
     world_factory: Callable[[dict[str, Any]], World],

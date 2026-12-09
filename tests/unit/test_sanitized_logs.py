@@ -637,5 +637,15 @@ def test_u6_debug_starts_in_dev_and_test(which: str, env: str) -> None:
 @pytest.mark.parametrize("env", ["dev", "test", "prod"])
 @pytest.mark.parametrize("which", sorted(STARTERS))
 def test_u6_debug_off_starts_everywhere(which: str, env: str) -> None:
-    application = STARTERS[which](Settings.model_validate({"debug": False, "env": env}))
+    values: dict[str, object] = {"debug": False, "env": env}
+    if env == "prod":
+        # TASK-020 (M08): prod refuses the placeholder URL's development password, so the
+        # prod case starts with a URL whose password is not one (fake, for this test only).
+        values["database_url"] = _PROD_URL
+    application = STARTERS[which](Settings.model_validate(values))
     assert application.debug is False
+
+
+_PROD_URL = (
+    "postgresql+psycopg://gateway_app:unit-test-login-password-0123@localhost:5432/agentguard"
+)

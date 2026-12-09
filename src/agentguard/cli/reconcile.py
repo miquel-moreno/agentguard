@@ -22,9 +22,11 @@ Prints one JSON line per candidate on stdout, as soon as it is decided:
 
 Exit codes: 0 no anomalies; 3 anomalies found (they change nothing: an operator must
 look at them); 2 unknown tenant, invalid arguments or settings (one fixed message, no
-input echoed); 1 database error (fixed message; lines already printed stand, each
-candidate was its own transaction). Connects with AGENTGUARD_ADMIN_DATABASE_URL (runs in
-the `migrate` container), like the other operator CLIs.
+input echoed); 1 database error or a refused role (fixed message; lines already printed
+stand, each candidate was its own transaction). Connects with
+AGENTGUARD_ADMIN_DATABASE_URL (runs in the `migrate` container); `SET LOCAL ROLE
+agentguard_gateway` is the first statement of every transaction
+(`agentguard.persistence.roles`, TASK-020).
 """
 
 import argparse
@@ -50,6 +52,7 @@ from agentguard.domain.reconcile import (
     MIN_RECONCILE_LIMIT,
 )
 from agentguard.persistence.reconcile import ReconcileOutcome, RunSummary, run_reconciliation
+from agentguard.persistence.roles import ROLE_REFUSED_MESSAGE, RoleRefusedError
 
 EXIT_OK = 0
 EXIT_DATABASE_ERROR = 1
@@ -146,6 +149,9 @@ def run(args: argparse.Namespace, default_grace_seconds: int, runner: Runner) ->
             dry_run=bool(args.dry_run),
             emit=emit,
         )
+    except RoleRefusedError:
+        print(ROLE_REFUSED_MESSAGE, file=sys.stderr)
+        return EXIT_DATABASE_ERROR
     except SQLAlchemyError:
         print(DATABASE_ERROR_MESSAGE, file=sys.stderr)
         return EXIT_DATABASE_ERROR

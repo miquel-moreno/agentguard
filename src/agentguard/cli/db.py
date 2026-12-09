@@ -11,6 +11,8 @@
 
 Both passwords are required (there are no defaults in code) and must be 16-128
 characters of `[A-Za-z0-9._~-]`, so they can be embedded in a database URL unescaped.
+With AGENTGUARD_ENV=prod a development password (a compose.yaml default, `dev-only-*`)
+is refused before connecting (`agentguard.config.refuse_development_secrets`, TASK-020).
 Every run (re)sets NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION, the
 password, the group membership and `lock_timeout`.
 
@@ -35,7 +37,12 @@ from sqlalchemy import Connection
 from sqlalchemy.exc import SQLAlchemyError
 
 from agentguard.cli.startup import refuse_unsafe_test_hooks
-from agentguard.config import Settings
+from agentguard.config import (
+    LOGIN_SECRETS,
+    ConfigurationError,
+    Settings,
+    refuse_development_secrets,
+)
 from agentguard.db import build_admin_engine
 
 LOCK_TIMEOUT = "5s"
@@ -140,6 +147,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     _parser().parse_args(argv)  # bootstrap-logins is the only command
     settings = Settings()
     refuse_unsafe_test_hooks(settings)
+    try:
+        # prod: never set a development password (TASK-020, M08); before connecting.
+        refuse_development_secrets(settings, LOGIN_SECRETS)
+    except ConfigurationError as error:
+        print(f"error: {error}", file=sys.stderr)  # a fixed text, never the value
+        return 1
     try:
         passwords = required_passwords(settings)
         engine = build_admin_engine(settings)

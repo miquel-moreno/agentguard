@@ -11,7 +11,8 @@ Prints one JSON object per audit event, in id order, on stdout:
 "violations": [...]}`: the violations of `agentguard.domain.audit.verify_chain` (the
 events against the request row: state, agent, tool, effect) followed by those of
 `verify_request_evidence` (the events against the stored approval, grant and refund
-rows, and the refund against the request's arguments) (TASK-019).
+rows and the request's correlation id, and the refund against the request's arguments)
+(TASK-019, TASK-020).
 
 `--correlation` only lists (B02): a correlation id is supplied by the client and may be
 shared by several requests, so its events are not one chain. It prints
@@ -20,14 +21,16 @@ shared by several requests, so its events are not one chain. It prints
 
 Exit codes: 0 no violations (or `--correlation`, which only lists); 3 violations found;
 2 unknown tenant, request or correlation id, or invalid arguments (one fixed message,
-nothing about the request printed, no input echoed); 1 database error.
+nothing about the request printed, no input echoed); 1 database error, or the database
+refused the auditor role (`ROLE_REFUSED_MESSAGE`; nothing was read).
 
 Read-only: one `REPEATABLE READ, READ ONLY` transaction, so the events and the rows come
 from the same snapshot. The tenant slug is required and every query filters by its id,
 so a trace never mixes tenants. The request's arguments are read to compare them with
 the refund row, never printed; violation details hold field names and fixed text only.
-Connects with AGENTGUARD_ADMIN_DATABASE_URL (runs in the `migrate` container), like the
-other operator CLIs.
+Connects with AGENTGUARD_ADMIN_DATABASE_URL (runs in the `migrate` container) and drops
+to `agentguard_auditor` (SELECT on the six tables the trace reads, nothing else; 0013)
+as the first statement of its transaction (TASK-020, M07).
 """
 
 import argparse
@@ -56,6 +59,12 @@ from agentguard.domain.audit import (
     verify_chain,
     verify_request_evidence,
 )
+from agentguard.persistence.roles import (
+    AUDITOR_ROLE,
+    ROLE_REFUSED_MESSAGE,
+    RoleRefusedError,
+    enter_role,
+)
 
 EXIT_OK = 0
 EXIT_DATABASE_ERROR = 1
@@ -72,7 +81,7 @@ CORRELATION_NOTICE = (
 _READ_ONLY = text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
 _TENANT = text("SELECT id FROM tenants WHERE slug = :slug")
 _REQUEST = text(
-    "SELECT id, agent_id, tool_id, tool_version, effect, state, args_canonical "
+    "SELECT id, agent_id, tool_id, tool_version, effect, state, args_canonical, correlation_id "
     "FROM action_requests WHERE tenant_id = :tenant_id AND id = :request_id"
 )
 # At most one row each: UNIQUE (action_request_id) on approvals, execution_grants, refunds.
@@ -172,6 +181,7 @@ def _request_rows(
         effect=str(row.effect),
         state=ActionState(row.state),
         args_canonical=str(row.args_canonical),
+        correlation_id=row.correlation_id,
     )
     approval_row = connection.execute(_APPROVAL, params).one_or_none()
     grant_row = connection.execute(_GRANT, params).one_or_none()
@@ -269,11 +279,15 @@ def parser() -> argparse.ArgumentParser:
 def run(engine: Engine, args: argparse.Namespace) -> int:
     try:
         with engine.connect() as connection, connection.begin():
+            enter_role(connection, AUDITOR_ROLE)  # first statement (TASK-020, M07)
             connection.execute(_READ_ONLY)
             if args.request is not None:
                 result = trace_request(connection, str(args.tenant), args.request)
             else:
                 result = trace_correlation(connection, str(args.tenant), args.correlation)
+    except RoleRefusedError:
+        print(ROLE_REFUSED_MESSAGE, file=sys.stderr)
+        return EXIT_DATABASE_ERROR
     except SQLAlchemyError:
         print(DATABASE_ERROR_MESSAGE, file=sys.stderr)
         return EXIT_DATABASE_ERROR

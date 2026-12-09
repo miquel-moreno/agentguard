@@ -4,6 +4,7 @@ Each scenario runs the same pure pipeline the gateway will run: validate the cal
 against the tool registry, validate the policy document, evaluate with the given facts.
 """
 
+import functools
 import uuid
 from collections import Counter
 from pathlib import Path
@@ -20,10 +21,30 @@ from agentguard.seed import DEMO_POLICY_DOCUMENT
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "decisions_v1.json"
 POLICY_VERSION_ID = uuid.UUID("00000000-0000-4000-8000-0000000000f1")
 
-# The fixture file is itself parsed strictly: no floats, no duplicate keys.
-DATA: Any = parse_strict_json(FIXTURE.read_bytes(), max_bytes=1_000_000)
-POLICIES: dict[str, Any] = DATA["policies"]
-SCENARIOS: list[dict[str, Any]] = DATA["scenarios"]
+
+@functools.cache
+def _data() -> Any:
+    """The fixture file, read on first use (never at import), parsed strictly: no floats,
+    no duplicate keys."""
+    return parse_strict_json(FIXTURE.read_bytes(), max_bytes=1_000_000)
+
+
+def _policies() -> dict[str, Any]:
+    policies: dict[str, Any] = _data()["policies"]
+    return policies
+
+
+def _scenarios() -> list[dict[str, Any]]:
+    scenarios: list[dict[str, Any]] = _data()["scenarios"]
+    return scenarios
+
+
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
+    """`test_scenario` runs once per fixture scenario, ids as before."""
+    if "scenario" in metafunc.fixturenames:
+        scenarios = _scenarios()
+        metafunc.parametrize("scenario", scenarios, ids=[s["id"] for s in scenarios])
+
 
 REQUIRED_REFUND_AMOUNTS = {4999, 5000, 5001, 19999, 20000, 20001, 1, 10_000_000}
 REQUIRED_CATEGORIES = {
@@ -46,7 +67,7 @@ def run(scenario: dict[str, Any]) -> dict[str, Any]:
         return {"rejected": "UNKNOWN_TOOL"}
     except ToolArgsError:
         return {"rejected": "INVALID_ARGS"}
-    document = POLICIES[scenario["policy"]]
+    document = _policies()[scenario["policy"]]
     meta = PolicyMeta(POLICY_VERSION_ID, sha256_hex(document))
     decision = evaluate_document(document, meta, call, Facts(**scenario["facts"]))
     assert (decision.policy_version_id, decision.policy_sha256) == (
@@ -60,21 +81,22 @@ def run(scenario: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize("scenario", SCENARIOS, ids=[s["id"] for s in SCENARIOS])
 def test_scenario(scenario: dict[str, Any]) -> None:
     assert run(scenario) == scenario["expected"]
 
 
 def test_fixture_demo_policy_is_the_seeded_policy() -> None:
-    assert POLICIES["demo"] == DEMO_POLICY_DOCUMENT
+    assert _policies()["demo"] == DEMO_POLICY_DOCUMENT
 
 
 def test_fixture_shape_and_coverage() -> None:
-    ids = [s["id"] for s in SCENARIOS]
+    scenarios = _scenarios()
+    policies = _policies()
+    ids = [s["id"] for s in scenarios]
     assert len(ids) == len(set(ids))
-    assert len(SCENARIOS) >= 40
-    assert {s["category"] for s in SCENARIOS} >= REQUIRED_CATEGORIES
-    for scenario in SCENARIOS:
+    assert len(scenarios) >= 40
+    assert {s["category"] for s in scenarios} >= REQUIRED_CATEGORIES
+    for scenario in scenarios:
         assert set(scenario) == {
             "id",
             "category",
@@ -85,24 +107,24 @@ def test_fixture_shape_and_coverage() -> None:
             "facts",
             "expected",
         }, scenario["id"]
-        assert scenario["policy"] in POLICIES, scenario["id"]
+        assert scenario["policy"] in policies, scenario["id"]
         assert set(scenario["expected"]) in ({"rejected"}, {"effect", "reason_code", "rule_id"})
 
     demo_eur_refund_amounts = {
         s["args"]["amount_minor"]
-        for s in SCENARIOS
+        for s in scenarios
         if s["policy"] == "demo"
         and s["tool"] == "refund.create"
         and s["args"].get("currency") == "EUR"
         and "effect" in s["expected"]
     }
     assert demo_eur_refund_amounts >= REQUIRED_REFUND_AMOUNTS
-    currencies = {s["args"].get("currency") for s in SCENARIOS}
+    currencies = {s["args"].get("currency") for s in scenarios}
     assert {"USD", "eur"} <= currencies
 
 
 def test_fixture_category_counts() -> None:
-    counts = Counter(s["category"] for s in SCENARIOS)
+    counts = Counter(s["category"] for s in _scenarios())
     assert counts == {
         "refund_amount": 11,
         "currency": 7,

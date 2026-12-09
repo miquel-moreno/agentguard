@@ -7,6 +7,7 @@ stamping the version, after the migration itself had run. It is now
 `0011_policy_lifecycle`; file names may be longer than 32 characters.
 """
 
+import functools
 import importlib.util
 from pathlib import Path
 from types import ModuleType
@@ -28,7 +29,13 @@ def _load(path: Path) -> ModuleType:
     return module
 
 
-_MIGRATIONS = {path.name: _load(path) for path in _FILES}
+_NAMES = sorted(path.name for path in _FILES)
+
+
+@functools.cache
+def _migrations() -> dict[str, ModuleType]:
+    """Every migration module by file name, loaded on first use (never at import)."""
+    return {path.name: _load(path) for path in _FILES}
 
 
 def _down_revisions(module: ModuleType) -> tuple[str, ...]:
@@ -41,13 +48,13 @@ def _down_revisions(module: ModuleType) -> tuple[str, ...]:
 
 
 def test_every_migration_file_is_found() -> None:
-    assert len(_MIGRATIONS) >= 11
-    assert all(isinstance(m.revision, str) and m.revision for m in _MIGRATIONS.values())
+    assert len(_migrations()) >= 11
+    assert all(isinstance(m.revision, str) and m.revision for m in _migrations().values())
 
 
-@pytest.mark.parametrize("name", sorted(_MIGRATIONS))
+@pytest.mark.parametrize("name", _NAMES)
 def test_revision_id_fits_alembic_version_num(name: str) -> None:
-    revision = _MIGRATIONS[name].revision
+    revision = _migrations()[name].revision
     assert len(revision) <= VERSION_NUM_MAX_LENGTH, (
         f"{name}: revision id {revision!r} has {len(revision)} characters; "
         f"alembic_version.version_num is varchar({VERSION_NUM_MAX_LENGTH})"
@@ -55,26 +62,26 @@ def test_revision_id_fits_alembic_version_num(name: str) -> None:
 
 
 def test_revision_ids_are_unique() -> None:
-    revisions = [m.revision for m in _MIGRATIONS.values()]
+    revisions = [m.revision for m in _migrations().values()]
     assert len(set(revisions)) == len(revisions)
 
 
-@pytest.mark.parametrize("name", sorted(_MIGRATIONS))
+@pytest.mark.parametrize("name", _NAMES)
 def test_every_down_revision_exists(name: str) -> None:
-    known = {m.revision for m in _MIGRATIONS.values()}
-    missing = [d for d in _down_revisions(_MIGRATIONS[name]) if d not in known]
+    known = {m.revision for m in _migrations().values()}
+    missing = [d for d in _down_revisions(_migrations()[name]) if d not in known]
     assert missing == [], f"{name}: down_revision {missing} is not a known revision"
 
 
 def test_the_chain_is_linear_from_one_base_to_one_head() -> None:
-    bases = [m.revision for m in _MIGRATIONS.values() if not _down_revisions(m)]
-    parents = [d for m in _MIGRATIONS.values() for d in _down_revisions(m)]
-    heads = [m.revision for m in _MIGRATIONS.values() if m.revision not in parents]
+    bases = [m.revision for m in _migrations().values() if not _down_revisions(m)]
+    parents = [d for m in _migrations().values() for d in _down_revisions(m)]
+    heads = [m.revision for m in _migrations().values() if m.revision not in parents]
     assert len(bases) == 1
     assert len(heads) == 1
     assert len(parents) == len(set(parents))  # no branch: each revision has one child
     # Walking down from the head visits every migration exactly once.
-    by_revision = {m.revision: m for m in _MIGRATIONS.values()}
+    by_revision = {m.revision: m for m in _migrations().values()}
     seen: list[str] = []
     current: str | None = heads[0]
     while current is not None:

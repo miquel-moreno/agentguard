@@ -1,0 +1,66 @@
+# Isolated demo profile (TASK-020, external audit M08). Owner-run only, never in CI:
+#
+#   sudo docker compose -f compose.yaml -f compose.demo.yaml --env-file .env.demo …
+#
+# Overlay on compose.yaml: every secret comes from .env.demo (scripts/gen-demo-secrets;
+# AGENTGUARD_AGENT_KEY appended by the keys CLI), with no default: a missing variable
+# stops Compose before anything starts. app, executor and migrate run with
+# AGENTGUARD_ENV=prod, so a development secret is refused at startup. The base's
+# networks stand: db and executor on the internal `backend` only, the gateway on
+# `backend` and `frontend`, the agent sandbox on `frontend` only. docs/DEMO.md has the
+# full owner sequence.
+name: agentguard
+
+services:
+  db:
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?missing}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?missing}
+      POSTGRES_DB: ${POSTGRES_DB:?missing}
+
+  migrate:
+    environment:
+      AGENTGUARD_ADMIN_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?missing}:${POSTGRES_PASSWORD:?missing}@db:5432/${POSTGRES_DB:?missing}
+      AGENTGUARD_GATEWAY_DB_PASSWORD: ${AGENTGUARD_GATEWAY_DB_PASSWORD:?missing}
+      AGENTGUARD_EXECUTOR_DB_PASSWORD: ${AGENTGUARD_EXECUTOR_DB_PASSWORD:?missing}
+      AGENTGUARD_ENV: prod
+
+  executor:
+    environment:
+      AGENTGUARD_DATABASE_URL: postgresql+psycopg://executor_app:${AGENTGUARD_EXECUTOR_DB_PASSWORD:?missing}@db:5432/${POSTGRES_DB:?missing}
+      AGENTGUARD_EXECUTOR_TOKEN: ${AGENTGUARD_EXECUTOR_TOKEN:?missing}
+      AGENTGUARD_DEBUG: "false"
+      AGENTGUARD_ENV: prod
+
+  app:
+    environment:
+      AGENTGUARD_DATABASE_URL: postgresql+psycopg://gateway_app:${AGENTGUARD_GATEWAY_DB_PASSWORD:?missing}@db:5432/${POSTGRES_DB:?missing}
+      AGENTGUARD_EXECUTOR_TOKEN: ${AGENTGUARD_EXECUTOR_TOKEN:?missing}
+      AGENTGUARD_DEBUG: "false"
+      AGENTGUARD_ENV: prod
+
+  # The cage of the Phase 4 agent. Until then its command is the isolation probe
+  # (agentguard.demo.isolation_probe), which checks this very configuration from inside.
+  agent-sandbox:
+    build:
+      context: .
+      target: runtime
+    profiles: ["demo"]
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    # Exactly these two: the gateway's address and the agent's own key. No database URL,
+    # no executor token, no reviewer key, no test hooks.
+    environment:
+      AGENTGUARD_GATEWAY_URL: http://app:8000
+      AGENTGUARD_AGENT_KEY: ${AGENTGUARD_AGENT_KEY:?missing}
+    depends_on:
+      app:
+        condition: service_started
+    command: ["python", "-m", "agentguard.demo.isolation_probe"]
+    restart: "no"
+    # frontend only: the gateway is its one reachable service.
+    networks: [frontend]

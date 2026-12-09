@@ -62,6 +62,7 @@ from agentguard.domain.reconcile import (
     decide_reconciliation,
 )
 from agentguard.persistence.locks import lock_policy_shared
+from agentguard.persistence.roles import GATEWAY_ROLE, SET_ROLE, enter_role
 from agentguard.testing.hooks import RECONCILE_AFTER_LOCKS, pause_point
 
 ACTOR_TYPE = "service"
@@ -76,7 +77,6 @@ RESOLUTION_EVENTS: Final = {
     ResolveReason.APPROVAL_DEADLINE_PASSED: EVENT_APPROVAL_EXPIRED,
 }
 
-GATEWAY_ROLE: Final = "agentguard_gateway"
 LOCK_TIMEOUT: Final = "5s"
 # lock_not_available (lock_timeout), serialization_failure, deadlock_detected.
 LOCK_FAILURE_SQLSTATES: Final = frozenset({"55P03", "40001", "40P01"})
@@ -140,7 +140,7 @@ class _RaceError(Exception):
 # --- statements ---------------------------------------------------------------------------
 
 # Literal role and timeout: nothing is interpolated.
-_SET_ROLE = text("SET LOCAL ROLE agentguard_gateway")
+_SET_ROLE = SET_ROLE[GATEWAY_ROLE]
 _SET_LOCK_TIMEOUT = text("SET LOCAL lock_timeout = '5s'")
 _READ_ONLY = text("SET TRANSACTION READ ONLY")
 _TENANT = text("SELECT id FROM tenants WHERE slug = :slug")
@@ -231,9 +231,10 @@ def enter_gateway_role(connection: Connection) -> None:
     """Drop to `agentguard_gateway` and set the lock timeout until the transaction ends.
 
     Every reconciler transaction starts with this, so the reconciler (connected as the
-    migration owner) can do nothing the gateway cannot.
+    migration owner) can do nothing the gateway cannot. A refused role raises
+    `RoleRefusedError` before anything else runs (`agentguard.persistence.roles`).
     """
-    connection.execute(_SET_ROLE)
+    enter_role(connection, GATEWAY_ROLE)
     connection.execute(_SET_LOCK_TIMEOUT)
 
 
@@ -470,8 +471,8 @@ def run_reconciliation(
     database error; outcomes emitted before it stand (each was its own transaction).
     """
     with engine.connect() as connection, connection.begin():
+        enter_gateway_role(connection)  # first: the role, then the read-only mode
         connection.execute(_READ_ONLY)
-        enter_gateway_role(connection)
         tenant_id: uuid.UUID | None = None
         if tenant_slug is not None:
             tenant_id = connection.execute(_TENANT, {"slug": tenant_slug}).scalar_one_or_none()

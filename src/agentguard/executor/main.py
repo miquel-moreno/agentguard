@@ -44,8 +44,10 @@ from sqlalchemy import Engine
 from agentguard.api.correlation import GuardedFastAPI
 from agentguard.api.problems import ProblemError, install_problem_handlers, problem_response
 from agentguard.config import (
+    SERVICE_SECRETS,
     Settings,
     refuse_debug_outside_dev_or_test,
+    refuse_development_secrets,
     refuse_test_hooks_outside_test,
     require_executor_token,
 )
@@ -167,6 +169,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     resolved = settings if settings is not None else Settings()
     refuse_test_hooks_outside_test(resolved)  # pause points only ever in AGENTGUARD_ENV=test
     refuse_debug_outside_dev_or_test(resolved)  # debug only with AGENTGUARD_ENV=dev|test
+    refuse_development_secrets(resolved, SERVICE_SECRETS)  # prod: no development secret
     token = require_executor_token(resolved)  # refuse to start without a usable token
     engine = build_engine(resolved)
 

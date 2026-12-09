@@ -1,4 +1,5 @@
-"""Integration: application roles and least-privilege grants (0003_app_roles, 0004-0007).
+"""Integration: application roles and least-privilege grants (0003_app_roles, 0004-0007),
+and the operator roles agentguard_auditor / agentguard_key_admin (0013, TASK-020).
 
 Every behavioural check runs as the superuser with `SET LOCAL ROLE <app role>` inside a
 transaction that is rolled back afterwards. Owner-run only.
@@ -15,10 +16,13 @@ from agentguard.persistence.actions import submit_action
 from agentguard.seed import seed_id
 from tests.integration.dbutil import (
     APP_ROLES,
+    AUDITOR,
     CORE_TABLES,
     EXECUTOR,
     GATEWAY,
     INSUFFICIENT_PRIVILEGE,
+    KEY_ADMIN,
+    OPERATOR_ROLES,
     POLICY_ADMIN,
     expect_sqlstate,
     set_local_role,
@@ -124,6 +128,96 @@ def test_column_grants_are_exactly_as_specified(db: Connection) -> None:
         {"roles": list(APP_ROLES)},
     ).all()
     assert {(r[0], r[1], r[2], r[3]) for r in rows} == _EXPECTED_COLUMN_GRANTS
+
+
+# The operator roles (0013, TASK-020): the complete expected set, anything extra or
+# missing fails. On api_credentials key_admin holds column privileges only, so the
+# table-level ACL keeps the gateway's SELECT as its only grant (test below).
+_OPERATOR_TABLE_GRANTS = {
+    (t, AUDITOR, "SELECT")
+    for t in (
+        "tenants",
+        "action_requests",
+        "approvals",
+        "execution_grants",
+        "refunds",
+        "audit_events",
+    )
+} | {
+    ("tenants", KEY_ADMIN, "SELECT"),
+    ("agent_principals", KEY_ADMIN, "SELECT"),
+    ("reviewer_principals", KEY_ADMIN, "SELECT"),
+    ("audit_events", KEY_ADMIN, "INSERT"),
+    ("audit_events_id_seq", KEY_ADMIN, "USAGE"),
+}
+_OPERATOR_COLUMN_GRANTS = (
+    {
+        ("api_credentials", column, KEY_ADMIN, "SELECT")
+        for column in (
+            "id",
+            "tenant_id",
+            "principal_type",
+            "agent_id",
+            "reviewer_id",
+            "key_prefix",
+            "revoked_at",
+        )
+    }
+    | {
+        ("api_credentials", column, KEY_ADMIN, "INSERT")
+        for column in (
+            "tenant_id",
+            "principal_type",
+            "agent_id",
+            "reviewer_id",
+            "key_prefix",
+            "key_hash",
+        )
+    }
+    | {("api_credentials", "revoked_at", KEY_ADMIN, "UPDATE")}
+)
+
+
+def test_operator_role_table_grants_are_exactly_as_specified(db: Connection) -> None:
+    rows = db.execute(
+        text(
+            "SELECT c.relname, r.rolname, a.privilege_type "
+            "FROM pg_catalog.pg_class c "
+            "CROSS JOIN LATERAL aclexplode(c.relacl) a "
+            "JOIN pg_catalog.pg_roles r ON r.oid = a.grantee "
+            "WHERE c.relnamespace = 'public'::regnamespace AND r.rolname = ANY(:roles)"
+        ),
+        {"roles": list(OPERATOR_ROLES)},
+    ).all()
+    assert {(r[0], r[1], r[2]) for r in rows} == _OPERATOR_TABLE_GRANTS
+
+
+def test_operator_role_column_grants_are_exactly_as_specified(db: Connection) -> None:
+    rows = db.execute(
+        text(
+            "SELECT c.relname, att.attname, r.rolname, a.privilege_type "
+            "FROM pg_catalog.pg_attribute att "
+            "JOIN pg_catalog.pg_class c ON c.oid = att.attrelid "
+            "CROSS JOIN LATERAL aclexplode(att.attacl) a "
+            "JOIN pg_catalog.pg_roles r ON r.oid = a.grantee "
+            "WHERE c.relnamespace = 'public'::regnamespace AND r.rolname = ANY(:roles)"
+        ),
+        {"roles": list(OPERATOR_ROLES)},
+    ).all()
+    assert {(r[0], r[1], r[2], r[3]) for r in rows} == _OPERATOR_COLUMN_GRANTS
+
+
+def test_operator_roles_have_schema_usage_only(db: Connection) -> None:
+    rows = db.execute(
+        text(
+            "SELECT r.rolname, a.privilege_type FROM pg_catalog.pg_namespace n "
+            "CROSS JOIN LATERAL aclexplode(n.nspacl) a "
+            "JOIN pg_catalog.pg_roles r ON r.oid = a.grantee "
+            "WHERE n.nspname = 'public' AND r.rolname = ANY(:roles)"
+        ),
+        {"roles": list(OPERATOR_ROLES)},
+    ).all()
+    assert {(r[0], r[1]) for r in rows} == {(role, "USAGE") for role in OPERATOR_ROLES}
 
 
 def test_public_has_no_privileges_on_core_tables(db: Connection) -> None:

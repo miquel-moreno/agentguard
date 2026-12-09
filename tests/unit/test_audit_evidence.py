@@ -59,6 +59,7 @@ def _request(
         effect=effect,
         state=state,
         args_canonical=_args(tool_id),
+        correlation_id=CORRELATION,  # TASK-020: the row's id, which every event carries
     )
 
 

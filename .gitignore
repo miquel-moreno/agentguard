@@ -23,3 +23,5 @@ __pycache__/
 # Local environment (never commit)
 .env
 .env.local
+# Demo profile secrets (scripts/gen-demo-secrets; TASK-020)
+.env.demo
