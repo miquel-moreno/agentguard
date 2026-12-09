@@ -1,2 +1,4 @@
 # False positive (reviewed 2026-12-09): idempotency key fixture "intent-0f3c9a1e" in a unit test, not a credential.
 9cb340a0aef1ebae406d1c4fc9b9166a200a1a58:tests/unit/test_intent_client.py:generic-api-key:36
+# False positive (reviewed 2026-12-09): the C8 evidence quotes the same idempotency-key fixture "intent-0f3c9a1e" to document the first false positive; not a credential.
+071c378396740e72440023f2b05c06409383bbf7:docs/evidence/2026-12-09_C8.md:generic-api-key:41
