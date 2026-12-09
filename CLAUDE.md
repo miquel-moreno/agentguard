@@ -68,10 +68,12 @@ transaction (`agentguard.persistence.roles`); a refused role → fixed line, exi
   backend). Fixed codes `CONNECTED|TIMEOUT|REFUSED|UNREACHABLE|OTHER_ERROR` (OTHER_ERROR fails
   both ways); never prints an IP. Owner script (stdlib, never run by agents):
   `python3 scripts/demo-isolation-check --docker "sudo docker" [--evidence FILE]` on the
-  running demo (`docs/DEMO.md` step 6): IPs via `compose ps -q` + `docker inspect`, network
+  running demo (`docs/DEMO.md` step 7): IPs via `compose ps -q` + `docker inspect`, network
   names and topology via `compose config`; positive control, then the sandbox; probe lines +
   `{"check":"summary",…}`; exit 0 only if p1, p2, a–n all PASS; `.env.demo` existence only;
   `--evidence` never overwrites (exit 2); never `up`/`down`.
+  Before any probe run the sandbox image must be rebuilt (`--profile demo build agent-sandbox`,
+  `docs/DEMO.md` step 5): `up --wait app` and `ag-check test` do not rebuild it (D3, TASK-024).
 - Evidence folder `docs/evidence/`: owner-run results per gate, no secrets
   (`2026-12-09_C7_isolation_probe.md`; C8 per `docs/RELEASE_CHECKLIST.md`).
 - CI `.github/workflows/ci.yml` (`docs/CI.md`): jobs `verify`, `integration`, `smoke`,

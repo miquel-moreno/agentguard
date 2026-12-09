@@ -1,7 +1,8 @@
 # Demo profile: generated secrets and the agent sandbox
 
 Updated: 2026-12-09 (TASK-020; external audit 2026-12-08, findings M07 and M08, gate C7;
-TASK-023: second external review R03, condition D3, isolation by IP and port).
+TASK-023: second external review R03, condition D3, isolation by IP and port;
+TASK-024: the sandbox image build step).
 
 The development stack (`compose.yaml`) runs with obviously fake, shipped secrets and
 `AGENTGUARD_ENV=dev`. The **demo profile** is the stack the Phase 4 agent will be shown
@@ -155,29 +156,35 @@ sudo env AGENTGUARD_AGENT_KEY=not-issued-yet docker compose -f compose.yaml -f c
 # 4. Issue the sandbox's agent key straight into .env.demo (never on screen or in a log).
 printf 'AGENTGUARD_AGENT_KEY=%s\n' "$(sudo env AGENTGUARD_AGENT_KEY=not-issued-yet docker compose -f compose.yaml -f compose.demo.yaml --env-file .env.demo run --rm -T migrate python -m agentguard.cli.keys issue --tenant acme --agent support-bot)" >> .env.demo
 
-# 5. Run the isolation probe inside the sandbox: nine PASS lines, exit 0.
+# 5. Rebuild the sandbox image (TASK-024). The sandbox has its own image, which
+#    `up --wait app` and `ag-check test` do not rebuild, so a stale image runs old probe code.
+sudo docker compose -f compose.yaml -f compose.demo.yaml --env-file .env.demo --profile demo build agent-sandbox
+
+# 6. Run the isolation probe inside the sandbox: nine PASS lines, exit 0. It also needs
+#    the fresh image of step 5.
 sudo docker compose -f compose.yaml -f compose.demo.yaml --env-file .env.demo --profile demo run --rm agent-sandbox
 
-# 6. Isolation by IP and port, with positive controls (TASK-023): p1, p2, a–n PASS,
+# 7. Isolation by IP and port, with positive controls (TASK-023): p1, p2, a–n PASS,
 #    summary PASS, exit 0. Run it directly in the terminal (no pipe, no redirect);
 #    the evidence file must not exist yet.
 python3 scripts/demo-isolation-check --docker "sudo docker" --evidence ~/c7-ip-isolation.jsonl
 echo "exit=$?"
 
-# 7. Tear down (containers, network and the demo database volume).
+# 8. Tear down (containers, network and the demo database volume).
 sudo docker compose -f compose.yaml -f compose.demo.yaml --env-file .env.demo --profile demo down -v
 ```
 
-If step 4 fails, the appended line is `AGENTGUARD_AGENT_KEY=` and step 5 stops with
+If step 4 fails, the appended line is `AGENTGUARD_AGENT_KEY=` and step 6 stops with
 `missing` (`:?` rejects an empty value): delete that line and rerun step 4. To start
-over, run step 7, delete `.env.demo` yourself and begin at step 1. The key CLI prints the
+over, run step 8, delete `.env.demo` yourself and begin at step 1. The key CLI prints the
 key only on stdout (its prefix and the revoke hint go to stderr); the command
 substitution writes it to `.env.demo` and nowhere else.
 
 The probe output (nine JSON lines and the exit code) was the gate C7 evidence; since the
-second external review (R03) the evidence is step 6's output: the two positive-control
+second external review (R03) the evidence is step 7's output: the two positive-control
 lines, the fourteen sandbox lines, the summary and the exit code. Neither holds a secret
-or an address.
+or an address. Recorded for D3 on `02c395c`: `docs/evidence/2026-12-09_D3_ip_isolation.md`
+(the first attempt failed closed on a stale sandbox image, hence step 5).
 
 The demo database is disposable: `scripts/smoke` (gate C8, `docs/RELEASE_CHECKLIST.md`)
 runs `down -v` on the same `agentguard` Compose project first and last, which deletes the

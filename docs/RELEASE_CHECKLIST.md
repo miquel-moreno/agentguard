@@ -217,10 +217,13 @@ Expected: `regression-proof-db: PASS (2 tests fail on 071c378 and pass on HEAD)`
 `regression-proof: PASS (3 tests fail on 82b59b1 and pass on HEAD)`, each `exit=0`.
 
 D3 (R03): isolation by IP and port with positive controls (TASK-023). Bring the demo up
-and issue the sandbox's agent key (`docs/DEMO.md`, "Owner commands", steps 1–4), then,
-directly in the terminal (no pipe, no redirect; the evidence file must not exist):
+and issue the sandbox's agent key (`docs/DEMO.md`, "Owner commands", steps 1–4), rebuild
+the sandbox image (step 5: it has its own image, which `up --wait app` and `ag-check test`
+do not rebuild, so a stale image runs old probe code; TASK-024), then, directly in the
+terminal (no pipe, no redirect; the evidence file must not exist):
 
 ```sh
+sudo docker compose -f compose.yaml -f compose.demo.yaml --env-file .env.demo --profile demo build agent-sandbox
 python3 scripts/demo-isolation-check --docker "sudo docker" --evidence ~/c7-ip-isolation.jsonl
 echo "exit=$?"
 ```
@@ -228,7 +231,8 @@ echo "exit=$?"
 Expected: `p1` and `p2` PASS (from `migrate`, on `backend`), `a`–`n` PASS (from
 `agent-sandbox`), then
 `{"check":"summary","result":"PASS","positive_exit":0,"sandbox_exit":0}` and `exit=0`.
-The lines hold no address, key or secret. Then tear the demo down (`docs/DEMO.md` step 7).
+The lines hold no address, key or secret. Then tear the demo down (`docs/DEMO.md` step 8).
+Recorded for D3 on `02c395c`: `docs/evidence/2026-12-09_D3_ip_isolation.md`.
 `scripts/smoke` deletes the demo volume (`down -v`): run it after this step, or bring the
 demo up again afterwards.
 

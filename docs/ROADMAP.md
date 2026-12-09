@@ -32,8 +32,10 @@ Phase 4 starts only after **all** of the following; the authorisation will be re
 3. the Product Owner has explicitly authorised Phase 4.
 
 Status 2026-12-09: condition 1 met (C1–C8 PASS, last commit `b3bef37`); condition 2 held,
-see below (NO APTO); condition 3 open. Second-review conditions: D1 and D2 PASS (`32091e6`),
-D3 in progress (TASK-023), D4 open; Phase 4 stays **blocked**.
+see below (NO APTO); condition 3 open. Second-review conditions: D1–D3 PASS (D1, D2
+`32091e6`; D3 `02c395c`), D4 in progress. Phase 4 stays **blocked** until the focused
+closing review of C4 and C7 (second review §5, last paragraph) and the Product Owner's
+explicit authorisation.
 
 ### Second external review (2026-12-09)
 - **Result: NO APTO** for Phase 4, on snapshot `071c378`. Six gates PASS; **C4 FAIL**
@@ -105,8 +107,8 @@ closed with evidence and the Product Owner explicitly authorises it.
 |---|---|---|---|
 | D1 | C4 / R01 (+ R06) | TASK-022 | **PASS** — commit `32091e68c96506bb2afe45a7c03a4524678bcebb` (TASK-022); evidence: [D1/D2 regression proofs, 2026-12-09](evidence/2026-12-09_D1_D2_regression_proofs.md): `regression-proof-db` PASS (2 tests FAIL@`071c378`, PASS@HEAD); `regression-proof` against `82b59b1` still PASS (3 tests); integration run passed (`ag-check test 022`, 661 integration tests, commit `32091e6`) |
 | D2 | C4 / R02 | TASK-022 | **PASS** — commit `32091e68c96506bb2afe45a7c03a4524678bcebb` (TASK-022); evidence: [D1/D2 regression proofs, 2026-12-09](evidence/2026-12-09_D1_D2_regression_proofs.md): `regression-proof --old 071c378` PASS (4 tests FAIL@`071c378`, PASS@HEAD) |
-| D3 | C7 / R03 | TASK-023 | In progress (TASK-023): isolation probe by IP and port with positive controls, Docker API and reviewer-privilege checks; owner run of `scripts/demo-isolation-check` pending |
-| D4 | Final evidence (commit, diff from `071c378`, CI, no gate weakened) | after TASK-023 | Open |
+| D3 | C7 / R03 | TASK-023 | **PASS** — commit `02c395c79ca81f9f78f920b68777aaf22f276ff5` (TASK-023); evidence: [D3 isolation by IP and port, 2026-12-09](evidence/2026-12-09_D3_ip_isolation.md): `scripts/demo-isolation-check` p1, p2 and a–n PASS, summary PASS, `exit=0` (after a first attempt that failed closed on a stale sandbox image; rebuild step added by TASK-024); integration run passed (`ag-check test 023`, 661 integration tests, commit `02c395c`) |
+| D4 | Final evidence (commit, diff from `071c378`, CI, no gate weakened) | after TASK-023 | In progress. Evidence: the push of the final commit and a green CI run on it, with artifacts; `git diff --name-status 071c378..<final>`; a statement that no gate was weakened |
 
 ## Phase 3R gates
 Gates from §8 of the audit result. A gate is PASS only with evidence on an identified commit.
@@ -124,6 +126,7 @@ Gates from §8 of the audit result. A gate is PASS only with evidence on an iden
 
 **All gates C1–C8 were PASS** on `b3bef37`. The focused second external review
 (2026-12-09, `071c378`) found C4 FAIL (R01, R02) and C7 FAIL (evidence, R03): see
-"Second external review" and "Second-review conditions". Phase 4 stays **blocked** until
-D1–D4 are closed and the Product Owner explicitly authorises it; the date and commit will
-be recorded here then.
+"Second external review" and "Second-review conditions". Status: D1–D3 PASS, D4 in
+progress. Phase 4 stays **blocked** until D1–D4 are closed, the focused closing review of
+C4 and C7 (second review §5, last paragraph) has taken place and the Product Owner
+explicitly authorises it; the date and commit will be recorded here then.
