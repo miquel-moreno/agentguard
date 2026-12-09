@@ -17,6 +17,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+import yaml
 from fastapi import FastAPI
 from pydantic import SecretStr
 
@@ -25,7 +26,6 @@ from agentguard.cli import db as db_cli
 from agentguard.config import ConfigurationError, Settings
 from agentguard.executor.main import create_app as create_executor_app
 from agentguard.main import create_app as create_gateway_app
-from tests.compose_yaml import load
 
 COMPOSE = Path(__file__).resolve().parents[2] / "compose.yaml"
 
@@ -58,7 +58,7 @@ def _strings(value: object) -> list[str]:
 
 def compose_secret_defaults() -> set[str]:
     """Every default `${VAR:-value}` of a secret variable in compose.yaml."""
-    document = load(COMPOSE.read_text(encoding="utf-8"))
+    document = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
     return {
         default
         for text in _strings(document)
@@ -205,6 +205,11 @@ def test_bootstrap_refuses_a_development_password_in_prod(
 ) -> None:
     monkeypatch.setenv("AGENTGUARD_ENV", "prod")
     monkeypatch.delenv("AGENTGUARD_TEST_HOOKS", raising=False)
+    # A generated owner URL: since TASK-021 a development owner password is refused first
+    # (tests/unit/test_admin_url_secret.py); this test is about the login passwords.
+    monkeypatch.setenv(
+        "AGENTGUARD_ADMIN_DATABASE_URL", _url(GOOD_LOGIN_VALUE + "-owner", login="agentguard")
+    )
     monkeypatch.setenv("AGENTGUARD_GATEWAY_DB_PASSWORD", GOOD_LOGIN_VALUE)
     monkeypatch.setenv("AGENTGUARD_EXECUTOR_DB_PASSWORD", GOOD_LOGIN_VALUE + "x")
     monkeypatch.setenv(variable, value)

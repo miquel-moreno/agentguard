@@ -1,7 +1,10 @@
 """Alembic environment. URL precedence: explicit sqlalchemy.url option, then the admin URL.
 
 Migrations run as the migration owner (AGENTGUARD_ADMIN_DATABASE_URL), never as a
-service login.
+service login. When the URL comes from the settings, the operator CLIs' startup checks
+run first (`agentguard.cli.startup.refuse_unsafe_startup`): with AGENTGUARD_ENV=prod a
+development owner password exits 2 with a fixed line before any engine is built
+(TASK-021). An explicit sqlalchemy.url is the test harness's own database.
 """
 
 from logging.config import fileConfig
@@ -9,6 +12,7 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import create_engine, pool
 
+from agentguard.cli.startup import refuse_unsafe_startup
 from agentguard.config import Settings
 
 config = context.config
@@ -22,7 +26,11 @@ target_metadata = None
 
 def _database_url() -> str:
     explicit = config.get_main_option("sqlalchemy.url")
-    return explicit if explicit else Settings().admin_database_url
+    if explicit:
+        return explicit
+    settings = Settings()
+    refuse_unsafe_startup(settings)
+    return settings.admin_database_url
 
 
 def run_migrations_offline() -> None:

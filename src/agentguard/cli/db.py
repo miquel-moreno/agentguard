@@ -36,7 +36,7 @@ from pydantic import SecretStr
 from sqlalchemy import Connection
 from sqlalchemy.exc import SQLAlchemyError
 
-from agentguard.cli.startup import refuse_unsafe_test_hooks
+from agentguard.cli.startup import refuse_unsafe_startup
 from agentguard.config import (
     LOGIN_SECRETS,
     ConfigurationError,
@@ -146,7 +146,7 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     _parser().parse_args(argv)  # bootstrap-logins is the only command
     settings = Settings()
-    refuse_unsafe_test_hooks(settings)
+    refuse_unsafe_startup(settings)  # test hooks, prod: a development owner password
     try:
         # prod: never set a development password (TASK-020, M08); before connecting.
         refuse_development_secrets(settings, LOGIN_SECRETS)

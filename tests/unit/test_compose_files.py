@@ -1,5 +1,6 @@
 """U6 (TASK-020, external audit M08, §7.6): compose.yaml and the demo overlay
-compose.demo.yaml, parsed as YAML (`tests.compose_yaml`).
+compose.demo.yaml, parsed as YAML (PyYAML's `yaml.safe_load`; TASK-021 replaced the
+TASK-020 subset reader, with the same expectations).
 
 - networks: db, migrate and executor on `backend` only; the gateway on `backend` and
   `frontend`; the agent sandbox on `frontend` only; nobody else on `frontend`;
@@ -18,9 +19,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from agentguard.demo.isolation_probe import FORBIDDEN_ENV_NAMES, SANDBOX_ENV_NAMES
-from tests.compose_yaml import load
 
 ROOT = Path(__file__).resolve().parents[2]
 SANDBOX = "agent-sandbox"
@@ -38,12 +39,18 @@ def _demo_text() -> str:
     return (ROOT / "compose.demo.yaml").read_text(encoding="utf-8")
 
 
+def _load(text: str) -> dict[str, Any]:
+    document = yaml.safe_load(text)
+    assert isinstance(document, dict)
+    return document
+
+
 def _base() -> dict[str, Any]:
-    return load(_base_text())
+    return _load(_base_text())
 
 
 def _demo() -> dict[str, Any]:
-    return load(_demo_text())
+    return _load(_demo_text())
 
 
 _REFERENCE = re.compile(r"\$\{([^}]*)\}")
@@ -220,6 +227,24 @@ def test_the_overlay_keeps_debug_off(name: str) -> None:
 @pytest.mark.parametrize("name", ["app", "executor"])
 def test_the_base_runtime_services_run_dev_explicitly(name: str) -> None:
     assert _services(_base())[name]["environment"]["AGENTGUARD_ENV"] == "dev"
+
+
+# --- the build context (TASK-021 follow-up) -----------------------------------------------
+
+
+@functools.cache
+def _dockerignore() -> list[str]:
+    text = (ROOT / ".dockerignore").read_text(encoding="utf-8")
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [".env", ".env.*", ".env.local", "**/.env", "**/.env.local", ".github/", "REPORT_TASK-*.md"],
+)
+def test_the_build_context_excludes_secrets_ci_and_reports(pattern: str) -> None:
+    # .env.demo (generated secrets) and any other .env.* never reach the Docker daemon.
+    assert pattern in _dockerignore()
 
 
 def test_no_test_hooks_in_the_overlay() -> None:

@@ -25,6 +25,11 @@ Lock timeouts (55P03) are allowed and counted. `AGENTGUARD_STRESS_ITERATIONS` ov
 the default of 200; `AGENTGUARD_STRESS_SEED` replays a run (the seed is printed and is
 part of every failure message). The whole test must finish in under 120 s.
 
+Evidence (TASK-021, gate C8): with AGENTGUARD_EVIDENCE_DIR set, the run writes
+`stress.json` there (seed, iterations, operations and outcomes per kind, SQLSTATEs seen,
+final request states, duration, passed), also when it fails (`tests/stress_evidence.py`).
+The CI integration job sets it and uploads the file; the assertions above are unchanged.
+
 Owner-run only: `sudo docker compose --profile test run --rm tests`.
 """
 
@@ -67,6 +72,7 @@ from tests.integration.revocation_support import (
     t4,
 )
 from tests.integration.services import Tenant, make_reviewer, make_tenant
+from tests.stress_evidence import StressEvidence, write_stress_evidence
 
 pytestmark = pytest.mark.integration
 
@@ -90,12 +96,17 @@ class Tally:
     deadlocks: list[str] = field(default_factory=list)
     lock_timeouts: int = 0
     ops: Counter[str] = field(default_factory=Counter)
+    # Evidence only (TASK-021, tests/stress_evidence.py): never asserted on.
+    outcomes: Counter[str] = field(default_factory=Counter)
+    sqlstates: Counter[str] = field(default_factory=Counter)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def lock_failure(self, label: str, error: DBAPIError) -> bool:
         """Record a deadlock or lock timeout; False for any other database error."""
         sqlstate = getattr(error.orig, "sqlstate", None)
         with self._lock:
+            if isinstance(sqlstate, str):
+                self.sqlstates[sqlstate] += 1
             if sqlstate == DEADLOCK_DETECTED:
                 self.deadlocks.append(label)
                 return True
@@ -107,6 +118,15 @@ class Tally:
     def ran(self, label: str) -> None:
         with self._lock:
             self.ops[label] += 1
+
+    def outcome(self, label: str, result: object) -> None:
+        """Evidence: how an operation ended (completed, or the lock failure it hit)."""
+        kind = "completed"
+        if isinstance(result, DBAPIError):
+            sqlstate = getattr(result.orig, "sqlstate", None)
+            kind = "deadlock" if sqlstate == DEADLOCK_DETECTED else "lock_timeout"
+        with self._lock:
+            self.outcomes[f"{label}.{kind}"] += 1
 
 
 @dataclass(frozen=True)
@@ -204,11 +224,13 @@ def _run_concurrently(ops: list[Op], tally: Tally) -> list[object]:
         barrier.wait()  # start together; a broken barrier fails the test fast
         tally.ran(label)
         try:
-            return op()
+            result = op()
         except DBAPIError as error:
             if not tally.lock_failure(label, error):
                 raise
-            return error
+            result = error
+        tally.outcome(label, result)
+        return result
 
     with ThreadPoolExecutor(max_workers=len(ops)) as pool:
         futures = [pool.submit(run, label, op) for label, op in ops]
@@ -231,6 +253,16 @@ def _check_invariants(admin: Engine, scenario: Scenario, policy_revoked: bool) -
     assert_global_invariants(admin, scenario.tenant.slug, scenario.tenant.tenant_id)
     if policy_revoked:
         assert open_requests_on_policy(admin, scenario.tenant) == 0, "open request on revoked"
+
+
+def _final_states(admin: Engine, scenario: Scenario) -> Counter[str]:
+    """Evidence only: the iteration's request states after the operations."""
+    rows = _rows(
+        admin,
+        "SELECT state, count(*) AS n FROM action_requests WHERE tenant_id = :t GROUP BY state",
+        t=scenario.tenant.tenant_id,
+    )
+    return Counter({str(row.state): int(row.n) for row in rows})
 
 
 def _policy_revoked(admin: Engine, scenario: Scenario) -> bool:
@@ -269,27 +301,50 @@ def test_stress_mixing_t4_approvals_revocations_and_the_reconciler(
     monkeypatch.setattr(reconcile_module, "is_lock_failure", recording_is_lock_failure)
 
     started = time.monotonic()
-    for iteration in range(iterations):
-        context = f"seed={seed} iteration={iteration}"
-        try:
-            scenario = _setup(engines, rng)
-            results = _run_concurrently(_operations(engines, scenario, rng), tally)
-            revoked_by_us = any(
-                isinstance(r, PolicyRevocation) and r.policy.value == "revoked" for r in results
-            )
-            policy_revoked = _policy_revoked(engines.admin, scenario)
-            assert policy_revoked == revoked_by_us, "policy status vs revocation outcome"
-            assert tally.deadlocks == [], f"deadlock (40P01) in {tally.deadlocks}"
-            _check_invariants(engines.admin, scenario, policy_revoked)
-        except AssertionError as error:
-            raise AssertionError(f"{context}: {error}") from error
-    elapsed = time.monotonic() - started
+    completed = 0
+    final_states: Counter[str] = Counter()
+    passed = False
+    try:
+        for iteration in range(iterations):
+            context = f"seed={seed} iteration={iteration}"
+            try:
+                scenario = _setup(engines, rng)
+                results = _run_concurrently(_operations(engines, scenario, rng), tally)
+                revoked_by_us = any(
+                    isinstance(r, PolicyRevocation) and r.policy.value == "revoked" for r in results
+                )
+                policy_revoked = _policy_revoked(engines.admin, scenario)
+                assert policy_revoked == revoked_by_us, "policy status vs revocation outcome"
+                assert tally.deadlocks == [], f"deadlock (40P01) in {tally.deadlocks}"
+                _check_invariants(engines.admin, scenario, policy_revoked)
+            except AssertionError as error:
+                raise AssertionError(f"{context}: {error}") from error
+            final_states.update(_final_states(engines.admin, scenario))
+            completed += 1
+        elapsed = time.monotonic() - started
 
-    print(
-        f"stress: seed={seed} iterations={iterations} elapsed={elapsed:.1f}s "
-        f"lock_timeouts={tally.lock_timeouts} ops={dict(tally.ops)}"
-    )
-    assert tally.deadlocks == []
-    assert elapsed < TIME_LIMIT_SECONDS, (
-        f"seed={seed}: {iterations} iterations took {elapsed:.1f}s; lower the default"
-    )
+        print(
+            f"stress: seed={seed} iterations={iterations} elapsed={elapsed:.1f}s "
+            f"lock_timeouts={tally.lock_timeouts} ops={dict(tally.ops)}"
+        )
+        assert tally.deadlocks == []
+        assert elapsed < TIME_LIMIT_SECONDS, (
+            f"seed={seed}: {iterations} iterations took {elapsed:.1f}s; lower the default"
+        )
+        passed = True
+    finally:
+        # Evidence for CI (TASK-021): written also when the run fails; nothing without
+        # AGENTGUARD_EVIDENCE_DIR. It never changes the outcome of the test.
+        write_stress_evidence(
+            StressEvidence(
+                seed=seed,
+                iterations=iterations,
+                completed_iterations=completed,
+                operations=tally.ops,
+                outcomes=tally.outcomes,
+                sqlstates=tally.sqlstates,
+                final_states=final_states,
+                duration_seconds=time.monotonic() - started,
+                passed=passed,
+            )
+        )

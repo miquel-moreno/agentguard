@@ -1,0 +1,14 @@
+# Dependency updates (TASK-021, gate C8; THREAT_MODEL T16). Each update is a pull request
+# that CI checks; nothing merges by itself. Dependencies still change only through
+# pyproject.toml + uv.lock.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly

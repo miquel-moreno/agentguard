@@ -21,7 +21,7 @@ Owner-run only (Docker via sudo). Agents never run these commands, never run
 |---|---|---|
 | `AGENTGUARD_ENV` | `dev` (stated explicitly on app and executor) | `prod` on app, executor and migrate |
 | Secrets | `${VAR:-fake default}` | `${VAR:?missing}` from `.env.demo`: no default, Compose stops if one is missing or empty |
-| Development secrets | accepted | refused at startup by the gateway, the executor and `bootstrap-logins` (a compose.yaml default, a `dev-only-*` value, or shorter than 32 characters for the executor token / 16 for a database password; `agentguard.config.KNOWN_DEVELOPMENT_SECRETS`) |
+| Development secrets | accepted | refused at startup by the gateway, the executor and `bootstrap-logins` (a compose.yaml default, a `dev-only-*` value, or shorter than 32 characters for the executor token / 16 for a database password; `agentguard.config.KNOWN_DEVELOPMENT_SECRETS`); since TASK-021 also the owner URL's password, by alembic, `bootstrap-logins`, the seed and every operator CLI (exit 2, `agentguard.config.ADMIN_SECRETS`) |
 | Debug | off | off |
 | Test hooks | never set | never set |
 | Agent | none | `agent-sandbox` (profile `demo`) |
@@ -114,6 +114,10 @@ substitution writes it to `.env.demo` and nowhere else.
 
 The probe output (nine JSON lines and the exit code) is the gate C7 evidence; it holds
 no secret.
+
+The demo database is disposable: `scripts/smoke` (gate C8, `docs/RELEASE_CHECKLIST.md`)
+runs `down -v` on the same `agentguard` Compose project first and last, which deletes the
+demo volume too; rerun the steps above afterwards (accepted by the owner, TASK-021).
 
 ## The Phase 4 agent: what it may and may not do
 

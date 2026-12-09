@@ -1,0 +1,674 @@
+#!/usr/bin/env python3
+"""Real two-process smoke test: gateway -> executor over TCP (TASK-021, audit gate C8).
+
+    python3 scripts/smoke --docker "sudo docker" [--evidence FILE]   # owner, on the host
+    python3 scripts/smoke --docker docker --evidence smoke.jsonl     # CI
+
+Owner- and CI-run only (it drives Docker; agents never run it). Python 3 standard
+library only. Every Docker call is `<--docker> compose -f compose.yaml …`, run from the
+repository root: the base compose file only, the development profile, its fake secrets.
+
+Steps (each prints one JSON line; the first failure stops the sequence):
+
+ 1. `down -v`, then `up -d --build --wait app` (db, migrate, executor and the gateway).
+ 2. Issue an agent key and a reviewer key with the keys CLI
+    (`run --rm -T migrate python -m agentguard.cli.keys issue …`). The keys stay in this
+    process's memory only: never printed, never written, never in an argument list.
+ 3. Over real HTTP to 127.0.0.1:8000 (`urllib`): /healthz and /readyz 200; /v1/whoami
+    without a key 401; a 1000 refund on order-4 → 201 SUCCEEDED; its replay (same
+    Idempotency-Key and body) → 200 with the same id and state; a 6000 refund on the same
+    order → 201 PENDING_APPROVAL (cumulative 7000), approved by the reviewer → SUCCEEDED;
+    a 30000 refund → 201 DENIED.
+ 4. The executor refuses a call without its token: from the `tests` container on the
+    internal backend network, `POST http://executor:8001/internal/v1/executions` with no
+    Authorization header → 401 (stdlib `python -c`, no new image).
+ 5. Transport failure: `stop executor`; a 1000 refund on order-1 → 201 UNKNOWN;
+    `start executor`.
+ 6. Reconciliation: poll `reconcile run --dry-run` (with
+    AGENTGUARD_RECONCILE_GRACE_SECONDS=0 on that `run` only) until the UNKNOWN request's
+    grant has expired and it would be resolved (bounded by --reconcile-timeout); then
+    `reconcile run`; the request reads EXPIRED. `audit trace --request` on the allowed
+    refund, the approved refund and the UNKNOWN→EXPIRED request each exits 0.
+ 7. `down -v`, always (also after a failure or an interruption).
+
+Output: one JSON line per step on stdout (and to --evidence FILE), with `step`, `result`
+(PASS/FAIL), `status` (HTTP) or `exit_code`, `state`, `duration_ms` and, on a failure, a
+fixed `reason` code; then a `summary` line. Never a key, a token, a password or a
+response body. On a failure, the last 200 lines of the app and executor logs (sanitized
+by design, docs/LOGGING.md) go to stderr, never to the evidence. Exit 0 only if every
+step passed (teardown included); 1 otherwise; 2 on invalid arguments.
+
+The seeded data come from `agentguard.seed` (tests/unit/test_smoke_script.py keeps the
+constants below equal to it).
+"""
+
+import argparse
+import json
+import re
+import shlex
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+ROOT = Path(__file__).resolve().parents[1]
+GATEWAY = "http://127.0.0.1:8000"
+
+# --- seeded data (agentguard.seed; unit-tested equal) ---------------------------------------
+SEED_NAMESPACE = uuid.UUID("6f1c2a7e-3b4d-4e8f-9a1b-2c3d4e5f6a7b")
+TENANT = "acme"
+AGENT = "support-bot"
+REVIEWER = "reviewer-alice"
+MAIN_ORDER_LABEL = "acme/order-4"  # total 50000 EUR minor units, customer ben
+UNKNOWN_ORDER_LABEL = "acme/order-1"  # total 3000, customer ada: its own cumulative sum
+ALLOW_AMOUNT = 1_000  # cumulative 1000 <= 5000: allow
+APPROVAL_AMOUNT = 6_000  # cumulative 7000: above 5000, at most 20000: require_approval
+DENIED_AMOUNT = 30_000  # above 20000: deny
+UNKNOWN_AMOUNT = 1_000  # order-1, cumulative 1000: allow, then the executor is down
+CURRENCY = "EUR"
+
+
+def seed_id(label: str) -> uuid.UUID:
+    return uuid.uuid5(SEED_NAMESPACE, label)
+
+
+MAIN_ORDER = seed_id(MAIN_ORDER_LABEL)
+UNKNOWN_ORDER = seed_id(UNKNOWN_ORDER_LABEL)
+
+# --- limits -------------------------------------------------------------------------------
+UP_TIMEOUT = 900.0  # `up --build` may build the images
+COMMAND_TIMEOUT = 300.0
+HTTP_TIMEOUT = 30.0
+READY_TIMEOUT = 60.0
+READY_INTERVAL = 2.0
+DEFAULT_RECONCILE_TIMEOUT = 180
+MIN_RECONCILE_TIMEOUT, MAX_RECONCILE_TIMEOUT = 40, 900
+RECONCILE_INTERVAL = 5.0
+LOG_TAIL = "200"
+
+_KEY = re.compile(r"ag_[a-z0-9]{12}_[A-Za-z0-9_-]{43}")
+_SAFE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")  # what a reported state may look like
+REDACTED = "[REDACTED]"
+EXECUTIONS_URL = "http://executor:8001/internal/v1/executions"
+# Run inside the tests container: POST without a token, print the HTTP status (0 if none).
+EXECUTOR_PROBE = (
+    "import urllib.request, urllib.error\n"
+    f"r = urllib.request.Request({EXECUTIONS_URL!r}, method='POST',"
+    ' data=b\'{"grant_id": "00000000-0000-4000-8000-000000000000"}\','
+    " headers={'Content-Type': 'application/json'})\n"
+    "try:\n"
+    "    s = urllib.request.urlopen(r, timeout=10).status\n"
+    "except urllib.error.HTTPError as e:\n"
+    "    s = e.code\n"
+    "except Exception:\n"
+    "    s = 0\n"
+    "print(s)\n"
+)
+
+
+# --- secrets ------------------------------------------------------------------------------
+
+
+class Secret:
+    """A key held in memory. Its repr and str never show the value."""
+
+    __slots__ = ("_value",)
+
+    def __init__(self, value: str) -> None:
+        self._value = value
+
+    def reveal(self) -> str:
+        return self._value
+
+    def __repr__(self) -> str:
+        return "Secret(***)"
+
+    __str__ = __repr__
+
+
+# --- the outside world (injected; fakes in the unit tests) --------------------------------
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    returncode: int
+    stdout: str
+
+
+class Runner(Protocol):
+    def __call__(self, argv: Sequence[str], *, timeout: float) -> CommandResult: ...
+
+
+@dataclass(frozen=True)
+class HttpResponse:
+    status: int  # 0: no HTTP answer (unreachable, timeout)
+    body: Any  # parsed JSON, or None
+
+
+class Http(Protocol):
+    def __call__(
+        self,
+        method: str,
+        path: str,
+        *,
+        key: Secret | None = None,
+        idempotency_key: str | None = None,
+        body: Mapping[str, Any] | None = None,
+    ) -> HttpResponse: ...
+
+
+def subprocess_runner(argv: Sequence[str], *, timeout: float) -> CommandResult:
+    """Run a command; stdout captured (never echoed), stderr discarded (it can hold
+    Compose's progress output). A timeout or a missing program is exit 124/127."""
+    try:
+        done = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            list(argv),
+            cwd=ROOT,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return CommandResult(124, "")
+    except OSError:
+        return CommandResult(127, "")
+    return CommandResult(done.returncode, done.stdout)
+
+
+def urllib_http(
+    method: str,
+    path: str,
+    *,
+    key: Secret | None = None,
+    idempotency_key: str | None = None,
+    body: Mapping[str, Any] | None = None,
+) -> HttpResponse:
+    headers = {"Accept": "application/json"}
+    data = None
+    if key is not None:
+        headers["Authorization"] = f"Bearer {key.reveal()}"
+    if idempotency_key is not None:
+        headers["Idempotency-Key"] = idempotency_key
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode("utf-8")
+    request = urllib.request.Request(GATEWAY + path, data=data, method=method, headers=headers)  # noqa: S310 - fixed http://127.0.0.1
+    try:
+        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as response:  # noqa: S310
+            return HttpResponse(response.status, _json(response.read()))
+    except urllib.error.HTTPError as error:
+        return HttpResponse(error.code, _json(error.read()))
+    except (urllib.error.URLError, OSError, ValueError):
+        return HttpResponse(0, None)
+
+
+def _json(raw: bytes) -> Any:
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+# --- output -------------------------------------------------------------------------------
+
+
+@dataclass
+class Output:
+    """JSON lines to stdout and, at the end, to the evidence file. Every line is checked
+    against the secrets held: a value that would appear is replaced (defence in depth;
+    no step ever puts one there)."""
+
+    stdout: Callable[[str], None]
+    secrets: list[Secret] = field(default_factory=list)
+    lines: list[str] = field(default_factory=list)
+
+    def line(self, document: Mapping[str, Any]) -> None:
+        text = json.dumps(document, separators=(",", ":"))
+        for secret in self.secrets:
+            if secret.reveal() and secret.reveal() in text:
+                text = text.replace(secret.reveal(), REDACTED)
+        self.lines.append(text)
+        self.stdout(text)
+
+
+@dataclass
+class Step:
+    step: str
+    result: str = "PASS"
+    status: int | None = None
+    exit_code: int | None = None
+    state: str | None = None
+    duration_ms: int = 0
+    reason: str | None = None
+
+    def document(self) -> dict[str, Any]:
+        return {
+            "step": self.step,
+            "result": self.result,
+            "status": self.status,
+            "exit_code": self.exit_code,
+            "state": self.state,
+            "duration_ms": self.duration_ms,
+            "reason": self.reason,
+        }
+
+
+class StepFailedError(Exception):
+    """A step failed; its line is already printed. The sequence stops."""
+
+
+def _state(body: Any) -> str | None:
+    """The `state` member of a JSON object, only if it looks like a state code."""
+    if isinstance(body, dict):
+        value = body.get("state")
+        if isinstance(value, str) and _SAFE.fullmatch(value):
+            return value
+    return None
+
+
+def _member(body: Any, *path: str) -> Any:
+    for name in path:
+        if not isinstance(body, dict):
+            return None
+        body = body.get(name)
+    return body
+
+
+# --- the smoke test -----------------------------------------------------------------------
+
+
+@dataclass
+class Smoke:
+    docker: Sequence[str]
+    runner: Runner
+    http: Http
+    output: Output
+    reconcile_timeout: float = DEFAULT_RECONCILE_TIMEOUT
+    monotonic: Callable[[], float] = time.monotonic
+    sleep: Callable[[float], None] = time.sleep
+    stderr: Callable[[str], None] = lambda text: print(text, file=sys.stderr)
+    new_key: Callable[[], str] = lambda: f"smoke-{uuid.uuid4().hex}"
+
+    # -- plumbing --
+
+    def compose(self, *args: str) -> list[str]:
+        return [*self.docker, "compose", "-f", "compose.yaml", *args]
+
+    def _finish(self, step: Step, started: float) -> Step:
+        step.duration_ms = round((self.monotonic() - started) * 1000)
+        self.output.line(step.document())
+        return step
+
+    def _fail(self, step: Step, started: float, reason: str) -> StepFailedError:
+        step.result = "FAIL"
+        step.reason = reason
+        self._finish(step, started)
+        return StepFailedError(step.step)
+
+    def command(self, name: str, args: Sequence[str], timeout: float = COMMAND_TIMEOUT) -> Step:
+        started = self.monotonic()
+        step = Step(name)
+        result = self.runner(self.compose(*args), timeout=timeout)
+        step.exit_code = result.returncode
+        if result.returncode != 0:
+            raise self._fail(step, started, "EXIT_CODE")
+        return self._finish(step, started)
+
+    def request(
+        self,
+        name: str,
+        method: str,
+        path: str,
+        *,
+        expect_status: int,
+        expect_state: str | None = None,
+        key: Secret | None = None,
+        idempotency_key: str | None = None,
+        body: Mapping[str, Any] | None = None,
+        retry_for: float = 0.0,
+    ) -> HttpResponse:
+        started = self.monotonic()
+        step = Step(name)
+        while True:
+            response = self.http(method, path, key=key, idempotency_key=idempotency_key, body=body)
+            if response.status == expect_status or self.monotonic() - started >= retry_for:
+                break
+            self.sleep(READY_INTERVAL)
+        step.status = response.status
+        step.state = _state(response.body)
+        if response.status != expect_status:
+            raise self._fail(step, started, "UNREACHABLE" if response.status == 0 else "STATUS")
+        if expect_state is not None and step.state != expect_state:
+            raise self._fail(step, started, "STATE")
+        self._finish(step, started)
+        return response
+
+    # -- steps --
+
+    def issue_key(self, name: str, principal: Sequence[str]) -> Secret:
+        started = self.monotonic()
+        step = Step(name)
+        result = self.runner(
+            self.compose(
+                "run", "--rm", "-T", "--no-deps", "migrate",
+                "python", "-m", "agentguard.cli.keys", "issue", "--tenant", TENANT, *principal,
+            ),
+            timeout=COMMAND_TIMEOUT,
+        )  # fmt: skip
+        step.exit_code = result.returncode
+        lines = result.stdout.strip().splitlines()
+        candidate = lines[-1].strip() if lines else ""
+        if result.returncode != 0:
+            raise self._fail(step, started, "EXIT_CODE")
+        if _KEY.fullmatch(candidate) is None:
+            raise self._fail(step, started, "NO_KEY")
+        secret = Secret(candidate)
+        self.output.secrets.append(secret)
+        self._finish(step, started)
+        return secret
+
+    def refund(
+        self, name: str, agent: Secret, order: uuid.UUID, amount: int, expect_state: str
+    ) -> tuple[str, str, dict[str, Any]]:
+        """POST a refund; returns (request id, its Idempotency-Key, the body sent)."""
+        idempotency_key = self.new_key()
+        body = {
+            "tool": "refund.create",
+            "version": 1,
+            "arguments": {"order_id": str(order), "amount_minor": amount, "currency": CURRENCY},
+        }
+        response = self.request(
+            name,
+            "POST",
+            "/v1/actions",
+            expect_status=201,
+            expect_state=expect_state,
+            key=agent,
+            idempotency_key=idempotency_key,
+            body=body,
+        )
+        request_id = _member(response.body, "id")
+        return (str(request_id), idempotency_key, body)
+
+    def replay(self, agent: Secret, original: tuple[str, str, dict[str, Any]]) -> None:
+        request_id, idempotency_key, body = original
+        started = self.monotonic()
+        step = Step("refund_replay")
+        response = self.http(
+            "POST", "/v1/actions", key=agent, idempotency_key=idempotency_key, body=body
+        )
+        step.status = response.status
+        step.state = _state(response.body)
+        if response.status != 200:
+            raise self._fail(step, started, "UNREACHABLE" if response.status == 0 else "STATUS")
+        if _member(response.body, "id") != request_id:
+            raise self._fail(step, started, "OTHER_REQUEST")
+        if step.state != "SUCCEEDED":
+            raise self._fail(step, started, "STATE")
+        self._finish(step, started)
+
+    def find_approval(self, reviewer: Secret, request_id: str) -> str:
+        started = self.monotonic()
+        step = Step("approval_listed")
+        response = self.http("GET", "/v1/approvals?status=PENDING&limit=100", key=reviewer)
+        step.status = response.status
+        if response.status != 200:
+            raise self._fail(step, started, "UNREACHABLE" if response.status == 0 else "STATUS")
+        items = _member(response.body, "items")
+        for item in items if isinstance(items, list) else []:
+            if _member(item, "request", "id") == request_id:
+                approval_id = _member(item, "id")
+                status = _member(item, "status")
+                step.state = status if isinstance(status, str) and _SAFE.fullmatch(status) else None
+                if isinstance(approval_id, str) and step.state == "PENDING":
+                    self._finish(step, started)
+                    return approval_id
+        raise self._fail(step, started, "NOT_LISTED")
+
+    def executor_requires_token(self) -> None:
+        started = self.monotonic()
+        step = Step("executor_requires_token")
+        result = self.runner(
+            self.compose(
+                "--profile", "test", "run", "--rm", "-T", "--no-deps", "tests",
+                "python", "-c", EXECUTOR_PROBE,
+            ),
+            timeout=COMMAND_TIMEOUT,
+        )  # fmt: skip
+        step.exit_code = result.returncode
+        lines = result.stdout.strip().splitlines()
+        last = lines[-1].strip() if lines else ""
+        step.status = int(last) if last.isdigit() else None
+        if result.returncode != 0:
+            raise self._fail(step, started, "EXIT_CODE")
+        if step.status != 401:
+            raise self._fail(step, started, "STATUS")
+        self._finish(step, started)
+
+    def _reconcile(self, *, dry_run: bool) -> tuple[int, list[dict[str, Any]]]:
+        args = [
+            "run", "--rm", "-T", "--no-deps", "-e", "AGENTGUARD_RECONCILE_GRACE_SECONDS=0",
+            "migrate", "python", "-m", "agentguard.cli.reconcile", "run", "--tenant", TENANT,
+        ]  # fmt: skip
+        if dry_run:
+            args.append("--dry-run")
+        result = self.runner(self.compose(*args), timeout=COMMAND_TIMEOUT)
+        outcomes = []
+        for text in result.stdout.splitlines():
+            document = _json(text.encode("utf-8"))
+            if isinstance(document, dict) and "request_id" in document:
+                outcomes.append(document)
+        return result.returncode, outcomes
+
+    @staticmethod
+    def _resolved(outcomes: list[dict[str, Any]], request_id: str) -> bool:
+        return any(
+            o.get("request_id") == request_id
+            and o.get("result") == "resolved"
+            and o.get("to_state") == "EXPIRED"
+            for o in outcomes
+        )
+
+    def wait_until_reconcilable(self, request_id: str) -> None:
+        started = self.monotonic()
+        step = Step("reconcile_wait_dry_run")
+        while True:
+            code, outcomes = self._reconcile(dry_run=True)
+            step.exit_code = code
+            if code != 0:
+                raise self._fail(step, started, "EXIT_CODE")
+            if self._resolved(outcomes, request_id):
+                step.state = "EXPIRED"
+                self._finish(step, started)
+                return
+            if self.monotonic() - started >= self.reconcile_timeout:
+                raise self._fail(step, started, "TIMEOUT")
+            self.sleep(RECONCILE_INTERVAL)
+
+    def reconcile(self, request_id: str) -> None:
+        started = self.monotonic()
+        step = Step("reconcile_run")
+        code, outcomes = self._reconcile(dry_run=False)
+        step.exit_code = code
+        if code != 0:
+            raise self._fail(step, started, "EXIT_CODE")
+        if not self._resolved(outcomes, request_id):
+            raise self._fail(step, started, "NOT_RESOLVED")
+        step.state = "EXPIRED"
+        self._finish(step, started)
+
+    def audit_trace(self, name: str, request_id: str) -> None:
+        self.command(
+            name,
+            [
+                "run", "--rm", "-T", "--no-deps", "migrate",
+                "python", "-m", "agentguard.cli.audit", "trace",
+                "--tenant", TENANT, "--request", request_id,
+            ],
+        )  # fmt: skip
+
+    def dump_logs(self) -> None:
+        """Sanitized service logs to stderr after a failure; never to the evidence."""
+        result = self.runner(
+            self.compose("logs", "--no-color", "--tail", LOG_TAIL, "app", "executor"),
+            timeout=COMMAND_TIMEOUT,
+        )
+        text = result.stdout
+        for secret in self.output.secrets:
+            text = text.replace(secret.reveal(), REDACTED)
+        self.stderr(text)
+
+    # -- the sequence --
+
+    def sequence(self) -> None:
+        self.command("down_initial", ["down", "-v", "--remove-orphans"])
+        self.command("up", ["up", "-d", "--build", "--wait", "app"], timeout=UP_TIMEOUT)
+        agent = self.issue_key("issue_agent_key", ["--agent", AGENT])
+        reviewer = self.issue_key("issue_reviewer_key", ["--reviewer", REVIEWER])
+
+        self.request("healthz", "GET", "/healthz", expect_status=200, retry_for=READY_TIMEOUT)
+        self.request("readyz", "GET", "/readyz", expect_status=200, retry_for=READY_TIMEOUT)
+        self.request("whoami_without_key", "GET", "/v1/whoami", expect_status=401)
+
+        allowed = self.refund("refund_allow", agent, MAIN_ORDER, ALLOW_AMOUNT, "SUCCEEDED")
+        self.replay(agent, allowed)
+        pending = self.refund(
+            "refund_require_approval", agent, MAIN_ORDER, APPROVAL_AMOUNT, "PENDING_APPROVAL"
+        )
+        approval_id = self.find_approval(reviewer, pending[0])
+        self.request(
+            "approve",
+            "POST",
+            f"/v1/approvals/{approval_id}/approve",
+            expect_status=200,
+            expect_state="SUCCEEDED",
+            key=reviewer,
+        )
+        self.refund("refund_denied", agent, MAIN_ORDER, DENIED_AMOUNT, "DENIED")
+
+        self.executor_requires_token()
+
+        self.command("executor_stop", ["stop", "executor"])
+        unknown = self.refund(
+            "refund_transport_failure", agent, UNKNOWN_ORDER, UNKNOWN_AMOUNT, "UNKNOWN"
+        )
+        self.command("executor_start", ["start", "executor"])
+
+        self.wait_until_reconcilable(unknown[0])
+        self.reconcile(unknown[0])
+        self.request(
+            "unknown_expired",
+            "GET",
+            f"/v1/actions/{unknown[0]}",
+            expect_status=200,
+            expect_state="EXPIRED",
+            key=agent,
+        )
+        self.audit_trace("audit_trace_allow", allowed[0])
+        self.audit_trace("audit_trace_approval", pending[0])
+        self.audit_trace("audit_trace_expired", unknown[0])
+
+    def run(self) -> int:
+        started = self.monotonic()
+        passed = False
+        try:
+            self.sequence()
+            passed = True
+        except StepFailedError:
+            pass
+        finally:
+            if not passed:
+                self.dump_logs()
+            try:
+                self.command("down_final", ["down", "-v", "--remove-orphans"])
+            except StepFailedError:
+                passed = False
+            summary = Step("summary", "PASS" if passed else "FAIL", exit_code=0 if passed else 1)
+            self._finish(summary, started)
+        return 0 if passed else 1
+
+
+# --- command line -------------------------------------------------------------------------
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> Any:
+        print("error: invalid arguments (see --help)", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _reconcile_timeout(value: str) -> int:
+    if not value.isdigit() or not MIN_RECONCILE_TIMEOUT <= int(value) <= MAX_RECONCILE_TIMEOUT:
+        raise argparse.ArgumentTypeError("out of range")
+    return int(value)
+
+
+def _docker(value: str) -> list[str]:
+    words = shlex.split(value)
+    if not words or words[-1] != "docker":
+        raise argparse.ArgumentTypeError("must end with docker")
+    return words
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = _Parser(prog="python3 scripts/smoke", description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--docker",
+        required=True,
+        type=_docker,
+        help='the Docker command prefix: "sudo docker" (owner) or "docker" (CI)',
+    )
+    parser.add_argument("--evidence", type=Path, help="also write the JSON lines to FILE")
+    parser.add_argument(
+        "--reconcile-timeout",
+        type=_reconcile_timeout,
+        default=DEFAULT_RECONCILE_TIMEOUT,
+        help=f"seconds to wait for the grant to expire "
+        f"({MIN_RECONCILE_TIMEOUT}-{MAX_RECONCILE_TIMEOUT}, default {DEFAULT_RECONCILE_TIMEOUT})",
+    )
+    return parser.parse_args(argv)
+
+
+def _write_file(path: Path, text: str) -> None:
+    path.write_text(text, encoding="utf-8")
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    runner: Runner = subprocess_runner,
+    http: Http = urllib_http,
+    write: Callable[[Path, str], None] = _write_file,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
+    args = parse_args(argv)
+    output = Output(stdout=lambda text: print(text, flush=True))
+    smoke = Smoke(
+        docker=args.docker,
+        runner=runner,
+        http=http,
+        output=output,
+        reconcile_timeout=float(args.reconcile_timeout),
+        monotonic=monotonic,
+        sleep=sleep,
+    )
+    try:
+        code = smoke.run()
+    finally:
+        if args.evidence is not None:
+            write(args.evidence, "".join(f"{line}\n" for line in output.lines))
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -7,7 +7,8 @@ operator CLIs connect with `AGENTGUARD_ADMIN_DATABASE_URL` (the migration owner)
 Secrets have no defaults here: the executor token and the login passwords must come
 from the environment. They are `SecretStr`, so they never appear in a repr or a log.
 With AGENTGUARD_ENV=prod a development secret (a compose.yaml default, a `dev-only-`
-value or one too short) is refused at startup (`refuse_development_secrets`, TASK-020).
+value or one too short) is refused at startup (`refuse_development_secrets`, TASK-020),
+the owner URL's password included (TASK-021).
 """
 
 from collections.abc import Iterable
@@ -142,21 +143,27 @@ DEVELOPMENT_SECRET_PREFIX: Final = "dev-only-"  # noqa: S105 - a marker, not a s
 MIN_DB_PASSWORD_LENGTH: Final = 16
 
 # What each process checks: the apps their token and their own database URL's password,
-# bootstrap-logins the two login passwords it sets.
+# bootstrap-logins the two login passwords it sets, and everything that connects as the
+# migration owner (alembic, bootstrap-logins, the seed, every operator CLI) the owner
+# URL's password (TASK-021, TASK-020 review leftover).
 SERVICE_SECRETS: Final = ("AGENTGUARD_EXECUTOR_TOKEN", "AGENTGUARD_DATABASE_URL")
 LOGIN_SECRETS: Final = ("AGENTGUARD_GATEWAY_DB_PASSWORD", "AGENTGUARD_EXECUTOR_DB_PASSWORD")
+ADMIN_SECRETS: Final = ("AGENTGUARD_ADMIN_DATABASE_URL",)
 
 _SECRET_MINIMUMS: Final = {
     "AGENTGUARD_EXECUTOR_TOKEN": MIN_EXECUTOR_TOKEN_LENGTH,
     "AGENTGUARD_DATABASE_URL": MIN_DB_PASSWORD_LENGTH,
+    "AGENTGUARD_ADMIN_DATABASE_URL": MIN_DB_PASSWORD_LENGTH,
     "AGENTGUARD_GATEWAY_DB_PASSWORD": MIN_DB_PASSWORD_LENGTH,
     "AGENTGUARD_EXECUTOR_DB_PASSWORD": MIN_DB_PASSWORD_LENGTH,
 }
+# Settings whose value is a database URL: the password inside it is what is checked.
+_URL_SECRETS: Final = frozenset({"AGENTGUARD_DATABASE_URL", "AGENTGUARD_ADMIN_DATABASE_URL"})
 
 
 def development_secret_message(name: str) -> str:
     """The fixed refusal for one setting: its name, the rule, never its value."""
-    subject = f"the password in {name}" if name == "AGENTGUARD_DATABASE_URL" else name
+    subject = f"the password in {name}" if name in _URL_SECRETS else name
     return (
         f"{subject} is a development value: AGENTGUARD_ENV=prod needs a generated secret "
         f"(not a compose.yaml default, not {DEVELOPMENT_SECRET_PREFIX}*, at least "
@@ -180,9 +187,14 @@ def _secret_value(settings: Settings, name: str) -> str | None:
     """The value to check for `name`; None when it is not set (a missing token or login
     password is refused by its own check). A database URL without a password counts as
     the empty password."""
-    if name == "AGENTGUARD_DATABASE_URL":
+    if name in _URL_SECRETS:
+        url = (
+            settings.database_url
+            if name == "AGENTGUARD_DATABASE_URL"
+            else settings.admin_database_url
+        )
         try:
-            password = make_url(settings.database_url).password
+            password = make_url(url).password
         except ArgumentError:
             return ""  # unparsable: refused as an empty password, never echoed
         return "" if password is None else str(password)
@@ -196,11 +208,14 @@ def _secret_value(settings: Settings, name: str) -> str | None:
 
 def refuse_development_secrets(settings: Settings, names: Iterable[str]) -> None:
     """ConfigurationError (fixed message, never the value) if AGENTGUARD_ENV=prod and one
-    of `names` (SERVICE_SECRETS, LOGIN_SECRETS) holds a development value. `dev` and
-    `test` accept anything: their fake values are the point of those environments.
+    of `names` (SERVICE_SECRETS, LOGIN_SECRETS, ADMIN_SECRETS) holds a development value.
+    `dev` and `test` accept anything: their fake values are the point of those
+    environments.
 
-    Called at startup by the gateway, the executor (SERVICE_SECRETS) and bootstrap-logins
-    (LOGIN_SECRETS) (TASK-020, external audit M08)."""
+    Called at startup by the gateway, the executor (SERVICE_SECRETS), bootstrap-logins
+    (LOGIN_SECRETS) (TASK-020, external audit M08), and by alembic, the seed and every
+    operator CLI (ADMIN_SECRETS, through `agentguard.cli.startup.refuse_unsafe_startup`;
+    TASK-021)."""
     if settings.env != "prod":
         return
     for name in names:

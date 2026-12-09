@@ -2,9 +2,12 @@
 .gitignore
 .venv
 .env
+.env.*
 .env.local
 **/.env
 **/.env.local
+.github/
+REPORT_TASK-*.md
 **/__pycache__
 **/*.py[cod]
 .pytest_cache

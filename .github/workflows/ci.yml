@@ -1,0 +1,240 @@
+# Private CI (TASK-021, external audit gate C8). docs/CI.md explains every job, its
+# artifacts and what each proves. No repository secret is needed or referenced: the
+# integration suite and the smoke test run on compose.yaml's fake development values.
+#
+# Actions are official, pinned to a major tag. Pinning them to commit SHAs is an owner
+# follow-up after the first run (docs/CI.md); Dependabot (.github/dependabot.yml) keeps
+# them and the uv lockfile current. tests/unit/test_ci_workflow.py checks this file.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # gitleaks, by tag (docs/CI.md; the owner's host scan uses the same image).
+  GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks:v8.28.0
+
+jobs:
+  verify:
+    name: make verify (unit, ruff, mypy)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      UV_PYTHON_DOWNLOADS: never
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4  # official; SHA pin after the first run (docs/CI.md)
+        with:
+          persist-credentials: false
+
+      - name: Set up Python from .python-version
+        uses: actions/setup-python@v5  # official; SHA pin after the first run
+        with:
+          python-version-file: .python-version
+
+      - name: Install uv (the Dockerfile's version)
+        uses: astral-sh/setup-uv@v6  # Astral's official uv action; SHA pin after the first run
+        with:
+          # = the Dockerfile's COPY --from=ghcr.io/astral-sh/uv:0.13.13 (unit-tested)
+          version: "0.13.13"
+
+      - name: Record versions
+        run: |
+          mkdir -p artifacts
+          {
+            echo "commit=${GITHUB_SHA}"
+            echo "ref=${GITHUB_REF}"
+            echo "run=${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}"
+            echo "os=$(. /etc/os-release && echo "${PRETTY_NAME}")"
+            echo "kernel=$(uname -r)"
+            echo "python=$(python --version 2>&1)"
+            echo "uv=$(uv --version)"
+          } | tee artifacts/versions.txt
+
+      - name: uv sync --frozen
+        run: uv sync --frozen 2>&1 | tee artifacts/uv-sync.log
+
+      - name: make verify
+        run: |
+          status=0
+          make verify 2>&1 | tee artifacts/verify.log || status=$?
+          echo "make verify exit=${status}" | tee -a artifacts/exit-codes.txt
+          exit "${status}"
+
+      - name: Unit tests with JUnit
+        if: always()
+        run: |
+          status=0
+          uv run pytest tests/unit -q -p no:cacheprovider --junitxml=artifacts/unit-junit.xml \
+            2>&1 | tee artifacts/unit.log || status=$?
+          echo "pytest tests/unit exit=${status}" | tee -a artifacts/exit-codes.txt
+          rstatus=0
+          uv run pytest tests/regressions -q -p no:cacheprovider \
+            --junitxml=artifacts/regressions-junit.xml 2>&1 | tee artifacts/regressions.log \
+            || rstatus=$?
+          echo "pytest tests/regressions exit=${rstatus}" | tee -a artifacts/exit-codes.txt
+          exit $(( status || rstatus ))
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4  # official; SHA pin after the first run
+        with:
+          name: verify-${{ github.sha }}
+          path: artifacts/
+          if-no-files-found: error
+
+  integration:
+    name: integration suite (docker compose, PostgreSQL)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4  # official; SHA pin after the first run (docs/CI.md)
+        with:
+          persist-credentials: false
+
+      - name: Prepare the evidence directories
+        run: |
+          mkdir -p artifacts evidence
+          # The tests container runs as the image's uid 10001; it writes the JUnit file
+          # and stress.json here (a throwaway CI runner directory).
+          chmod 0777 evidence
+
+      - name: Build (owner procedure, step 1)
+        run: docker compose --profile test build 2>&1 | tee artifacts/build.log
+
+      - name: Record versions and the PostgreSQL image digest
+        run: |
+          image="$(docker compose config --format json | jq -r '.services.db.image')"
+          docker pull --quiet "${image}"
+          {
+            echo "commit=${GITHUB_SHA}"
+            echo "ref=${GITHUB_REF}"
+            echo "run=${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}"
+            echo "os=$(. /etc/os-release && echo "${PRETTY_NAME}")"
+            echo "kernel=$(uname -r)"
+            echo "docker=$(docker version --format '{{.Server.Version}}')"
+            echo "compose=$(docker compose version --short)"
+            echo "postgres_image=${image}"
+            echo "postgres_repo_digests=$(docker image inspect --format '{{json .RepoDigests}}' "${image}")"
+            echo "postgres_image_id=$(docker image inspect --format '{{.Id}}' "${image}")"
+            echo "tests_image_python=$(docker compose --profile test run --rm --no-deps -T tests python --version 2>&1)"
+            echo "tests_image_uv=$(docker compose --profile test run --rm --no-deps -T tests uv --version 2>&1)"
+          } | tee artifacts/versions.txt
+
+      - name: Integration suite (owner procedure, step 2)
+        run: |
+          status=0
+          # The owner's `docker compose --profile test run --rm tests`, plus: -T (no TTY in
+          # CI), the evidence directory and pytest options for the JUnit file and a
+          # per-test summary (the tests service has no option of its own for them).
+          docker compose --profile test run --rm -T \
+            -v "${PWD}/evidence:/evidence" \
+            -e AGENTGUARD_EVIDENCE_DIR=/evidence \
+            -e "PYTEST_ADDOPTS=--junitxml=/evidence/integration-junit.xml -rA" \
+            tests 2>&1 | tee artifacts/integration.log || status=$?
+          echo "integration exit=${status}" | tee -a artifacts/exit-codes.txt
+          exit "${status}"
+
+      - name: Collect evidence and service logs
+        if: always()
+        run: |
+          cp -r evidence/. artifacts/ 2>/dev/null || true
+          docker compose --profile test logs --no-color > artifacts/services.log 2>&1 || true
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4  # official; SHA pin after the first run
+        with:
+          name: integration-${{ github.sha }}
+          path: artifacts/
+          if-no-files-found: error
+
+      - name: Tear down
+        if: always()
+        run: docker compose --profile test down -v --remove-orphans
+
+  smoke:
+    name: two-process smoke (gateway -> executor over TCP)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4  # official; SHA pin after the first run (docs/CI.md)
+        with:
+          persist-credentials: false
+
+      - name: Record versions
+        run: |
+          mkdir -p artifacts
+          {
+            echo "commit=${GITHUB_SHA}"
+            echo "os=$(. /etc/os-release && echo "${PRETTY_NAME}")"
+            echo "python3=$(python3 --version 2>&1)"
+            echo "docker=$(docker version --format '{{.Server.Version}}')"
+            echo "compose=$(docker compose version --short)"
+          } | tee artifacts/versions.txt
+
+      - name: Smoke
+        run: |
+          status=0
+          python3 scripts/smoke --docker docker --evidence artifacts/smoke.jsonl \
+            2>artifacts/smoke-stderr.log || status=$?
+          echo "smoke exit=${status}" | tee -a artifacts/exit-codes.txt
+          exit "${status}"
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4  # official; SHA pin after the first run
+        with:
+          name: smoke-${{ github.sha }}
+          path: artifacts/
+          if-no-files-found: error
+
+      - name: Tear down (safety net; the script already runs down -v)
+        if: always()
+        run: docker compose -f compose.yaml down -v --remove-orphans
+
+  secret-scan:
+    name: secret scan (gitleaks, full history)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the full history
+        uses: actions/checkout@v4  # official; SHA pin after the first run (docs/CI.md)
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: gitleaks over every commit, with the repository config
+        run: |
+          mkdir -p artifacts
+          echo "gitleaks_image=${GITLEAKS_IMAGE}" | tee artifacts/versions.txt
+          docker pull --quiet "${GITLEAKS_IMAGE}"
+          echo "gitleaks_repo_digests=$(docker image inspect --format '{{json .RepoDigests}}' "${GITLEAKS_IMAGE}")" \
+            | tee -a artifacts/versions.txt
+          echo "commits_scanned=$(git rev-list --all --count)" | tee -a artifacts/versions.txt
+          status=0
+          # Same uid as the checkout, so git inside the container trusts the repository.
+          docker run --rm --user "$(id -u):$(id -g)" -v "${PWD}:/repo" -w /repo \
+            "${GITLEAKS_IMAGE}" git --config /repo/.gitleaks.toml --redact --verbose \
+            --report-format json --report-path /repo/artifacts/gitleaks.json /repo \
+            2>&1 | tee artifacts/gitleaks.log || status=$?
+          echo "gitleaks exit=${status}" | tee -a artifacts/exit-codes.txt
+          exit "${status}"
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4  # official; SHA pin after the first run
+        with:
+          name: secret-scan-${{ github.sha }}
+          path: artifacts/
+          if-no-files-found: error

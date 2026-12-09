@@ -1,0 +1,25 @@
+# gitleaks configuration (TASK-021, external audit gate C8). Used by the CI job
+# `secret-scan` (full history) and by the owner's host scan (docs/RELEASE_CHECKLIST.md).
+#
+# Every default gitleaks rule applies. The only allowlist is the development values that
+# compose.yaml ships on purpose (agentguard.config.KNOWN_DEVELOPMENT_SECRETS) and the
+# `dev-only-` marker (agentguard.config.DEVELOPMENT_SECRET_PREFIX), each anchored on the
+# exact string. Nothing broader: no paths, no commits, no stopwords.
+# tests/unit/test_gitleaks_config.py keeps this list equal to agentguard.config.
+# Any other finding is triaged by the owner; never widen this list to make CI green.
+
+title = "AgentGuard secret scan"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Development values shipped in compose.yaml and the dev-only- marker (agentguard.config)"
+regexTarget = "secret"
+regexes = [
+  '''^not\-a\-real\-password$''',
+  '''^dev\-only\-not\-a\-secret\-gateway\-db$''',
+  '''^dev\-only\-not\-a\-secret\-executor\-db$''',
+  '''^dev\-only\-not\-a\-secret\-executor\-token\-0123456789$''',
+  '''^dev\-only\-[A-Za-z0-9._~-]+$''',
+]

@@ -37,7 +37,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from agentguard.auth.keys import ApiKey, generate_key, hash_key, is_valid_prefix
 from agentguard.auth.principal import PrincipalType
-from agentguard.cli.startup import refuse_unsafe_test_hooks
+from agentguard.cli.startup import refuse_unsafe_startup
 from agentguard.config import Settings
 from agentguard.db import build_admin_engine
 from agentguard.persistence.roles import (
@@ -223,7 +223,7 @@ def main(argv: Sequence[str] | None = None, *, engine: Engine | None = None) -> 
     """`engine` replaces the admin engine (tests)."""
     args = _parser().parse_args(argv)
     settings = Settings()
-    refuse_unsafe_test_hooks(settings)
+    refuse_unsafe_startup(settings)
     admin = engine if engine is not None else build_admin_engine(settings)
     try:
         result = _run(admin, args)

@@ -24,6 +24,44 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   1 database error or lock timeout; reason codes OPERATOR_REQUEST | SECURITY_INCIDENT | POLICY_ERROR | CUSTOMER_REQUEST):
   `sudo docker compose run --rm migrate python -m agentguard.cli.revoke policy --tenant acme --version <uuid> --reason-code SECURITY_INCIDENT --operator alice [--dry-run]`,
   `sudo docker compose run --rm migrate python -m agentguard.cli.revoke action --tenant acme --request <uuid> --reason-code CUSTOMER_REQUEST --operator alice [--dry-run]`.
+- Gate C8 evidence (owner, in order, `docs/RELEASE_CHECKLIST.md`): `bash scripts/regression-proof`
+  (temporary worktree of `82b59b1`: the regression file fails there, passes on HEAD; exit 0 iff so),
+  `python3 scripts/smoke --docker "sudo docker" [--evidence FILE]` (deletes the `agentguard`
+  volumes: `down -v` first and last), gitleaks on the host in `git` mode with `.gitleaks.toml`,
+  `.mailmap`, private repo, push from Windows PowerShell (no tokens in WSL), green CI.
+
+## Operator roles (TASK-020; `docs/ARCHITECTURE.md`, "Operator CLI → role")
+Every operator CLI connects with the owner URL and runs `SET LOCAL ROLE` first in each
+transaction (`agentguard.persistence.roles`); a refused role → fixed line, exit 1, nothing done.
+
+| CLI | Role |
+|---|---|
+| `agentguard.cli.audit trace` | `agentguard_auditor` (read only) |
+| `agentguard.cli.keys issue \| revoke` | `agentguard_key_admin` |
+| `agentguard.cli.revoke policy \| action` | `agentguard_policy_admin` |
+| `agentguard.cli.reconcile run` | `agentguard_gateway` |
+| `alembic`, `agentguard.cli.db bootstrap-logins`, `agentguard.seed` | owner (no switch) |
+
+## Demo profile, CI, smoke and evidence
+- Launcher: both services start with `python -m agentguard.serve gateway|executor`
+  (`agentguard.logging_config`, own access line; never the `uvicorn` CLI). `docs/LOGGING.md`.
+- Demo overlay (owner-run, `docs/DEMO.md`): `compose.yaml` + `compose.demo.yaml` +
+  `--env-file .env.demo` (`python3 scripts/gen-demo-secrets`; agents never run it or read
+  `.env.demo`); `AGENTGUARD_ENV=prod`; service `agent-sandbox` (profile `demo`, frontend only)
+  runs the isolation probe `python -m agentguard.demo.isolation_probe` (checks a–i, JSON lines).
+- Evidence folder `docs/evidence/`: owner-run results per gate, no secrets
+  (`2026-12-09_C7_isolation_probe.md`; C8 per `docs/RELEASE_CHECKLIST.md`).
+- CI `.github/workflows/ci.yml` (`docs/CI.md`): jobs `verify`, `integration`, `smoke`,
+  `secret-scan`; `permissions: contents: read`; no `secrets.`; actions by major tag (SHA pinning
+  is an owner follow-up); Dependabot weekly. `tests/unit/test_ci_workflow.py` guards it.
+- Smoke `scripts/smoke` (stdlib, owner/CI only): real gateway → executor over TCP; keys in memory
+  only; one JSON line per step; `down -v` always. Unit-tested with fakes (`test_smoke_script.py`).
+- Secret scan config `.gitleaks.toml`: allowlist exactly `KNOWN_DEVELOPMENT_SECRETS` + the
+  `dev-only-` marker (`tests/unit/test_gitleaks_config.py`); never widen it.
+- Regressions `tests/regressions/` (unit, in `make verify`): the auditor's reproductions; only
+  names that also exist in `82b59b1`.
+- Stress evidence: `AGENTGUARD_EVIDENCE_DIR` → the stress test writes `stress.json`
+  (`tests/stress_evidence.py`).
 
 ## Services and settings
 - `app` (gateway, `agentguard.main:create_app`) connects as `gateway_app`; `executor`
@@ -40,7 +78,10 @@ undispatched `AUTHORIZED` request. `AGENTGUARD_ENV` (`dev` | `test` | `prod`, de
 `AGENTGUARD_TEST_HOOKS=1` (pause points, `agentguard.testing.hooks`) only with `AGENTGUARD_ENV=test`,
 else the gateway, executor and every CLI refuse to start; integration tests set both via monkeypatch.
 `AGENTGUARD_DEBUG=true` only with an explicit `AGENTGUARD_ENV=dev|test`, else both apps refuse to start.
-No secret defaults in code; fake dev defaults only in `compose.yaml`.
+No secret defaults in code; fake dev defaults only in `compose.yaml`. With `AGENTGUARD_ENV=prod`
+a development secret is refused at startup (`KNOWN_DEVELOPMENT_SECRETS`, `dev-only-*`, too short):
+the apps' token and DB URL, `bootstrap-logins`' login passwords, and the owner URL's password in
+alembic, `bootstrap-logins`, the seed and every operator CLI (`ADMIN_SECRETS`, exit 2).
 
 ## Endpoints
 - `GET /healthz` — liveness, never touches the DB.

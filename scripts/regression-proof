@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Regression proof for gate C8 (TASK-021; external audit §8 C8): every test in
+# tests/regressions/test_audit_reproductions.py FAILS on the audited snapshot 82b59b1
+# and PASSES on HEAD.
+#
+#   bash scripts/regression-proof
+#
+# (Scripts are committed without the executable bit, like scripts/gen-demo-secrets.)
+#
+# OWNER-RUN ONLY, on the host, from a clean checkout of the commit under proof (agents
+# never run it: it creates a git worktree). It:
+#   1. adds a temporary, detached git worktree of 82b59b1 under $(mktemp -d);
+#   2. copies ONLY the regression test file into it (nothing else of HEAD);
+#   3. runs `uv run --frozen pytest` on that file there (its own .venv, built from
+#      82b59b1's uv.lock, which is byte-identical to the lockfile of TASK-020 32d8883)
+#      and expects every test to fail;
+#   4. runs the same file on HEAD and expects every test to pass;
+#   5. removes the worktree and the temporary directory (trap, also on error);
+#   6. prints one line per test: `<test>  FAIL@82b59b1|PASS@82b59b1|…  PASS@HEAD|…`.
+# Exit 0 only if every test fails on 82b59b1 and passes on HEAD; 1 otherwise; 2 if the
+# preconditions do not hold (not a git checkout, uncommitted changes, unknown commit).
+#
+# Needs: git, uv (the version in the Dockerfile, 0.13.13), Python 3.12 available to uv,
+# and PyPI or a warm uv cache (the worktree gets a fresh virtual environment). Nothing
+# here needs Docker, sudo, a database or a secret. The full pytest output of both runs
+# is printed after the summary; paste the summary into docs/evidence/.
+
+set -euo pipefail
+
+OLD_COMMIT="82b59b1"
+TEST_FILE="tests/regressions/test_audit_reproductions.py"
+
+if ! repo_root="$(git rev-parse --show-toplevel 2>/dev/null)"; then
+  echo "regression-proof: not inside a git checkout" >&2
+  exit 2
+fi
+cd "$repo_root"
+
+if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+  echo "regression-proof: uncommitted changes; commit first so HEAD is the proven commit" >&2
+  exit 2
+fi
+if ! old_sha="$(git rev-parse --verify --quiet "${OLD_COMMIT}^{commit}")"; then
+  echo "regression-proof: commit ${OLD_COMMIT} not found" >&2
+  exit 2
+fi
+head_sha="$(git rev-parse HEAD)"
+if ! git cat-file -e "HEAD:${TEST_FILE}" 2>/dev/null; then
+  echo "regression-proof: ${TEST_FILE} is not committed at HEAD" >&2
+  exit 2
+fi
+
+workdir="$(mktemp -d)"
+worktree="${workdir}/old"
+old_report="${workdir}/old.txt"
+head_report="${workdir}/head.txt"
+
+cleanup() {
+  git -C "$repo_root" worktree remove --force "$worktree" >/dev/null 2>&1 || true
+  git -C "$repo_root" worktree prune >/dev/null 2>&1 || true
+  rm -rf "$workdir"
+}
+trap cleanup EXIT
+
+# Each run uses its own project environment (never an activated one).
+unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+
+git worktree add --detach --quiet "$worktree" "$old_sha"
+mkdir -p "${worktree}/tests/regressions"
+cp "$TEST_FILE" "${worktree}/tests/regressions/"
+
+run_pytest() {
+  # $1 directory, $2 report file; prints pytest's exit code.
+  local status=0
+  (cd "$1" && PYTHONDONTWRITEBYTECODE=1 uv run --frozen pytest -p no:cacheprovider -q -rA \
+    "$TEST_FILE") >"$2" 2>&1 || status=$?
+  echo "$status"
+}
+
+old_status="$(run_pytest "$worktree" "$old_report")"
+head_status="$(run_pytest "$repo_root" "$head_report")"
+
+mapfile -t tests < <(
+  PYTHONDONTWRITEBYTECODE=1 uv run --frozen pytest -p no:cacheprovider --collect-only -q \
+    "$TEST_FILE" | grep '::' || true
+)
+if [[ ${#tests[@]} -eq 0 ]]; then
+  echo "regression-proof: no test collected on HEAD" >&2
+  cat "$head_report" >&2
+  exit 1
+fi
+
+# The `-rA` summary lines: `PASSED <id>` and `FAILED <id> - <message>`.
+outcome() {
+  # $1 report, $2 test id; prints PASS, FAIL or NOT_RUN (e.g. a collection error).
+  awk -v id="$2" '
+    ($1 == "PASSED" && $2 == id) { result = "PASS" }
+    ($1 == "FAILED" && $2 == id) { result = "FAIL" }
+    END { print (result == "" ? "NOT_RUN" : result) }
+  ' "$1"
+}
+
+echo "regression-proof: old=${OLD_COMMIT} (${old_sha}) head=${head_sha}"
+echo "regression-proof: $(uv --version)"
+ok=1
+for id in "${tests[@]}"; do
+  before="$(outcome "$old_report" "$id")"
+  after="$(outcome "$head_report" "$id")"
+  echo "${id##*::}  ${before}@${OLD_COMMIT}  ${after}@HEAD"
+  if [[ "$before" != "FAIL" || "$after" != "PASS" ]]; then
+    ok=0
+  fi
+done
+echo "regression-proof: pytest exit ${old_status}@${OLD_COMMIT} ${head_status}@HEAD"
+if [[ "$old_status" != "1" || "$head_status" != "0" ]]; then
+  ok=0
+fi
+
+echo
+echo "----- pytest @${OLD_COMMIT} -----"
+cat "$old_report"
+echo "----- pytest @HEAD -----"
+cat "$head_report"
+
+if [[ "$ok" -eq 1 ]]; then
+  echo "regression-proof: PASS (${#tests[@]} tests fail on ${OLD_COMMIT} and pass on HEAD)"
+  exit 0
+fi
+echo "regression-proof: FAIL" >&2
+exit 1

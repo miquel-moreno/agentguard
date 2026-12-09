@@ -41,7 +41,7 @@ from pydantic import ValidationError
 from sqlalchemy import Engine
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
-from agentguard.cli.startup import refuse_unsafe_test_hooks
+from agentguard.cli.startup import refuse_unsafe_startup
 from agentguard.config import Settings
 from agentguard.db import build_admin_engine
 from agentguard.domain.revocation import (
@@ -219,7 +219,7 @@ def main(argv: Sequence[str] | None = None, *, engine: Engine | None = None) -> 
     except ValidationError:  # its message would quote the offending value
         print(INVALID_SETTINGS_MESSAGE, file=sys.stderr)
         return EXIT_INVALID
-    refuse_unsafe_test_hooks(settings)
+    refuse_unsafe_startup(settings)
     try:
         admin = engine if engine is not None else build_admin_engine(settings)
     except SQLAlchemyError:
