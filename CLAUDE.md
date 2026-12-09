@@ -34,6 +34,12 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   `python3 scripts/smoke --docker "sudo docker" [--evidence FILE]` (deletes the `agentguard`
   volumes: `down -v` first and last), gitleaks on the host in `git` mode with `.gitleaks.toml`,
   `.mailmap`, private repo, push from Windows PowerShell (no tokens in WSL), green CI.
+- Second-review proofs (owner, `docs/RELEASE_CHECKLIST.md` §9): `regression-proof-db`,
+  `regression-proof --old 071c378 --file tests/regressions/test_review2_reproductions.py`,
+  `regression-proof`, `demo-isolation-check`. sudo note: sudo's `use_pty` stops a job whose
+  output is redirected; never `> file`/`| tee` a command that calls `sudo docker` (smoke,
+  regression-proof-db, demo-isolation-check): run it directly, or `script -q -e -c "…" FILE`.
+  Evidence: `docs/evidence/2026-12-09_D1_D2_regression_proofs.md` (D1, D2 PASS on `32091e6`).
 
 ## Operator roles (TASK-020; `docs/ARCHITECTURE.md`, "Operator CLI → role")
 Every operator CLI connects with the owner URL and runs `SET LOCAL ROLE` first in each
@@ -54,6 +60,18 @@ transaction (`agentguard.persistence.roles`); a refused role → fixed line, exi
   `--env-file .env.demo` (`python3 scripts/gen-demo-secrets`; agents never run it or read
   `.env.demo`); `AGENTGUARD_ENV=prod`; service `agent-sandbox` (profile `demo`, frontend only)
   runs the isolation probe `python -m agentguard.demo.isolation_probe` (checks a–i, JSON lines).
+  TASK-023 (R03): with `--gateway-ip --db-ip --executor-ip` (IPs only, else exit 2) it adds
+  j `gateway_ip_reachable` (must connect), k `db_ip_unreachable`, l `executor_ip_unreachable`
+  (must fail), m `docker_api_unreachable` (default gateway from `/proc/net/route`, 2375/2376),
+  n `agent_not_reviewer` (agent key → 403 on `/v1/approvals`); `--positive-control --db-ip
+  --executor-ip` runs only p1 `db_ip_listening`, p2 `executor_ip_listening` (from `migrate`,
+  backend). Fixed codes `CONNECTED|TIMEOUT|REFUSED|UNREACHABLE|OTHER_ERROR` (OTHER_ERROR fails
+  both ways); never prints an IP. Owner script (stdlib, never run by agents):
+  `python3 scripts/demo-isolation-check --docker "sudo docker" [--evidence FILE]` on the
+  running demo (`docs/DEMO.md` step 6): IPs via `compose ps -q` + `docker inspect`, network
+  names and topology via `compose config`; positive control, then the sandbox; probe lines +
+  `{"check":"summary",…}`; exit 0 only if p1, p2, a–n all PASS; `.env.demo` existence only;
+  `--evidence` never overwrites (exit 2); never `up`/`down`.
 - Evidence folder `docs/evidence/`: owner-run results per gate, no secrets
   (`2026-12-09_C7_isolation_probe.md`; C8 per `docs/RELEASE_CHECKLIST.md`).
 - CI `.github/workflows/ci.yml` (`docs/CI.md`): jobs `verify`, `integration`, `smoke`,
@@ -61,6 +79,7 @@ transaction (`agentguard.persistence.roles`); a refused role → fixed line, exi
   is an owner follow-up); Dependabot weekly. `tests/unit/test_ci_workflow.py` guards it.
 - Smoke `scripts/smoke` (stdlib, owner/CI only): real gateway → executor over TCP; keys in memory
   only; one JSON line per step; `down -v` always. Unit-tested with fakes (`test_smoke_script.py`).
+  Likewise `scripts/demo-isolation-check` (`test_demo_isolation_check_script.py`).
 - Secret scan config `.gitleaks.toml`: allowlist exactly `KNOWN_DEVELOPMENT_SECRETS` + the
   `dev-only-` marker (`tests/unit/test_gitleaks_config.py`); never widen it.
 - Regressions `tests/regressions/` (unit, in `make verify`): the auditors' reproductions; only

@@ -102,7 +102,8 @@ logging policy (docs/LOGGING.md, "Scope").
 
 - The demo profile (`compose.demo.yaml`, prod secrets, the agent sandbox and its isolation
   probe) stays owner-run on the host (`docs/DEMO.md`); gate C7's evidence is
-  `docs/evidence/2026-12-09_C7_isolation_probe.md`.
+  `docs/evidence/2026-12-09_C7_isolation_probe.md`, and condition D3's (by IP and port,
+  with positive controls) is the owner run of `scripts/demo-isolation-check` (TASK-023).
 - `scripts/regression-proof` (a git worktree of `82b59b1`) is owner-run
   (`docs/RELEASE_CHECKLIST.md`). CI runs the same regression file on the commit itself.
 - The stress test proves the absence of deadlocks for the seeds it ran, not in general.

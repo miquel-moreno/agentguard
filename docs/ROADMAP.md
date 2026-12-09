@@ -32,7 +32,8 @@ Phase 4 starts only after **all** of the following; the authorisation will be re
 3. the Product Owner has explicitly authorised Phase 4.
 
 Status 2026-12-09: condition 1 met (C1–C8 PASS, last commit `b3bef37`); condition 2 held,
-see below (NO APTO); condition 3 open.
+see below (NO APTO); condition 3 open. Second-review conditions: D1 and D2 PASS (`32091e6`),
+D3 in progress (TASK-023), D4 open; Phase 4 stays **blocked**.
 
 ### Second external review (2026-12-09)
 - **Result: NO APTO** for Phase 4, on snapshot `071c378`. Six gates PASS; **C4 FAIL**
@@ -102,9 +103,9 @@ closed with evidence and the Product Owner explicitly authorises it.
 
 | Condition | Findings | Task | Status |
 |---|---|---|---|
-| D1 | C4 / R01 (+ R06) | TASK-022 | In progress (TASK-022) |
-| D2 | C4 / R02 | TASK-022 | In progress (TASK-022) |
-| D3 | C7 / R03 | TASK-023 | Open |
+| D1 | C4 / R01 (+ R06) | TASK-022 | **PASS** — commit `32091e68c96506bb2afe45a7c03a4524678bcebb` (TASK-022); evidence: [D1/D2 regression proofs, 2026-12-09](evidence/2026-12-09_D1_D2_regression_proofs.md): `regression-proof-db` PASS (2 tests FAIL@`071c378`, PASS@HEAD); `regression-proof` against `82b59b1` still PASS (3 tests); integration run passed (`ag-check test 022`, 661 integration tests, commit `32091e6`) |
+| D2 | C4 / R02 | TASK-022 | **PASS** — commit `32091e68c96506bb2afe45a7c03a4524678bcebb` (TASK-022); evidence: [D1/D2 regression proofs, 2026-12-09](evidence/2026-12-09_D1_D2_regression_proofs.md): `regression-proof --old 071c378` PASS (4 tests FAIL@`071c378`, PASS@HEAD) |
+| D3 | C7 / R03 | TASK-023 | In progress (TASK-023): isolation probe by IP and port with positive controls, Docker API and reviewer-privilege checks; owner run of `scripts/demo-isolation-check` pending |
 | D4 | Final evidence (commit, diff from `071c378`, CI, no gate weakened) | after TASK-023 | Open |
 
 ## Phase 3R gates

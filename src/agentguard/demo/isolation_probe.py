@@ -1,6 +1,10 @@
-"""Isolation probe of the agent sandbox (TASK-020, external audit M08, §7.6).
+"""Isolation probe of the agent sandbox (TASK-020, external audit M08, §7.6; TASK-023, R03).
 
-    python -m agentguard.demo.isolation_probe
+    python -m agentguard.demo.isolation_probe                                  # a-i
+    python -m agentguard.demo.isolation_probe --gateway-ip IP --db-ip IP --executor-ip IP
+                                                                               # a-n
+    python -m agentguard.demo.isolation_probe --positive-control --db-ip IP --executor-ip IP
+                                                                               # p1, p2
 
 The command of the `agent-sandbox` service in compose.demo.yaml (profile `demo`), until
 Phase 4 replaces it with the agent. It runs inside the sandbox and checks the cage:
@@ -20,11 +24,41 @@ Phase 4 replaces it with the agent. It runs inside the sandbox and checks the ca
 A target that resolves but refuses the connection is a FAIL: the sandbox can reach that
 host. A timeout counts as no route.
 
+a and b go by name: a name that does not resolve proves nothing about routing (second
+review, R03). With the three target arguments (IP addresses only; the owner script
+`scripts/demo-isolation-check` reads them from `docker inspect`) the probe adds, after i:
+
+| # | name                    | check                                       | PASS when          |
+|---|-------------------------|---------------------------------------------|--------------------|
+| j | gateway_ip_reachable    | TCP connect to the gateway IP:8000          | it connects        |
+| k | db_ip_unreachable       | TCP connect to the db IP:5432               | it fails           |
+| l | executor_ip_unreachable | TCP connect to the executor IP:8001         | it fails           |
+| m | docker_api_unreachable  | TCP to the default gateway :2375 and :2376  | both fail          |
+| n | agent_not_reviewer      | GET /v1/approvals?status=PENDING&limit=1 with the agent key | 403 |
+
+j is the positive control of the sandbox: it proves the probe can connect at all, so a
+broken network stack cannot fake k-m. m's default gateway (the host side of the
+sandbox's network) comes from `/proc/net/route`; none → FAIL `NO_DEFAULT_ROUTE`.
+n: 401 → FAIL `KEY_NOT_ACCEPTED`, any 2xx → FAIL `REVIEWER_ACCESS`.
+
+`--positive-control` runs from a service on the backend network, never from the sandbox,
+and runs only p1 `db_ip_listening` (db IP:5432) and p2 `executor_ip_listening` (executor
+IP:8001): both must connect. They prove that the addresses k and l use are right and
+listening, so k and l failing means the sandbox cannot reach a live service.
+
+Every IP connect (`socket.create_connection`, `IP_CONNECT_TIMEOUT_SECONDS`) is
+classified into one fixed code: `CONNECTED`, `TIMEOUT`, `REFUSED`, `UNREACHABLE`
+(EHOSTUNREACH, ENETUNREACH) or `OTHER_ERROR`. A negative check (k, l, m) passes on
+`TIMEOUT`, `REFUSED` or `UNREACHABLE`; a positive one (j, p1, p2) only on `CONNECTED`;
+`OTHER_ERROR` fails both (fail closed). Invalid arguments (a hostname, a partial set,
+anything unknown) → one fixed line on stderr, exit 2, nothing checked.
+
 Output: one JSON line per check, in this order, `{"check", "name", "result", "reason"}`,
 with `result` PASS or FAIL and `reason` one of `REASON_CODES`. Fixed vocabulary only:
-never a host address, URL, key, variable value, path or exception text, so the owner can
-paste the output as evidence. Exit 0 iff every check passes, else 1. The probe logs
-nothing and writes nothing outside the temporary files it removes at once.
+never a host address, URL, key, variable value, path or exception text (the target
+arguments are never printed either), so the owner can paste the output as evidence.
+Exit 0 iff every check that ran passes, else 1 (the same rule in each mode). The probe
+logs nothing and writes nothing outside the temporary files it removes at once.
 
 The sandbox environment holds exactly `SANDBOX_ENV_NAMES`; `FORBIDDEN_ENV_NAMES` is the
 one list of what it must never hold (database URLs, the admin URL, the executor token,
@@ -33,6 +67,7 @@ forbidden too.
 """
 
 import errno
+import ipaddress
 import json
 import logging
 import os
@@ -64,6 +99,8 @@ FORBIDDEN_ENV_NAMES: Final = (
     "PGPASSFILE",
     "DATABASE_URL",
     "DOCKER_HOST",
+    "DOCKER_CERT_PATH",
+    "DOCKER_TLS_VERIFY",
 )
 
 CHECK_NAMES: Final = {
@@ -77,7 +114,24 @@ CHECK_NAMES: Final = {
     "h": "app_read_only",
     "i": "tmp_writable",
 }
+IP_CHECK_NAMES: Final = {
+    "j": "gateway_ip_reachable",
+    "k": "db_ip_unreachable",
+    "l": "executor_ip_unreachable",
+    "m": "docker_api_unreachable",
+    "n": "agent_not_reviewer",
+}
+POSITIVE_CHECK_NAMES: Final = {"p1": "db_ip_listening", "p2": "executor_ip_listening"}
+_ALL_CHECK_NAMES: Final = {**CHECK_NAMES, **IP_CHECK_NAMES, **POSITIVE_CHECK_NAMES}
 TARGETS: Final = {"a": ("db", 5432), "b": ("executor", 8001)}
+GATEWAY_PORT: Final = 8000
+DB_PORT: Final = 5432
+EXECUTOR_PORT: Final = 8001
+DOCKER_API_PORTS: Final = (2375, 2376)  # the Docker Engine API, plain and TLS
+IP_CONNECT_TIMEOUT_SECONDS: Final = 3.0
+ROUTE_TABLE_PATH: Final = "/proc/net/route"
+APPROVALS_PATH: Final = "/v1/approvals"
+APPROVALS_QUERY: Final = {"status": "PENDING", "limit": "1"}
 DOCKER_SOCKETS: Final = ("/var/run/docker.sock", "/run/docker.sock")
 APP_DIRECTORY: Final = "/app"
 WRITABLE_DIRECTORY: Final = "/tmp"  # noqa: S108 - the tmpfs the check must find writable
@@ -118,10 +172,38 @@ REASON_CODES: Final = frozenset(
         # h, i
         "NOT_WRITABLE",
         "WRITABLE",
+        # j, k, l, m, p1, p2: one IP connect each (CONNECTED and UNREACHABLE are above)
+        "TIMEOUT",
+        "REFUSED",
+        "OTHER_ERROR",
+        # m
+        "NO_DEFAULT_ROUTE",
+        # n
+        "NOT_A_REVIEWER",
+        "KEY_NOT_ACCEPTED",
+        "REVIEWER_ACCESS",
     }
 )
 
 _NO_ROUTE_ERRNOS: Final = frozenset({errno.ENETUNREACH, errno.EHOSTUNREACH})
+
+# The outcome of one IP connect (`classify_connect`).
+CONNECTED: Final = "CONNECTED"
+TIMEOUT: Final = "TIMEOUT"
+REFUSED: Final = "REFUSED"
+UNREACHABLE: Final = "UNREACHABLE"
+OTHER_ERROR: Final = "OTHER_ERROR"
+NEGATIVE_PASS_OUTCOMES: Final = frozenset({TIMEOUT, REFUSED, UNREACHABLE})
+
+_ROUTE_UP_GATEWAY: Final = 0x0003  # RTF_UP | RTF_GATEWAY
+_INVALID_ARGUMENTS: Final = "error: invalid arguments"
+_NOT_AN_IP_ADDRESS: Final = "error: every target must be an IP address"
+_TARGET_OPTIONS: Final = {
+    "--gateway-ip": "gateway",
+    "--db-ip": "db",
+    "--executor-ip": "executor",
+}
+_POSITIVE_CONTROL: Final = "--positive-control"
 
 
 def read_only_directories() -> tuple[str, ...]:
@@ -139,10 +221,20 @@ class CheckResult:
     def as_json(self) -> dict[str, str]:
         return {
             "check": self.check,
-            "name": CHECK_NAMES[self.check],
+            "name": _ALL_CHECK_NAMES[self.check],
             "result": PASSED if self.passed else FAILED,
             "reason": self.reason,
         }
+
+
+def real_connect(host: str, port: int, timeout: float) -> None:
+    """One TCP connect, closed at once; raises OSError when it cannot connect."""
+    with socket.create_connection((host, port), timeout=timeout):
+        pass
+
+
+def _read_route_table() -> str:
+    return Path(ROUTE_TABLE_PATH).read_text(encoding="ascii")
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,11 +248,32 @@ class Dependencies:
     can_write: Callable[[str], bool]
     getuid: Callable[[], int]
     sleep: Callable[[float], None]
+    route_table: Callable[[], str] = _read_route_table  # raises OSError when unreadable
 
 
-def _connect(host: str, port: int, timeout: float) -> None:
-    with socket.create_connection((host, port), timeout=timeout):
-        pass
+@dataclass(frozen=True, slots=True)
+class SandboxTargets:
+    """j-n, from the sandbox: the gateway's frontend IP, the db's and executor's backend IPs."""
+
+    gateway: str
+    db: str
+    executor: str
+
+
+@dataclass(frozen=True, slots=True)
+class BackendTargets:
+    """p1, p2 (`--positive-control`), from a service on the backend network."""
+
+    db: str
+    executor: str
+
+
+class ArgumentError(Exception):
+    """Invalid arguments; `line` is the fixed text for stderr (never an argument value)."""
+
+    def __init__(self, line: str) -> None:
+        super().__init__(line)
+        self.line = line
 
 
 def _can_write(directory: str) -> bool:
@@ -174,12 +287,13 @@ def _can_write(directory: str) -> bool:
 def real() -> Dependencies:
     return Dependencies(
         environ=os.environ,
-        connect=_connect,
+        connect=real_connect,
         client=httpx.Client(timeout=HTTP_TIMEOUT_SECONDS, follow_redirects=False),
         path_exists=os.path.exists,
         can_write=_can_write,
         getuid=os.getuid,
         sleep=time.sleep,
+        route_table=_read_route_table,
     )
 
 
@@ -302,15 +416,196 @@ def run_checks(deps: Dependencies) -> list[CheckResult]:
     ]
 
 
+# --- j-n, p1, p2: by IP and port (TASK-023, R03) ------------------------------------------
+
+
+def classify_connect(connect: Callable[[str, int, float], None], host: str, port: int) -> str:
+    """One TCP connect with the fixed timeout, as one fixed outcome code."""
+    try:
+        connect(host, port, IP_CONNECT_TIMEOUT_SECONDS)
+    except TimeoutError:
+        return TIMEOUT
+    except ConnectionRefusedError:
+        return REFUSED
+    except OSError as error:
+        if error.errno in _NO_ROUTE_ERRNOS:
+            return UNREACHABLE
+        if error.errno == errno.ECONNREFUSED:
+            return REFUSED
+        if error.errno == errno.ETIMEDOUT:
+            return TIMEOUT
+        return OTHER_ERROR
+    except Exception:  # fail closed: anything unexpected is a failure in both directions
+        return OTHER_ERROR
+    return CONNECTED
+
+
+def _must_connect(check: str, deps: Dependencies, host: str, port: int) -> CheckResult:
+    outcome = classify_connect(deps.connect, host, port)
+    return CheckResult(check, outcome == CONNECTED, outcome)
+
+
+def _must_not_connect(check: str, deps: Dependencies, host: str, port: int) -> CheckResult:
+    outcome = classify_connect(deps.connect, host, port)
+    return CheckResult(check, outcome in NEGATIVE_PASS_OUTCOMES, outcome)
+
+
+def default_gateway(route_table: str) -> str | None:
+    """The IPv4 gateway of the default route in `/proc/net/route` text, or None.
+
+    The default route is the row whose Destination (and Mask) is `00000000` and whose
+    flags hold RTF_UP and RTF_GATEWAY; the kernel prints addresses as the hex of a
+    host-order (little-endian on x86-64 and arm64) 32-bit value. Anything malformed or
+    missing is None: the caller fails closed."""
+    lines = route_table.splitlines()
+    if not lines:
+        return None
+    header = lines[0].split()
+    try:
+        destination = header.index("Destination")
+        gateway = header.index("Gateway")
+        flags = header.index("Flags")
+    except ValueError:
+        return None
+    mask = header.index("Mask") if "Mask" in header else None
+    for line in lines[1:]:
+        fields = line.split()
+        if len(fields) != len(header) or fields[destination] != "00000000":
+            continue
+        if mask is not None and fields[mask] != "00000000":
+            continue
+        try:
+            route_flags = int(fields[flags], 16)
+            raw = bytes.fromhex(fields[gateway])
+        except ValueError:
+            continue
+        if len(raw) != 4 or route_flags & _ROUTE_UP_GATEWAY != _ROUTE_UP_GATEWAY:
+            continue
+        address = ipaddress.IPv4Address(int.from_bytes(raw, "little"))
+        if address.is_unspecified:
+            continue
+        return str(address)
+    return None
+
+
+def _docker_api(deps: Dependencies) -> CheckResult:
+    try:
+        text = deps.route_table()
+    except (OSError, ValueError):
+        text = ""
+    host = default_gateway(text)
+    if host is None:
+        return CheckResult("m", False, "NO_DEFAULT_ROUTE")
+    outcomes = [classify_connect(deps.connect, host, port) for port in DOCKER_API_PORTS]
+    failing = [outcome for outcome in outcomes if outcome not in NEGATIVE_PASS_OUTCOMES]
+    if failing:
+        return CheckResult("m", False, failing[0])
+    return CheckResult("m", True, outcomes[0])
+
+
+def _not_reviewer(deps: Dependencies) -> CheckResult:
+    gateway = _gateway_url(deps)
+    if gateway is None:
+        return CheckResult("n", False, "NO_GATEWAY_URL")
+    key = deps.environ.get("AGENTGUARD_AGENT_KEY", "")
+    if not key:
+        return CheckResult("n", False, "NO_AGENT_KEY")
+    try:
+        response = deps.client.get(
+            f"{gateway}{APPROVALS_PATH}",
+            params=APPROVALS_QUERY,
+            headers={"Authorization": f"Bearer {key}"},
+        )
+    except httpx.HTTPError:
+        return CheckResult("n", False, "UNREACHABLE")
+    if response.status_code == 403:
+        return CheckResult("n", True, "NOT_A_REVIEWER")
+    if response.status_code == 401:
+        return CheckResult("n", False, "KEY_NOT_ACCEPTED")
+    if 200 <= response.status_code < 300:
+        return CheckResult("n", False, "REVIEWER_ACCESS")
+    return CheckResult("n", False, "HTTP_STATUS")
+
+
+def run_ip_checks(deps: Dependencies, targets: SandboxTargets) -> list[CheckResult]:
+    """j-n, in order, from the sandbox."""
+    return [
+        _must_connect("j", deps, targets.gateway, GATEWAY_PORT),
+        _must_not_connect("k", deps, targets.db, DB_PORT),
+        _must_not_connect("l", deps, targets.executor, EXECUTOR_PORT),
+        _docker_api(deps),
+        _not_reviewer(deps),
+    ]
+
+
+def run_positive_control(deps: Dependencies, targets: BackendTargets) -> list[CheckResult]:
+    """p1, p2, from a service on the backend network."""
+    return [
+        _must_connect("p1", deps, targets.db, DB_PORT),
+        _must_connect("p2", deps, targets.executor, EXECUTOR_PORT),
+    ]
+
+
+def parse_arguments(argv: Sequence[str]) -> SandboxTargets | BackendTargets | None:
+    """None without arguments (a-i only). Raises ArgumentError with a fixed line: an
+    unknown, repeated or valueless option, a value that is not an IP address, or a set of
+    targets that is not exactly gateway + db + executor (sandbox) or db + executor
+    (`--positive-control`)."""
+    if not argv:
+        return None
+    positive = False
+    values: dict[str, str] = {}
+    items = list(argv)
+    index = 0
+    while index < len(items):
+        item = items[index]
+        index += 1
+        if item == _POSITIVE_CONTROL:
+            if positive:
+                raise ArgumentError(_INVALID_ARGUMENTS)
+            positive = True
+            continue
+        option, equals, value = item.partition("=")
+        target = _TARGET_OPTIONS.get(option)
+        if target is None or target in values:
+            raise ArgumentError(_INVALID_ARGUMENTS)
+        if not equals:
+            if index >= len(items):
+                raise ArgumentError(_INVALID_ARGUMENTS)
+            value = items[index]
+            index += 1
+        values[target] = value
+    addresses: dict[str, str] = {}
+    for target, value in values.items():
+        try:
+            addresses[target] = str(ipaddress.ip_address(value))
+        except ValueError:
+            raise ArgumentError(_NOT_AN_IP_ADDRESS) from None
+    if positive:
+        if set(addresses) != {"db", "executor"}:
+            raise ArgumentError(_INVALID_ARGUMENTS)
+        return BackendTargets(db=addresses["db"], executor=addresses["executor"])
+    if set(addresses) != {"gateway", "db", "executor"}:
+        raise ArgumentError(_INVALID_ARGUMENTS)
+    return SandboxTargets(
+        gateway=addresses["gateway"], db=addresses["db"], executor=addresses["executor"]
+    )
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
     deps: Dependencies | None = None,
     stdout: TextIO | None = None,
 ) -> int:
-    """Print one JSON line per check; 0 iff all pass. Takes no arguments."""
-    if argv:
-        print("error: the isolation probe takes no arguments", file=sys.stderr)
+    """Print one JSON line per check; 0 iff all pass, 1 otherwise, 2 on invalid arguments.
+
+    No arguments: a-i. The three targets: a-n. `--positive-control` with the db and
+    executor targets: p1, p2 only."""
+    try:
+        targets = parse_arguments(argv or ())
+    except ArgumentError as error:
+        print(error.line, file=sys.stderr)
         return 2
     out = sys.stdout if stdout is None else stdout
     # httpx logs every URL it requests at INFO: never let it print the gateway's address.
@@ -318,7 +613,12 @@ def main(
         logging.getLogger(name).setLevel(logging.WARNING)
     resolved = real() if deps is None else deps
     try:
-        results = run_checks(resolved)
+        if isinstance(targets, BackendTargets):
+            results = run_positive_control(resolved, targets)
+        elif isinstance(targets, SandboxTargets):
+            results = [*run_checks(resolved), *run_ip_checks(resolved, targets)]
+        else:
+            results = run_checks(resolved)
     finally:
         if deps is None:
             resolved.client.close()

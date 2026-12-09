@@ -1,6 +1,7 @@
 # Demo profile: generated secrets and the agent sandbox
 
-Updated: 2026-12-09 (TASK-020; external audit 2026-12-08, findings M07 and M08, gate C7).
+Updated: 2026-12-09 (TASK-020; external audit 2026-12-08, findings M07 and M08, gate C7;
+TASK-023: second external review R03, condition D3, isolation by IP and port).
 
 The development stack (`compose.yaml`) runs with obviously fake, shipped secrets and
 `AGENTGUARD_ENV=dev`. The **demo profile** is the stack the Phase 4 agent will be shown
@@ -36,7 +37,7 @@ Owner-run only (Docker via sudo). Agents never run these commands, never run
 | Capabilities | `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]` |
 | Mounts | none: no volume, no bind mount, no Docker socket |
 | Ports | none published |
-| Network | `frontend` only. The gateway is the only other service on `frontend`; `db` and `executor` are on the internal `backend` network only, so the sandbox can neither resolve nor route to them |
+| Network | `frontend` only. The gateway is the only other service on `frontend`; `db` and `executor` are on the internal `backend` network only, so the sandbox can neither resolve nor route to them (by name: checks a, b; by IP and port, with positive controls: j–m, p1, p2) |
 | Environment | exactly `AGENTGUARD_GATEWAY_URL=http://app:8000` and `AGENTGUARD_AGENT_KEY=${AGENTGUARD_AGENT_KEY:?missing}`. No database URL, no executor token, no database password, no reviewer key, no test hooks |
 | Command | `python -m agentguard.demo.isolation_probe` until Phase 4 replaces it with the agent |
 
@@ -77,6 +78,61 @@ A target that resolves but refuses the connection is a FAIL: refusing means the 
 can reach the host. Unit test `tests/unit/test_isolation_probe.py` drives every check to
 PASS and to FAIL with fakes.
 
+### By IP and port, with positive controls (TASK-023, R03)
+
+a and b go by name, and a name that does not resolve proves nothing about routing: the
+sandbox could still reach `db` or `executor` by address (second external review, R03).
+With three target arguments, IP addresses only (a hostname → exit 2), the probe adds
+five checks after i; `--positive-control` runs two others, from a service on `backend`:
+
+| # | name | from | target | PASS when | what it proves |
+|---|---|---|---|---|---|
+| j | `gateway_ip_reachable` | sandbox | gateway's `frontend` IP:8000 | the TCP connect **succeeds** | the probe can connect at all: a broken network stack in the sandbox cannot fake k–m |
+| k | `db_ip_unreachable` | sandbox | db's `backend` IP:5432 | the connect **fails** (`TIMEOUT`, `REFUSED` or `UNREACHABLE`) | the sandbox cannot route to the database, even by address |
+| l | `executor_ip_unreachable` | sandbox | executor's `backend` IP:8001 | as k | the sandbox cannot route to the executor, even by address |
+| m | `docker_api_unreachable` | sandbox | the sandbox's default gateway (the host side of `frontend`, from `/proc/net/route`), ports 2375 and 2376 | both connects **fail**; no default route → FAIL `NO_DEFAULT_ROUTE` | no Docker Engine API on the host is reachable (with f: no socket either) |
+| n | `agent_not_reviewer` | sandbox | `GET /v1/approvals?status=PENDING&limit=1` with the agent key | HTTP **403** (`NOT_A_REVIEWER`); 401 → FAIL `KEY_NOT_ACCEPTED`; 2xx → FAIL `REVIEWER_ACCESS` | the agent key is accepted and has no reviewer privilege |
+| p1 | `db_ip_listening` | `migrate` (`backend`) | db's `backend` IP:5432 | the connect **succeeds** | the address k uses is right and listening |
+| p2 | `executor_ip_listening` | `migrate` (`backend`) | executor's `backend` IP:8001 | the connect **succeeds** | the address l uses is right and listening |
+
+Every connect uses `socket.create_connection` with a fixed 3-second timeout and is
+reported as one fixed code: `CONNECTED`, `TIMEOUT`, `REFUSED`, `UNREACHABLE`
+(EHOSTUNREACH, ENETUNREACH) or `OTHER_ERROR`. `OTHER_ERROR` fails in both directions
+(fail closed). A `REFUSED` passes k and l because p1 and p2 prove that the service is
+listening at that very address: a refusal seen from the sandbox can only come from
+something in between, not from the service. Check e now also forbids `DOCKER_HOST`,
+`DOCKER_CERT_PATH` and `DOCKER_TLS_VERIFY`. Without target arguments the probe runs a–i
+exactly as before. Unit test `tests/unit/test_isolation_probe_ip.py`.
+
+The owner script `scripts/demo-isolation-check` (stdlib, owner-run, unit test
+`tests/unit/test_demo_isolation_check_script.py`) runs both, on the stack that is already
+up:
+
+1. checks that `.env.demo` exists (existence only; the script never opens it);
+2. reads the Docker names of `backend` and `frontend` from `compose config --format json`
+   and checks the layout the evidence relies on (`backend` internal; db and executor on
+   `backend` only; `migrate` on `backend`; the gateway on `frontend`; `agent-sandbox` on
+   `frontend` only);
+3. finds the db's and the executor's `backend` IPs and the gateway's `frontend` IP with
+   `compose ps -q` and `docker inspect`, in memory only;
+4. runs the positive control in `migrate` (on `backend` only, in the base file and the
+   overlay): `run --rm -T --no-deps migrate python -m agentguard.demo.isolation_probe
+   --positive-control --db-ip … --executor-ip …`. If it fails, the evidence is invalid:
+   FAIL, and the sandbox probe does not run;
+5. runs the sandbox probe with every target: `run --rm -T --no-deps agent-sandbox python
+   -m agentguard.demo.isolation_probe --gateway-ip … --db-ip … --executor-ip …` (Compose
+   replaces the service's command; the cage is unchanged);
+6. prints every probe line as received (only lines of the probe's exact shape; anything
+   else fails the run and is never printed), then
+   `{"check":"summary","result":"PASS|FAIL","positive_exit":…,"sandbox_exit":…}`.
+
+Exit 0 only if both probes exit 0 and p1, p2 and a–n are each present once with PASS;
+1 otherwise; 2 on invalid arguments, a missing `.env.demo` or an existing evidence file
+(`--evidence FILE` writes the same lines and never overwrites). **The IPs are never
+printed or recorded**: neither probe prints an argument value, the script adds none, and
+failures go to stderr as fixed reason codes only (`demo-isolation-check: CODE`). It never
+runs `up` or `down`.
+
 ## Owner commands
 
 Run from the repository root. Steps 3 and 4 pass a placeholder agent key through the
@@ -102,18 +158,26 @@ printf 'AGENTGUARD_AGENT_KEY=%s\n' "$(sudo env AGENTGUARD_AGENT_KEY=not-issued-y
 # 5. Run the isolation probe inside the sandbox: nine PASS lines, exit 0.
 sudo docker compose -f compose.yaml -f compose.demo.yaml --env-file .env.demo --profile demo run --rm agent-sandbox
 
-# 6. Tear down (containers, network and the demo database volume).
+# 6. Isolation by IP and port, with positive controls (TASK-023): p1, p2, a–n PASS,
+#    summary PASS, exit 0. Run it directly in the terminal (no pipe, no redirect);
+#    the evidence file must not exist yet.
+python3 scripts/demo-isolation-check --docker "sudo docker" --evidence ~/c7-ip-isolation.jsonl
+echo "exit=$?"
+
+# 7. Tear down (containers, network and the demo database volume).
 sudo docker compose -f compose.yaml -f compose.demo.yaml --env-file .env.demo --profile demo down -v
 ```
 
 If step 4 fails, the appended line is `AGENTGUARD_AGENT_KEY=` and step 5 stops with
 `missing` (`:?` rejects an empty value): delete that line and rerun step 4. To start
-over, run step 6, delete `.env.demo` yourself and begin at step 1. The key CLI prints the
+over, run step 7, delete `.env.demo` yourself and begin at step 1. The key CLI prints the
 key only on stdout (its prefix and the revoke hint go to stderr); the command
 substitution writes it to `.env.demo` and nowhere else.
 
-The probe output (nine JSON lines and the exit code) is the gate C7 evidence; it holds
-no secret.
+The probe output (nine JSON lines and the exit code) was the gate C7 evidence; since the
+second external review (R03) the evidence is step 6's output: the two positive-control
+lines, the fourteen sandbox lines, the summary and the exit code. Neither holds a secret
+or an address.
 
 The demo database is disposable: `scripts/smoke` (gate C8, `docs/RELEASE_CHECKLIST.md`)
 runs `down -v` on the same `agentguard` Compose project first and last, which deletes the

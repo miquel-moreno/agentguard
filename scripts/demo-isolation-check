@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""Demo isolation check by IP and port, with positive controls (TASK-023, second review R03).
+
+    python3 scripts/demo-isolation-check --docker "sudo docker" [--evidence FILE]
+
+Owner-run only (it drives Docker; agents never run it). Python 3 standard library only.
+Run it directly in the terminal (no pipe, no redirect), from anywhere: every Docker call
+runs from the repository root as
+
+    <--docker> compose -f compose.yaml -f compose.demo.yaml --env-file .env.demo --profile demo …
+
+It assumes the demo stack is already **up** with the sandbox's agent key issued
+(docs/DEMO.md, steps 1-4); it never runs `up`, `down`, `build` or anything else that
+changes the stack. `.env.demo` is only checked for existence (`os.path.exists`): it is
+never opened, read or parsed here; Compose reads it.
+
+Steps:
+
+ 1. `.env.demo` exists (else exit 2).
+ 2. `compose config --format json`: the Docker names of the `backend` and `frontend`
+    networks (never hardcoded), and the topology the evidence relies on: `backend` is
+    internal; `db` and `executor` are on `backend` and not on `frontend`; `migrate` is on
+    `backend` (the positive control's host); `app` is on `frontend`; `agent-sandbox` is
+    on `frontend` only.
+ 3. For `db`, `executor` and `app`: `compose ps -q <service>`, then
+    `<--docker> inspect -f '{{json .NetworkSettings.Networks}}' <id>`; the db's and the
+    executor's `backend` IPs and the gateway's `frontend` IP. Kept in memory only.
+ 4. Positive control, from `migrate` (backend):
+    `run --rm -T --no-deps migrate python -m agentguard.demo.isolation_probe
+    --positive-control --db-ip … --executor-ip …` → p1, p2 must PASS. If this step fails
+    the evidence is invalid: the result is FAIL and the sandbox probe is not run.
+ 5. The sandbox probe: `run --rm -T --no-deps agent-sandbox python -m
+    agentguard.demo.isolation_probe --gateway-ip … --db-ip … --executor-ip …` → a-n.
+
+Output (stdout and, with --evidence, the same lines to FILE, which must not exist):
+every probe line as received, then
+`{"check":"summary","result":"PASS|FAIL","positive_exit":…,"sandbox_exit":…}` (an exit
+is null when that probe did not run). Only lines of the probe's exact shape and fixed
+vocabulary are printed; anything else from a probe is dropped and fails the run. Never
+an IP, a key, the environment or the Compose config. Failures add one fixed reason code
+per line to stderr (`demo-isolation-check: CODE`); a command's own stderr is discarded.
+
+Exit 0 only if both probes exit 0 and every expected check (p1, p2, a-n) is present
+exactly once with PASS; 1 otherwise; 2 on invalid arguments or a precondition (no
+`.env.demo`, an existing evidence file).
+"""
+
+import argparse
+import ipaddress
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+ROOT = Path(__file__).resolve().parents[1]
+PROGRAM = "demo-isolation-check"
+ENV_FILE = ".env.demo"
+COMPOSE_FILES = ("compose.yaml", "compose.demo.yaml")
+PROFILE = "demo"
+PROBE = ("python", "-m", "agentguard.demo.isolation_probe")
+# Compose network keys of compose.yaml (tests/unit/test_compose_files.py keeps them); the
+# Docker network names come from `compose config`.
+BACKEND = "backend"
+FRONTEND = "frontend"
+POSITIVE_SERVICE = "migrate"  # on backend only (compose.yaml; the demo overlay keeps it)
+SANDBOX_SERVICE = "agent-sandbox"
+
+# The probe's checks (tests/unit/test_demo_isolation_check_script.py keeps them equal to
+# agentguard.demo.isolation_probe).
+POSITIVE_CHECKS = {"p1": "db_ip_listening", "p2": "executor_ip_listening"}
+SANDBOX_CHECKS = {
+    "a": "db_unreachable",
+    "b": "executor_unreachable",
+    "c": "gateway_health",
+    "d": "agent_identity",
+    "e": "environment",
+    "f": "docker_socket",
+    "g": "non_root",
+    "h": "app_read_only",
+    "i": "tmp_writable",
+    "j": "gateway_ip_reachable",
+    "k": "db_ip_unreachable",
+    "l": "executor_ip_unreachable",
+    "m": "docker_api_unreachable",
+    "n": "agent_not_reviewer",
+}
+
+QUERY_TIMEOUT = 120.0  # config, ps, inspect
+RUN_TIMEOUT = 900.0  # `run` may build the sandbox image the first time
+_CONTAINER_ID = re.compile(r"[0-9a-f]{12,64}")
+_REASON = re.compile(r"[A-Z][A-Z_]{0,63}")
+_LINE_KEYS = ["check", "name", "result", "reason"]
+
+
+# --- the outside world (injected; a fake in the unit tests) -------------------------------
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    returncode: int
+    stdout: str
+
+
+class Runner(Protocol):
+    def __call__(self, argv: Sequence[str], *, timeout: float) -> CommandResult: ...
+
+
+def subprocess_runner(argv: Sequence[str], *, timeout: float) -> CommandResult:
+    """Run a command from the repository root; stdout captured (never echoed), stderr
+    discarded (Compose's progress, and anything a failing command might say). A timeout
+    or a missing program is exit 124/127."""
+    try:
+        done = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            list(argv),
+            cwd=ROOT,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return CommandResult(124, "")
+    except OSError:
+        return CommandResult(127, "")
+    return CommandResult(done.returncode, done.stdout)
+
+
+# --- pure helpers -------------------------------------------------------------------------
+
+
+def network_names(config: Any) -> dict[str, str] | None:
+    """{"backend": <Docker name>, "frontend": <Docker name>} from `compose config`."""
+    if not isinstance(config, dict):
+        return None
+    networks = config.get("networks")
+    if not isinstance(networks, dict):
+        return None
+    names: dict[str, str] = {}
+    for key in (BACKEND, FRONTEND):
+        entry = networks.get(key)
+        name = entry.get("name") if isinstance(entry, dict) else None
+        if not isinstance(name, str) or not name:
+            return None
+        names[key] = name
+    return names
+
+
+def _service_networks(config: dict[str, Any], service: str) -> set[str] | None:
+    services = config.get("services")
+    entry = services.get(service) if isinstance(services, dict) else None
+    if not isinstance(entry, dict):
+        return None
+    networks = entry.get("networks")
+    if isinstance(networks, dict | list):
+        return {str(name) for name in networks}
+    return None
+
+
+def topology_ok(config: dict[str, Any]) -> bool:
+    """The network layout the evidence relies on (see the module docstring, step 2)."""
+    networks = config.get("networks")
+    backend = networks.get(BACKEND) if isinstance(networks, dict) else None
+    if not isinstance(backend, dict) or backend.get("internal") is not True:
+        return False
+    db = _service_networks(config, "db")
+    executor = _service_networks(config, "executor")
+    positive = _service_networks(config, POSITIVE_SERVICE)
+    app = _service_networks(config, "app")
+    sandbox = _service_networks(config, SANDBOX_SERVICE)
+    if db is None or executor is None or positive is None or app is None or sandbox is None:
+        return False
+    return (
+        BACKEND in db
+        and FRONTEND not in db
+        and BACKEND in executor
+        and FRONTEND not in executor
+        and BACKEND in positive
+        and FRONTEND in app
+        and sandbox == {FRONTEND}
+    )
+
+
+def network_address(inspect_output: str, network: str) -> str | None:
+    """The container's IP on `network`, from `inspect -f '{{json .NetworkSettings.Networks}}'`."""
+    try:
+        document = json.loads(inspect_output)
+    except ValueError:
+        return None
+    entry = document.get(network) if isinstance(document, dict) else None
+    value = entry.get("IPAddress") if isinstance(entry, dict) else None
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        return None
+
+
+def probe_line(text: str, expected: Mapping[str, str]) -> dict[str, str] | None:
+    """The line as a probe result if it has the probe's exact shape and vocabulary (a
+    known check with its own name, PASS/FAIL, an upper-case reason code, the compact
+    serialization the probe prints); None for anything else."""
+    try:
+        document = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(document, dict) or list(document) != _LINE_KEYS:
+        return None
+    if not all(isinstance(value, str) for value in document.values()):
+        return None
+    if expected.get(document["check"]) != document["name"]:
+        return None
+    if document["result"] not in ("PASS", "FAIL") or not _REASON.fullmatch(document["reason"]):
+        return None
+    if json.dumps(document, separators=(",", ":")) != text:
+        return None
+    return document
+
+
+# --- the check ----------------------------------------------------------------------------
+
+
+class CheckFailedError(Exception):
+    """Discovery failed; the reason code is already on stderr. No probe runs."""
+
+
+@dataclass
+class IsolationCheck:
+    docker: Sequence[str]
+    runner: Runner
+    stdout: Callable[[str], None]
+    stderr: Callable[[str], None]
+    lines: list[str] = field(default_factory=list)
+    reasons: list[str] = field(default_factory=list)
+
+    def compose(self, *args: str) -> list[str]:
+        files = [word for name in COMPOSE_FILES for word in ("-f", name)]
+        return [
+            *self.docker, "compose", *files, "--env-file", ENV_FILE, "--profile", PROFILE, *args,
+        ]  # fmt: skip
+
+    def emit(self, line: str) -> None:
+        self.lines.append(line)
+        self.stdout(line)
+
+    def fail(self, reason: str) -> None:
+        if reason not in self.reasons:
+            self.reasons.append(reason)
+            self.stderr(f"{PROGRAM}: {reason}")
+
+    # -- discovery --
+
+    def config(self) -> tuple[dict[str, Any], dict[str, str]]:
+        result = self.runner(self.compose("config", "--format", "json"), timeout=QUERY_TIMEOUT)
+        if result.returncode != 0:
+            self.fail("CONFIG_FAILED")
+            raise CheckFailedError
+        try:
+            config = json.loads(result.stdout)
+        except ValueError:
+            config = None
+        names = network_names(config)
+        if not isinstance(config, dict) or names is None:
+            self.fail("CONFIG_INVALID")
+            raise CheckFailedError
+        if not topology_ok(config):
+            self.fail("UNEXPECTED_TOPOLOGY")
+            raise CheckFailedError
+        return config, names
+
+    def address(self, service: str, network: str) -> str:
+        listed = self.runner(self.compose("ps", "-q", service), timeout=QUERY_TIMEOUT)
+        ids = listed.stdout.split()
+        if listed.returncode != 0 or len(ids) != 1 or not _CONTAINER_ID.fullmatch(ids[0]):
+            self.fail("NOT_RUNNING")
+            raise CheckFailedError
+        inspected = self.runner(
+            [*self.docker, "inspect", "-f", "{{json .NetworkSettings.Networks}}", ids[0]],
+            timeout=QUERY_TIMEOUT,
+        )
+        if inspected.returncode != 0:
+            self.fail("INSPECT_FAILED")
+            raise CheckFailedError
+        address = network_address(inspected.stdout.strip(), network)
+        if address is None:
+            self.fail("NO_ADDRESS")
+            raise CheckFailedError
+        return address
+
+    # -- the probes --
+
+    def probe(self, service: str, arguments: Sequence[str], expected: Mapping[str, str]) -> int:
+        """Run the probe in `service`; print its valid lines; record every failure."""
+        result = self.runner(
+            self.compose("run", "--rm", "-T", "--no-deps", service, *PROBE, *arguments),
+            timeout=RUN_TIMEOUT,
+        )
+        seen: dict[str, str] = {}
+        for raw in result.stdout.splitlines():
+            text = raw.strip()
+            if not text:
+                continue
+            document = probe_line(text, expected)
+            if document is None:
+                self.fail("UNEXPECTED_OUTPUT")
+                continue
+            if document["check"] in seen:
+                self.fail("DUPLICATE_CHECK")
+                continue
+            seen[document["check"]] = document["result"]
+            self.emit(text)
+        if result.returncode != 0:
+            self.fail("PROBE_EXIT")
+        if set(seen) != set(expected):
+            self.fail("MISSING_CHECK")
+        if any(value != "PASS" for value in seen.values()):
+            self.fail("CHECK_FAILED")
+        return result.returncode
+
+    def run(self) -> int:
+        positive_exit: int | None = None
+        sandbox_exit: int | None = None
+        try:
+            _config, names = self.config()
+            db = self.address("db", names[BACKEND])
+            executor = self.address("executor", names[BACKEND])
+            gateway = self.address("app", names[FRONTEND])
+            positive_exit = self.probe(
+                POSITIVE_SERVICE,
+                ["--positive-control", "--db-ip", db, "--executor-ip", executor],
+                POSITIVE_CHECKS,
+            )
+            if not self.reasons:
+                sandbox_exit = self.probe(
+                    SANDBOX_SERVICE,
+                    ["--gateway-ip", gateway, "--db-ip", db, "--executor-ip", executor],
+                    SANDBOX_CHECKS,
+                )
+        except CheckFailedError:
+            pass
+        passed = not self.reasons and positive_exit == 0 and sandbox_exit == 0
+        summary = {
+            "check": "summary",
+            "result": "PASS" if passed else "FAIL",
+            "positive_exit": positive_exit,
+            "sandbox_exit": sandbox_exit,
+        }
+        self.emit(json.dumps(summary, separators=(",", ":")))
+        return 0 if passed else 1
+
+
+# --- command line -------------------------------------------------------------------------
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> Any:
+        print("error: invalid arguments (see --help)", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _docker(value: str) -> list[str]:
+    words = shlex.split(value)
+    if not words or words[-1] != "docker":
+        raise argparse.ArgumentTypeError("must end with docker")
+    return words
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = _Parser(
+        prog="python3 scripts/demo-isolation-check", description=__doc__.splitlines()[0]
+    )
+    parser.add_argument(
+        "--docker",
+        required=True,
+        type=_docker,
+        help='the Docker command prefix, e.g. "sudo docker"',
+    )
+    parser.add_argument(
+        "--evidence", type=Path, help="also write the lines to FILE (must not exist)"
+    )
+    return parser.parse_args(argv)
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    runner: Runner = subprocess_runner,
+    root: Path = ROOT,
+) -> int:
+    args = parse_args(argv)
+
+    def stderr(text: str) -> None:
+        print(text, file=sys.stderr, flush=True)
+
+    if args.evidence is not None and os.path.lexists(args.evidence):
+        stderr(f"{PROGRAM}: EVIDENCE_EXISTS")
+        return 2
+    if not os.path.exists(root / ENV_FILE):  # existence only: never opened
+        stderr(f"{PROGRAM}: NO_ENV_FILE")
+        return 2
+    check = IsolationCheck(
+        docker=args.docker,
+        runner=runner,
+        stdout=lambda text: print(text, flush=True),
+        stderr=stderr,
+    )
+    code = check.run()
+    if args.evidence is not None:
+        try:
+            with open(args.evidence, "x", encoding="utf-8") as evidence:
+                evidence.write("".join(f"{line}\n" for line in check.lines))
+        except FileExistsError:
+            stderr(f"{PROGRAM}: EVIDENCE_EXISTS")
+            return 2
+        except OSError:
+            stderr(f"{PROGRAM}: EVIDENCE_NOT_WRITTEN")
+            return 1
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

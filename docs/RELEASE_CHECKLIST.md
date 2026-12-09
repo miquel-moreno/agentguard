@@ -1,7 +1,17 @@
 # Release checklist — gate C8 (owner steps)
 
 Updated: 2026-12-09 (TASK-021; external audit 2026-12-08, §8 gate C8 and "Evidencias que
-debe entregar el Tech Lead").
+debe entregar el Tech Lead"; TASK-023: the second external review's proofs, section 9).
+
+**sudo and redirected output.** sudo's `use_pty` stops a job whose output is redirected
+(`> file`, `| tee`): it hangs instead of running. Never redirect a command that calls
+`sudo docker`. Either run it directly in the terminal (the scripts' `--evidence FILE`
+writes the lines for you), or capture the whole terminal session with `script`, which
+gives the command a real terminal and keeps its exit code (`-e`):
+
+```sh
+script -q -e -c "COMMAND" FILE
+```
 
 Gate C8 needs evidence that only the owner can produce: a run on the host, a private
 GitHub repository, a push and a green CI run. Every step below is **owner-run** (agents
@@ -56,6 +66,10 @@ echo "exit=$?"
 Expected: one `"result":"PASS"` line per step, a final
 `{"step":"summary","result":"PASS",…,"exit_code":0,…}` and `exit=0`. The lines hold no key,
 token or password. Record: the contents of `/tmp/agentguard-smoke.jsonl` and the exit code.
+
+sudo note (see the top of this file): run the smoke directly in the terminal, never with
+`> file` or `| tee`. To keep the full terminal output as well, use
+`script -q -e -c "python3 scripts/smoke --docker 'sudo docker' --evidence /tmp/agentguard-smoke.jsonl" ~/agentguard-smoke.log`.
 
 ## 3. Secret scan of the full history, on the host
 
@@ -173,3 +187,50 @@ Never paste `.env`, `.env.demo`, a key, a token or a password. Commit the eviden
 and update `docs/ROADMAP.md` (gate C8 → PASS with the commit and a link to the evidence)
 and `docs/STATUS.md` (TASK-021 → Done). Then the focused second external review of
 C1–C8 can start (`docs/ROADMAP.md`).
+
+## 9. Second-review proofs (conditions D1–D3; TASK-022, TASK-023)
+
+The second external review (2026-12-09, `071c378`; `docs/ROADMAP.md`, "Second-review
+conditions") needs these owner-run proofs on the commit under proof, each from a clean
+tree (`git status --short --untracked-files=all` empty; the proof scripts refuse
+untracked files). Run them in this order and record each summary line and exit code in
+`docs/evidence/` (TASK-022's are in `docs/evidence/2026-12-09_D1_D2_regression_proofs.md`).
+
+```sh
+# D1 (R01): the PostgreSQL regression, FAILED on 071c378 and PASSED on HEAD (two Compose
+# projects, agentguard-proof-old and agentguard-proof-head). It calls sudo docker: run it
+# through `script`, never with a redirect.
+script -q -e -c "bash scripts/regression-proof-db --docker 'sudo docker'" ~/regression-proof-db.log
+echo "exit=$?"
+
+# D2 (R02): the unit regressions against 071c378.
+bash scripts/regression-proof --old 071c378 --file tests/regressions/test_review2_reproductions.py
+echo "exit=$?"
+
+# The first audit's regressions against 82b59b1 still hold (gate C8, step 1).
+bash scripts/regression-proof
+echo "exit=$?"
+```
+
+Expected: `regression-proof-db: PASS (2 tests fail on 071c378 and pass on HEAD)`,
+`regression-proof: PASS (4 tests fail on 071c378 and pass on HEAD)` and
+`regression-proof: PASS (3 tests fail on 82b59b1 and pass on HEAD)`, each `exit=0`.
+
+D3 (R03): isolation by IP and port with positive controls (TASK-023). Bring the demo up
+and issue the sandbox's agent key (`docs/DEMO.md`, "Owner commands", steps 1–4), then,
+directly in the terminal (no pipe, no redirect; the evidence file must not exist):
+
+```sh
+python3 scripts/demo-isolation-check --docker "sudo docker" --evidence ~/c7-ip-isolation.jsonl
+echo "exit=$?"
+```
+
+Expected: `p1` and `p2` PASS (from `migrate`, on `backend`), `a`–`n` PASS (from
+`agent-sandbox`), then
+`{"check":"summary","result":"PASS","positive_exit":0,"sandbox_exit":0}` and `exit=0`.
+The lines hold no address, key or secret. Then tear the demo down (`docs/DEMO.md` step 7).
+`scripts/smoke` deletes the demo volume (`down -v`): run it after this step, or bring the
+demo up again afterwards.
+
+Record: the commit, the clean-tree check, every summary line, each exit code, and the
+verbatim contents of `~/c7-ip-isolation.jsonl`.
