@@ -8,9 +8,10 @@ import datetime
 import json
 import uuid
 from pathlib import Path
+from typing import cast
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import Engine, create_engine
 
 from agentguard.cli import audit as cli
 from agentguard.domain.actions import ActionState
@@ -138,6 +139,58 @@ def test_invalid_arguments_exit_2_without_echoing_values(
 def test_not_found_message_is_fixed() -> None:
     assert cli.NOT_FOUND_MESSAGE == "error: no such tenant, request or correlation id"
     assert cli.EXIT_NOT_FOUND == 2
+
+
+# --- --correlation lists, --request verifies (B02, TASK-019) --------------------------------
+
+
+class _FakeConnection:
+    def __enter__(self) -> "_FakeConnection":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def begin(self) -> "_FakeConnection":
+        return self
+
+    def execute(self, *args: object) -> None:
+        return None
+
+
+class _FakeEngine:
+    def connect(self) -> _FakeConnection:
+        return _FakeConnection()
+
+
+def _run(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], argv: list[str]
+) -> tuple[int, str, str]:
+    monkeypatch.setattr(cli, "trace_correlation", lambda *a: cli.Trace((_event(1),), None))
+    verdict = cli.RequestVerdict(REQUEST, ActionState.DENIED, ())
+    monkeypatch.setattr(cli, "trace_request", lambda *a: cli.Trace((_event(1),), verdict))
+    code = cli.run(cast(Engine, _FakeEngine()), cli.parser().parse_args(argv))
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def test_correlation_trace_says_it_lists_and_does_not_verify(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = ["trace", "--tenant", "acme", "--correlation", str(CORRELATION)]
+    code, out, err = _run(monkeypatch, capsys, argv)
+    assert code == 0
+    assert [json.loads(line)["id"] for line in out.splitlines()] == [1]  # stdout stays JSON
+    assert err == cli.CORRELATION_NOTICE + "\n"
+    assert "does not verify" in cli.CORRELATION_NOTICE and "--request" in cli.CORRELATION_NOTICE
+
+
+def test_request_trace_prints_no_notice(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = ["trace", "--tenant", "acme", "--request", str(REQUEST)]
+    code, _out, err = _run(monkeypatch, capsys, argv)
+    assert (code, err) == (0, "")
 
 
 # --- migration 0008 -----------------------------------------------------------------------

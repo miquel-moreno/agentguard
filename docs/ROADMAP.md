@@ -9,7 +9,7 @@ Updated: 2026-12-09. Source of truth for phase status; task details live in `doc
 | 2 Vertical slice | Schema and roles, API-key auth and tenant isolation, policy evaluator, action requests, separate executor with single-use grants, human approvals, correlated append-only audit | Done when TASK-010 passes |
 | 3 Security hardening | Reconciliation of UNKNOWN and expiry sweeper (T-011); revocation CLI and race tests with pause points (T-012); fault-injection matrix and hand-written scenario fixtures (T-013); read-only tools bypass the executor | Implemented — external audit 2026-12-08 on `82b59b1`: **NO APTO**, remediation open |
 | **Checkpoint: independent external audit** | See below | Held 2026-12-08 on `82b59b1`: **NO APTO** |
-| **3R Audit remediation (in progress)** | Gates C1–C8 of the audit (see "Phase 3R gates"), including private CI (T-002, gate C8, moved here from Phase 4), reproducibility and a real two-process smoke | In progress: C1 PASS (TASK-014); C2 PASS (TASK-016); C3 PASS (TASK-015); C4 PASS (TASK-017); C5 in progress (TASK-018) |
+| **3R Audit remediation (in progress)** | Gates C1–C8 of the audit (see "Phase 3R gates"), including private CI (T-002, gate C8, moved here from Phase 4), reproducibility and a real two-process smoke | In progress: C1 PASS (TASK-014); C2 PASS (TASK-016); C3 PASS (TASK-015); C4 PASS (TASK-017); C5 PASS (TASK-018); C6 in progress (TASK-019) |
 | 4 Real agent + v0.1 | Real Claude agent example in `examples/` (including adversarial prompts), README quickstart, v0.1 release | **Blocked** (see the checkpoint) |
 | v0.2 | Policy lab (publish/simulate/diff), minimal reviewer UI, audit hash chain | Later |
 
@@ -51,7 +51,7 @@ Gates from §8 of the audit result. A gate is PASS only with evidence on an iden
 | C2 | H02 + B04 | TASK-016 | **PASS** — commit `0edcb60940c94d53c47f5ba9fd5e553236de5b5e` (TASK-016) |
 | C3 | H03 + M06 | TASK-015 | **PASS** — commit `dc8128f5679461cf2c7c422a8dafeaccfeffdcab` (TASK-015) |
 | C4 | M01 + M05 | TASK-017 | **PASS** — commit `9cb340a0aef1ebae406d1c4fc9b9166a200a1a58` (TASK-017) |
-| C5 | M02 | TASK-018 | In progress (TASK-018) |
-| C6 | M03 + M04 | TASK-019 | OPEN |
+| C5 | M02 | TASK-018 | **PASS** — commit `385cb7f1fc5a7f57aeeb88fba72fec22287276e8` (TASK-018) |
+| C6 | M03 + M04 | TASK-019 | In progress (TASK-019) |
 | C7 | M07 + M08 | TASK-020 | OPEN |
 | C8 | CI, reproducibility, real two-process smoke | TASK-021 (+ owner actions) | OPEN |

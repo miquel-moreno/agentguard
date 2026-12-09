@@ -9,6 +9,9 @@ sudo docker compose --profile test run --rm tests    # owner: integration tests 
 sudo docker compose down
 ```
 
+What AgentGuard guarantees, and what it does not: [`docs/GUARANTEES.md`](docs/GUARANTEES.md).
+Design: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+
 Both services start with `python -m agentguard.serve gateway|executor` (one log
 configuration, Uvicorn's access log replaced by our own; see `docs/LOGGING.md`).
 

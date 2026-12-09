@@ -40,7 +40,13 @@ from agentguard.auth.principal import Principal
 from agentguard.config import Settings
 from agentguard.domain.actions import ActionState
 from agentguard.domain.approvals import GrantReason, RefuseGrant, decide_grant
-from agentguard.domain.audit import AuditRecord, ViolationKind, verify_chain
+from agentguard.domain.audit import (
+    AuditRecord,
+    ChainContext,
+    ChainViolation,
+    ViolationKind,
+    verify_chain,
+)
 from agentguard.domain.reads import (
     NOT_VISIBLE,
     ORDER_READ_FIELDS,
@@ -441,12 +447,21 @@ def test_a_crash_inside_r_rolls_back_and_returns_no_result(point: str) -> None:
 # --- verify_chain on read-only chains -----------------------------------------------------
 
 
+# TASK-019: verify_chain takes the request row (ChainContext) and checks actor ids and
+# payload values, so these fixtures carry UUIDs, catalogued reason codes, the agent's id
+# as the agent actor id and "executor" for the executor's event.
+CHAIN_AGENT = uuid.UUID("00000000-0000-4000-8000-0000000000d4")
+CHAIN_GRANT = "00000000-0000-4000-8000-0000000000d5"
+CHAIN_REFUND = "00000000-0000-4000-8000-0000000000d6"
+_ACTOR_IDS = {"agent": str(CHAIN_AGENT), "action.executed": "executor"}
+
+
 def _event(
     event_id: int, event_type: str, payload: dict[str, object], actor: str = "service"
 ) -> AuditRecord:
-    return AuditRecord(
-        event_id, event_type, actor, "gateway", CORRELATION, {"request_id": "r", **payload}
-    )
+    actor_id = _ACTOR_IDS.get(actor, _ACTOR_IDS.get(event_type, "gateway"))
+    body = {"request_id": str(REQUEST), **payload}
+    return AuditRecord(event_id, event_type, actor, actor_id, CORRELATION, body)
 
 
 def _requested(tool_id: str) -> AuditRecord:
@@ -454,44 +469,61 @@ def _requested(tool_id: str) -> AuditRecord:
         "tool_id": tool_id,
         "tool_version": 1,
         "effect": "allow",
-        "reason_code": "X",
+        "reason_code": "RULE_REASON",
     }
     return _event(1, "action.requested", payload, actor="agent")
 
 
+def _verify(events: list[AuditRecord], state: ActionState) -> list[ChainViolation]:
+    tool_id = str(events[0].payload["tool_id"])
+    return verify_chain(events, state, ChainContext(REQUEST, CHAIN_AGENT, tool_id, 1, "allow"))
+
+
+_SERVED: dict[str, object] = {"reason_code": "READ_SERVED"}
+
+
 def test_a_served_read_chain_verifies() -> None:
-    events = [_requested("orders.read"), _event(2, "action.read_served", {"reason_code": "R"})]
-    assert verify_chain(events, ActionState.SUCCEEDED) == []
+    events = [_requested("orders.read"), _event(2, "action.read_served", _SERVED)]
+    assert _verify(events, ActionState.SUCCEEDED) == []
 
 
 def test_read_served_for_an_effectful_tool_is_reported() -> None:
-    events = [_requested("refund.create"), _event(2, "action.read_served", {"reason_code": "R"})]
-    kinds = [v.kind for v in verify_chain(events, ActionState.SUCCEEDED)]
+    events = [_requested("refund.create"), _event(2, "action.read_served", _SERVED)]
+    kinds = [v.kind for v in _verify(events, ActionState.SUCCEEDED)]
     assert kinds == [ViolationKind.TOOL_KIND_MISMATCH]
 
 
 def test_a_grant_for_a_read_only_tool_is_reported() -> None:
-    events = [_requested("orders.read"), _event(2, "action.grant_issued", {"grant_id": "g"})]
-    kinds = [v.kind for v in verify_chain(events, ActionState.EXECUTING)]
+    events = [
+        _requested("orders.read"),
+        _event(2, "action.grant_issued", {"grant_id": CHAIN_GRANT}),
+    ]
+    kinds = [v.kind for v in _verify(events, ActionState.EXECUTING)]
     assert kinds == [ViolationKind.TOOL_KIND_MISMATCH]
 
 
 def test_executed_straight_from_authorized_is_illegal() -> None:
     # AUTHORIZED -> SUCCEEDED exists for read-only tools only, via action.read_served.
-    executed = _event(2, "action.executed", {"grant_id": "g", "reason_code": "E", "refund_id": "f"})
+    executed = _event(
+        2,
+        "action.executed",
+        {"grant_id": CHAIN_GRANT, "reason_code": "EXECUTED", "refund_id": CHAIN_REFUND},
+    )
     kinds = [
-        v.kind for v in verify_chain([_requested("refund.create"), executed], ActionState.SUCCEEDED)
+        v.kind for v in _verify([_requested("refund.create"), executed], ActionState.SUCCEEDED)
     ]
-    assert kinds == [ViolationKind.ILLEGAL_TRANSITION]
+    # TASK-019 (approved extension of this exact list): executed also has no earlier
+    # action.grant_issued.
+    assert kinds == [ViolationKind.MISSING_GRANT_ISSUED, ViolationKind.ILLEGAL_TRANSITION]
 
 
 def test_read_served_after_a_grant_is_illegal() -> None:
     events = [
         _requested("orders.read"),
-        _event(2, "action.grant_issued", {"grant_id": "g"}),
-        _event(3, "action.read_served", {"reason_code": "R"}),
+        _event(2, "action.grant_issued", {"grant_id": CHAIN_GRANT}),
+        _event(3, "action.read_served", _SERVED),
     ]
-    kinds = [v.kind for v in verify_chain(events, ActionState.SUCCEEDED)]
+    kinds = [v.kind for v in _verify(events, ActionState.SUCCEEDED)]
     assert kinds == [ViolationKind.TOOL_KIND_MISMATCH, ViolationKind.ILLEGAL_TRANSITION]
 
 

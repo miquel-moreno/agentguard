@@ -1,6 +1,6 @@
 # ADR-002: Authorization, approval and execution consistency (TOCTOU)
 
-Status: accepted; T1 implemented in TASK-007a, T3/T4, grants, advisory locks and per-service logins in TASK-008, T2 and approval-aware T3/T4 in TASK-009; reconciliation and the expiry sweeper in TASK-011; revocation CLI, T1 policy lock and pause points in TASK-012; scope revalidation in T4, the policy version lifecycle trigger and T1's policy read under the lock in TASK-015; the time contract (single database-clock linearization point in T4, conditional grant consumption) and "T4 never expires `UNKNOWN`" in TASK-016 · Date: 2026-12-09
+Status: accepted; T1 implemented in TASK-007a, T3/T4, grants, advisory locks and per-service logins in TASK-008, T2 and approval-aware T3/T4 in TASK-009; reconciliation and the expiry sweeper in TASK-011; revocation CLI, T1 policy lock and pause points in TASK-012; scope revalidation in T4, the policy version lifecycle trigger and T1's policy read under the lock in TASK-015; the time contract (single database-clock linearization point in T4, conditional grant consumption) and "T4 never expires `UNKNOWN`" in TASK-016; the complete audit verifier and the row evidence check, with the equivalences restated as properties of the authorized transactions, in TASK-019 · Date: 2026-12-09
 
 ## Context
 Between deciding, approving and executing an action, state can change: policies are revoked, approvals expire, balances change, responses get lost, processes crash. A single action must never produce an effect with arguments other than those authorised, more than once, or under an authorization that was not valid at its linearization point (see "Time contract").
@@ -77,7 +77,7 @@ Zero rows → `InvariantViolationError`: the whole T4 rolls back (balance update
 - **Advisory locks implemented** in `agentguard.persistence.locks`: `lock_policy_shared` / `lock_policy_exclusive` use `pg_advisory_xact_lock_shared` / `pg_advisory_xact_lock` with the two-int key `(0x41475056, first 32 bits of the policy version UUID)`. Transaction-scoped, so a pooled connection never keeps one. Key collisions between versions only over-serialise. T3 and T4 take the shared lock; the integration tests take the exclusive one to revoke.
 - **T4 lock sequence**: read the grant without a lock (only to learn its tenant and request) → read the request's immutable `policy_version_id` → shared policy lock → `FOR UPDATE` request → (approval, read only, TASK-009) → grant → order; then (since TASK-016) read `clock_timestamp()` once as `authorized_at` and re-read the grant's status and `expires_at` in separate statements, so expiry is judged after every lock is held, against that one instant (see "Time contract").
 - **Executor fails closed** for any request whose effect is not `allow` (since TASK-009: except `require_approval` with a valid approval), and for tools without an executor handler (`FAILED UNSUPPORTED_TOOL`). Since TASK-013 a grant for a read-only tool (`orders.read`) is `FAILED INTEGRITY_ERROR`: read-only tools never get a grant (see "Read-only tools").
-- **Grant status after a non-effect outcome**: `EXPIRED` (expired, revoked, failed, integrity error). `CONSUMED` only together with the effect, so `CONSUMED` ⇔ `SUCCEEDED`.
+- **Grant status after a non-effect outcome**: `EXPIRED` (expired, revoked, failed, integrity error). `CONSUMED` only together with the effect, so on the service's paths `CONSUMED` ⇔ `SUCCEEDED` (checked per request by `verify_request_evidence` and by the SQL oracle O3, TASK-019).
 - **Refusal vs. conclusion**: a grant that is not `ISSUED` (used, expired, unknown) or a request not in `EXECUTING` (e.g. already `UNKNOWN` after a gateway timeout) is refused without any state change (audit `action.execution_refused`), so a late call can never turn `UNKNOWN` into a guess; reconciliation decides it (T-011). Since TASK-016 this holds whether or not the grant has expired: an `ISSUED` grant expired at `authorized_at` on a non-`EXECUTING` request is refused (`GRANT_NOT_USABLE`), unexpired it is refused as before (`REQUEST_NOT_EXECUTING`). Before TASK-016 the expired case concluded `UNKNOWN → EXPIRED` (audit finding B04, see "Time contract").
 - `lock_timeout = 5s` is set on the `gateway_app` and `executor_app` logins by `bootstrap-logins`.
 - Not yet implemented here: reconciler (T-011), revocation CLI (T-012), test pause points (`AGENTGUARD_TEST_HOOKS`).
@@ -96,7 +96,7 @@ Zero rows → `InvariantViolationError`: the whole T4 rolls back (balance update
 An operator-run, idempotent, single-pass job (`python -m agentguard.cli.reconcile run`, decision in `agentguard.domain.reconcile`, database side in `agentguard.persistence.reconcile`). It moves requests that can no longer produce an effect to a final state, with exactly one audit event per change. It **never creates, retries or guesses an effect**: it never calls the executor and never writes `refunds`, `orders`, `policy_versions` or `api_credentials`.
 
 **Why this is safe.**
-- The local effect is transactional. A refund row exists for a request ⇔ T4 committed `SUCCEEDED`, in the same transaction that consumed the grant.
+- The local effect is transactional. On the service's paths a refund row exists for a request ⇔ T4 committed `SUCCEEDED`, in the same transaction that consumed the grant (a property of the authorized transactions, not a database constraint: a refund written outside T4 is what the reconciler reports as an anomaly, see `docs/GUARANTEES.md` G1).
 - T4 applies an effect only for an `EXECUTING` request whose grant is `ISSUED` and unexpired at its single `clock_timestamp()` reading taken under the locks (`authorized_at`), and it never changes a request that is not `EXECUTING`: since TASK-016 not even to expire it (B04). An expired grant on an `EXECUTING` request ends `EXPIRED` without effect.
 - Therefore, under the request row lock:
   - a request in `UNKNOWN`, or in `EXECUTING` with an expired grant, and with no refund row, has had no effect and can never get one;
@@ -247,6 +247,41 @@ T1 adds the call's verified amount and records the sum in `action_requests.cumul
 **Honest 503 (M05).** Every `SQLAlchemyError` that reaches the gateway's global handler answers 503 `DATABASE_UNAVAILABLE` with the fixed detail "The request could not be completed or confirmed. Retry with the same Idempotency-Key to read its outcome; do not create a new request." It no longer claims "Nothing was recorded": a 503 after T1 committed (R or T3 failing, F15) leaves a stored request that a same-key replay returns. In the executor, an `InvariantViolationError` (a conditional update under held locks that did not hit exactly one row, such as the conditional grant consumption; T4 rolled back) is answered with a fixed 503 problem `EXECUTION_NOT_CONFIRMED` ("The execution could not be completed or confirmed."), the exception type logged and nothing else; the gateway, as for any non-200 answer, moves the request to `UNKNOWN`, which the reconciler resolves.
 
 **Client contract** (`agentguard.client.intent`, reference implementation, used by the Phase 4 demo agent): one intent = one Idempotency-Key, generated once and stored with the intent. On 503, any other 5xx, a timeout, a transport error or an unreadable 2xx answer, the client re-sends **the same key and the same body**, up to N attempts with a fixed backoff, then reports `NotConfirmed` (replay later with the same key). It never generates a new key for an existing intent. An answer in `UNKNOWN`, `EXECUTING` or `AUTHORIZED` is `OperatorNeeded`: decided, outcome not known; no further call and never a new key (it could refund twice); an operator reconciles. 409 → `Conflict`; any other 4xx → `Rejected` (nothing to retry). Any other state → `Recorded`. See ARCHITECTURE, "State semantics for clients".
+
+### Audit verifier and evidence check (TASK-019, findings M03/M04)
+**Problem.** The audit (§9.3) built a well-formed chain that `verify_chain` accepted: two `action.requested`, an `action.approval_requested` on an `allow` request, two grant ids, foreign actor ids, a second terminal event. The verifier compared nothing with the approval, grant and refund rows. The documents also read the equivalences of this ADR (refund ⇔ `SUCCEEDED` ⇔ `CONSUMED`, one event per state change) as database invariants. They are not: the executor role may insert a refund for a `DENIED` request, and the gateway role may move a read to `SUCCEEDED` without an event.
+
+**Decision.**
+- `verify_chain(events, current_state, context)` takes the request row's id, agent, tool, version and effect. It checks:
+  - cardinality: one `action.requested`, first, matching the row; at most one approval request, grant and terminal event; nothing after the terminal event but `action.execution_refused`;
+  - presence by path: `action.approval_requested` on the `require_approval` path only, before any reviewer, grant or T4 event; an `action.grant_issued` before every T4 event;
+  - identity links: one request, approval and grant id;
+  - actor ids: an agent is the request's agent; a reviewer is the payload's `reviewer_id`; a service is in the event's `service_actors` (kept in `CATALOGUE` next to each `EventSpec`); an operator matches the revoke CLI's pattern;
+  - payload value shapes.
+- `verify_request_evidence(request, approval, grant, refund, events)` compares the chain with the rows:
+  - the ids;
+  - refund ⇔ `SUCCEEDED` `refund.create`, with the refund's order, amount and currency equal to the arguments;
+  - `CONSUMED` ⇔ `SUCCEEDED` for effectful tools;
+  - `APPROVED` for a `SUCCEEDED` `require_approval`.
+- `trace --request` runs both and exits 3 on any violation. `trace --correlation` lists events and says it does not verify them.
+- Violation codes are fixed; the details never contain values.
+- An independent raw-SQL oracle in the integration invariants (O1–O7) re-checks the cross-table equivalences without importing the verifier or the catalogue.
+
+**Scope.** These are detection, not prevention. The equivalences in this ADR are properties of T1–T4, R, the reconciler and revocation under trusted code. A statement outside them that a role's privileges allow is caught after the fact by the trace and the oracle.
+
+The verifier proves consistency, not authenticity: append-only does not stop a role with `INSERT` from appending a false but consistent chain, and SHA-256 binds data without authenticating its writer.
+
+Encapsulated `SECURITY DEFINER` functions, RLS and a hash chain are deferred, with reasons, in `docs/GUARANTEES.md`.
+
+**Legitimate incomplete chains.** `PENDING_APPROVAL`, `AUTHORIZED`, `EXECUTING` and `UNKNOWN` requests verify with no violations.
+
+**Tests.**
+- Unit:
+  - `tests/unit/test_audit_chain_complete.py`: U1 the §9.3 chain, U2 positive controls, U3 fifteen single defects each with its own code, U4 incomplete chains;
+  - `test_audit_evidence.py` (U5);
+  - `test_audit_actor_ids.py`;
+  - `test_oracle_independence.py`.
+- Integration, owner-run: `tests/integration/test_audit_oracle.py` (I1–I3).
 
 ### Fault injection (TASK-013)
 `docs/FAULT_MATRIX.md` lists F1–F15 (fault, where injected, expected outcome, invariant, test). Faults are injected into the real code path: `Crash` callbacks at pause points (an `SQLAlchemyError`, so every caller takes its real database-error path), test-only httpx transports in front of the real executor app, a failing database login, a test-only audit trigger and a held row lock. A shared invariant check runs after every row.

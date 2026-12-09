@@ -5,19 +5,29 @@
 
 Prints one JSON object per audit event, in id order, on stdout:
 `{"id", "occurred_at", "event_type", "actor_type", "actor_id", "correlation_id",
-"payload"}`. With `--request` a final line follows,
-`{"request_id", "current_state", "violations": [...]}`, from
-`agentguard.domain.audit.verify_chain` over those events and the request's state.
+"payload"}`.
+
+`--request` verifies. A final line follows, `{"request_id", "current_state",
+"violations": [...]}`: the violations of `agentguard.domain.audit.verify_chain` (the
+events against the request row: state, agent, tool, effect) followed by those of
+`verify_request_evidence` (the events against the stored approval, grant and refund
+rows, and the refund against the request's arguments) (TASK-019).
+
+`--correlation` only lists (B02): a correlation id is supplied by the client and may be
+shared by several requests, so its events are not one chain. It prints
+`CORRELATION_NOTICE` on stderr and never a verdict; verify each request with
+`--request`.
 
 Exit codes: 0 no violations (or `--correlation`, which only lists); 3 violations found;
 2 unknown tenant, request or correlation id, or invalid arguments (one fixed message,
 nothing about the request printed, no input echoed); 1 database error.
 
-Read-only: one `REPEATABLE READ, READ ONLY` transaction, so the events and the current
-state come from the same snapshot. The tenant slug is required and every query filters
-by its id, so a trace never mixes tenants. Argument values are not in the trail, so they
-cannot be printed. Connects with AGENTGUARD_ADMIN_DATABASE_URL (runs in the `migrate`
-container), like the other operator CLIs.
+Read-only: one `REPEATABLE READ, READ ONLY` transaction, so the events and the rows come
+from the same snapshot. The tenant slug is required and every query filters by its id,
+so a trace never mixes tenants. The request's arguments are read to compare them with
+the refund row, never printed; violation details hold field names and fixed text only.
+Connects with AGENTGUARD_ADMIN_DATABASE_URL (runs in the `migrate` container), like the
+other operator CLIs.
 """
 
 import argparse
@@ -36,7 +46,16 @@ from agentguard.cli.startup import refuse_unsafe_test_hooks
 from agentguard.config import Settings
 from agentguard.db import build_admin_engine
 from agentguard.domain.actions import ActionState
-from agentguard.domain.audit import AuditRecord, ChainViolation, verify_chain
+from agentguard.domain.audit import (
+    ApprovalSnapshot,
+    AuditRecord,
+    ChainViolation,
+    GrantSnapshot,
+    RefundSnapshot,
+    RequestSnapshot,
+    verify_chain,
+    verify_request_evidence,
+)
 
 EXIT_OK = 0
 EXIT_DATABASE_ERROR = 1
@@ -45,11 +64,29 @@ EXIT_VIOLATIONS = 3
 
 NOT_FOUND_MESSAGE = "error: no such tenant, request or correlation id"
 DATABASE_ERROR_MESSAGE = "error: the database could not complete the trace"
+CORRELATION_NOTICE = (
+    "notice: --correlation lists the tenant's events with this correlation id; "
+    "it does not verify them (verify each request with --request)"
+)
 
 _READ_ONLY = text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
 _TENANT = text("SELECT id FROM tenants WHERE slug = :slug")
-_REQUEST_STATE = text(
-    "SELECT state FROM action_requests WHERE tenant_id = :tenant_id AND id = :request_id"
+_REQUEST = text(
+    "SELECT id, agent_id, tool_id, tool_version, effect, state, args_canonical "
+    "FROM action_requests WHERE tenant_id = :tenant_id AND id = :request_id"
+)
+# At most one row each: UNIQUE (action_request_id) on approvals, execution_grants, refunds.
+_APPROVAL = text(
+    "SELECT id, status FROM approvals "
+    "WHERE tenant_id = :tenant_id AND action_request_id = :request_id"
+)
+_GRANT = text(
+    "SELECT id, status FROM execution_grants "
+    "WHERE tenant_id = :tenant_id AND action_request_id = :request_id"
+)
+_REFUND = text(
+    "SELECT id, order_id, amount_minor, currency FROM refunds "
+    "WHERE tenant_id = :tenant_id AND action_request_id = :request_id"
 )
 # Served by ix_audit_events_tenant_request / ix_audit_events_tenant_correlation (0008).
 # Column lists are written out in each statement (no SQL is assembled from strings).
@@ -116,24 +153,71 @@ def _to_event(row: Row[Any]) -> TracedEvent:
     return TracedEvent(record, row.occurred_at)
 
 
+def _request_rows(
+    connection: Connection, tenant_id: uuid.UUID, request_id: uuid.UUID
+) -> (
+    tuple[RequestSnapshot, ApprovalSnapshot | None, GrantSnapshot | None, RefundSnapshot | None]
+    | None
+):
+    """The request row and its approval, grant and refund rows (None: no such request)."""
+    params = {"tenant_id": tenant_id, "request_id": request_id}
+    row = connection.execute(_REQUEST, params).one_or_none()
+    if row is None:
+        return None
+    request = RequestSnapshot(
+        id=row.id,
+        agent_id=row.agent_id,
+        tool_id=str(row.tool_id),
+        tool_version=int(row.tool_version),
+        effect=str(row.effect),
+        state=ActionState(row.state),
+        args_canonical=str(row.args_canonical),
+    )
+    approval_row = connection.execute(_APPROVAL, params).one_or_none()
+    grant_row = connection.execute(_GRANT, params).one_or_none()
+    refund_row = connection.execute(_REFUND, params).one_or_none()
+    approval = (
+        None
+        if approval_row is None
+        else ApprovalSnapshot(approval_row.id, str(approval_row.status))
+    )
+    grant = None if grant_row is None else GrantSnapshot(grant_row.id, str(grant_row.status))
+    refund = (
+        None
+        if refund_row is None
+        else RefundSnapshot(
+            id=refund_row.id,
+            order_id=refund_row.order_id,
+            amount_minor=int(refund_row.amount_minor),
+            currency=str(refund_row.currency),
+        )
+    )
+    return request, approval, grant, refund
+
+
 def trace_request(connection: Connection, tenant_slug: str, request_id: uuid.UUID) -> Trace | None:
     """The request's events and verdict; None if the tenant or the request (in that
-    tenant) does not exist. The caller owns the (read-only) transaction."""
+    tenant) does not exist. The caller owns the (read-only) transaction.
+
+    The verdict holds `verify_chain`'s violations (events vs the request row) followed by
+    `verify_request_evidence`'s (events vs the approval, grant and refund rows)."""
     tenant_id = connection.execute(_TENANT, {"slug": tenant_slug}).scalar_one_or_none()
     if tenant_id is None:
         return None
-    state = connection.execute(
-        _REQUEST_STATE, {"tenant_id": tenant_id, "request_id": request_id}
-    ).scalar_one_or_none()
-    if state is None:
+    rows = _request_rows(connection, tenant_id, request_id)
+    if rows is None:
         return None
-    rows = connection.execute(
+    request, approval, grant, refund = rows
+    event_rows = connection.execute(
         _EVENTS_BY_REQUEST, {"tenant_id": tenant_id, "request_id": str(request_id)}
     ).all()
-    events = tuple(_to_event(row) for row in rows)
-    current_state = ActionState(state)
-    violations = verify_chain([e.record for e in events], current_state)
-    return Trace(events, RequestVerdict(request_id, current_state, tuple(violations)))
+    events = tuple(_to_event(row) for row in event_rows)
+    records = [e.record for e in events]
+    violations = [
+        *verify_chain(records, request.state, request.chain_context()),
+        *verify_request_evidence(request, approval, grant, refund, records),
+    ]
+    return Trace(events, RequestVerdict(request_id, request.state, tuple(violations)))
 
 
 def trace_correlation(
@@ -196,6 +280,8 @@ def run(engine: Engine, args: argparse.Namespace) -> int:
     if result is None:
         print(NOT_FOUND_MESSAGE, file=sys.stderr)
         return EXIT_NOT_FOUND
+    if result.verdict is None:  # --correlation: stdout stays one JSON event per line
+        print(CORRELATION_NOTICE, file=sys.stderr)
     lines, code = render(result)
     for line in lines:
         print(line)

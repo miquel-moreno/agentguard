@@ -22,7 +22,7 @@ from agentguard.cli import reconcile as cli
 from agentguard.config import Settings
 from agentguard.domain.actions import ActionState
 from agentguard.domain.approvals import ApprovalStatus
-from agentguard.domain.audit import AuditRecord, verify_chain
+from agentguard.domain.audit import AuditRecord, ChainContext, verify_chain
 from agentguard.domain.execution import GrantStatus
 from agentguard.domain.reconcile import (
     DEFAULT_RECONCILE_GRACE_SECONDS,
@@ -220,8 +220,14 @@ def test_final_states_are_never_touched(state: ActionState) -> None:
 CORRELATION = uuid.UUID("00000000-0000-4000-8000-0000000000f1")
 
 
-def _event(n: int, event_type: str, actor: str, **payload: str) -> AuditRecord:
-    actor_type, actor_id = ("agent", "a1") if actor == "agent" else ("service", actor)
+# TASK-019: verify_chain takes the request row and checks actor ids and payload values,
+# so the agent actor id is the agent's UUID, tool_version an int and the reason code a
+# rule reason code.
+CHAIN_AGENT = uuid.UUID("00000000-0000-4000-8000-0000000000d1")
+
+
+def _event(n: int, event_type: str, actor: str, **payload: object) -> AuditRecord:
+    actor_type, actor_id = ("agent", str(CHAIN_AGENT)) if actor == "agent" else ("service", actor)
     body = {"request_id": str(REQUEST), **payload}
     return AuditRecord(n, event_type, actor_type, actor_id, CORRELATION, body)
 
@@ -232,9 +238,9 @@ def _requested(effect: str) -> AuditRecord:
         "action.requested",
         "agent",
         tool_id="refund.create",
-        tool_version="1",
+        tool_version=1,
         effect=effect,
-        reason_code="R",
+        reason_code="RULE_REASON",
     )
 
 
@@ -289,7 +295,9 @@ def test_a_resolution_event_ends_a_valid_chain_in_expired(
     before: list[AuditRecord], decision: Resolve
 ) -> None:
     chain = [*before, _resolution_event(len(before) + 1, decision)]
-    assert verify_chain(chain, ActionState.EXPIRED) == []
+    effect = str(before[0].payload["effect"])
+    context = ChainContext(REQUEST, CHAIN_AGENT, "refund.create", 1, effect)
+    assert verify_chain(chain, ActionState.EXPIRED, context) == []
 
 
 # --- settings -----------------------------------------------------------------------------

@@ -17,7 +17,7 @@ from sqlalchemy.exc import DBAPIError, OperationalError
 from agentguard.cli import revoke as cli
 from agentguard.domain.actions import FINAL_STATES, ActionState
 from agentguard.domain.approvals import ApprovalStatus
-from agentguard.domain.audit import AuditRecord, verify_chain
+from agentguard.domain.audit import AuditRecord, ChainContext, verify_chain
 from agentguard.domain.execution import GrantStatus
 from agentguard.domain.revocation import (
     LockedApproval,
@@ -254,6 +254,11 @@ def test_the_persistence_entry_points_refuse_an_invalid_operator(operator: str) 
 
 
 CORRELATION = uuid.UUID("00000000-0000-4000-8000-0000000000e1")
+# TASK-019: verify_chain takes the request row and checks actor ids and payload values,
+# so the agent actor id is the agent's UUID, grant_id a UUID and the reason code a rule
+# reason code.
+CHAIN_AGENT = uuid.UUID("00000000-0000-4000-8000-0000000000e2")
+CONTEXT = ChainContext(REQUEST, CHAIN_AGENT, "refund.create", 1, "allow")
 
 
 def _event(
@@ -269,17 +274,20 @@ def test_an_operator_revocation_ends_a_valid_chain(scope: str) -> None:
         _event(
             1,
             "action.requested",
-            ("agent", "a"),
+            ("agent", str(CHAIN_AGENT)),
             {
                 "request_id": rid,
                 "tool_id": "refund.create",
                 "tool_version": 1,
                 "effect": "allow",
-                "reason_code": "R",
+                "reason_code": "RULE_REASON",
             },
         ),
         _event(
-            2, "action.grant_issued", ("service", "gateway"), {"request_id": rid, "grant_id": "g"}
+            2,
+            "action.grant_issued",
+            ("service", "gateway"),
+            {"request_id": rid, "grant_id": str(GRANT)},
         ),
         _event(
             3,
@@ -288,7 +296,7 @@ def test_an_operator_revocation_ends_a_valid_chain(scope: str) -> None:
             {"request_id": rid, "reason_code": "SECURITY_INCIDENT", "revocation": scope},
         ),
     ]
-    assert verify_chain(events, S.REVOKED) == []
+    assert verify_chain(events, S.REVOKED, CONTEXT) == []
 
 
 def test_a_policy_revoked_event_is_not_part_of_a_request_chain() -> None:
@@ -297,13 +305,13 @@ def test_a_policy_revoked_event_is_not_part_of_a_request_chain() -> None:
         _event(
             1,
             "action.requested",
-            ("agent", "a"),
+            ("agent", str(CHAIN_AGENT)),
             {
                 "request_id": rid,
                 "tool_id": "refund.create",
                 "tool_version": 1,
                 "effect": "allow",
-                "reason_code": "R",
+                "reason_code": "RULE_REASON",
             },
         ),
         _event(
@@ -313,7 +321,7 @@ def test_a_policy_revoked_event_is_not_part_of_a_request_chain() -> None:
             {"request_id": rid, "policy_version_id": "v", "reason_code": "X"},
         ),
     ]
-    kinds = {v.kind.value for v in verify_chain(events, S.AUTHORIZED)}
+    kinds = {v.kind.value for v in verify_chain(events, S.AUTHORIZED, CONTEXT)}
     assert "UNKNOWN_EVENT_TYPE" in kinds
 
 

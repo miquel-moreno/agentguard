@@ -617,7 +617,19 @@ def test_a_stray_executed_event_on_a_denied_request_is_reported(
     verdict = lines[-1]
     assert verdict["current_state"] == "DENIED"
     kinds = {v["kind"] for v in verdict["violations"]}
-    assert kinds == {ViolationKind.ILLEGAL_TRANSITION, ViolationKind.FINAL_STATE_MISMATCH}
+    # TASK-019 (approved extension of this exact set): the stray event also has no
+    # earlier grant_issued, follows the terminal action.requested(deny) and is a second
+    # event into a final state (verify_chain); its grant_id and refund_id name no stored
+    # row (verify_request_evidence).
+    assert kinds == {
+        ViolationKind.ILLEGAL_TRANSITION,
+        ViolationKind.FINAL_STATE_MISMATCH,
+        ViolationKind.MISSING_GRANT_ISSUED,
+        ViolationKind.EVENT_AFTER_TERMINAL,
+        ViolationKind.DUPLICATE_TERMINAL_EVENT,
+        ViolationKind.GRANT_ROW_MISMATCH,
+        ViolationKind.REFUND_ROW_MISMATCH,
+    }
     [illegal] = [v for v in verdict["violations"] if v["kind"] == "ILLEGAL_TRANSITION"]
     assert illegal["event_id"] == lines[-2]["id"]
     assert illegal["detail"] == "action.executed: DENIED -> SUCCEEDED"
