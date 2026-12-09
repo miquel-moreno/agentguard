@@ -233,8 +233,10 @@ _SPECS = (
     ),
     # T4 conclusions without an effect that are not expiry, revocation or integrity:
     # UNSUPPORTED_TOOL, ORDER_NOT_FOUND, CURRENCY_MISMATCH, CUMULATIVE_LIMIT_EXCEEDED
-    # (TASK-017; the payload carries the reason code only, never an amount) and
-    # INSUFFICIENT_REFUNDABLE_BALANCE.
+    # (TASK-017; the payload carries the reason code only, never an amount),
+    # INSUFFICIENT_REFUNDABLE_BALANCE and POLICY_STRICTER_AT_EXECUTION (TASK-022: the
+    # re-evaluated policy is stricter than the obtained effect; legitimate after
+    # `action.grant_issued` on an `allow` request or after `action.approved`).
     EventSpec(
         EventType.FAILED,
         _SERVICE,

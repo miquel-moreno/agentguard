@@ -15,6 +15,7 @@ import pytest
 
 from agentguard.domain.actions import ActionState, args_fingerprint
 from agentguard.domain.approvals import ApprovalStatus
+from agentguard.domain.canonical import canonical_text, sha256_hex
 from agentguard.domain.execution import (
     ApplyRefund,
     Conclude,
@@ -22,12 +23,14 @@ from agentguard.domain.execution import (
     LockedApproval,
     LockedGrant,
     LockedOrder,
+    LockedPolicy,
     LockedRequest,
     ReasonCode,
     Refuse,
     decide_execution,
     verified_call,
 )
+from agentguard.seed import DEMO_POLICY_DOCUMENT
 
 TENANT = uuid.UUID("00000000-0000-4000-8000-00000000000a")
 AGENT = uuid.UUID("00000000-0000-4000-8000-00000000000b")
@@ -55,6 +58,13 @@ def _fingerprint(args_text: str = ARGS_TEXT, **overrides: Any) -> str:
 
 
 FINGERPRINT = _fingerprint()
+# TASK-022: the policy version the request was decided under, as T4 reads it under its
+# lock: the demo policy (1000 is in its allow band, so the re-evaluation never fails the
+# fixtures below; it is exercised in tests/unit/test_policy_reevaluation.py).
+POLICY_SHA256 = sha256_hex(DEMO_POLICY_DOCUMENT)
+POLICY_ROW = LockedPolicy(
+    id=POLICY, document_text=canonical_text(DEMO_POLICY_DOCUMENT), sha256=POLICY_SHA256
+)
 # T4's single clock reading after the locks (TASK-016); "expired" below means a deadline
 # equal to it (strict comparison), the setup that replaced `unexpired=False`.
 AUTHORIZED_AT = datetime.datetime(2026, 12, 8, 12, 0, tzinfo=datetime.UTC)
@@ -74,6 +84,7 @@ REQUEST_ROW = LockedRequest(
     # TASK-017: the first refund on its order (nothing refunded or in flight before it);
     # with `cumulative_before_minor=0` below, the cumulative re-check passes.
     cumulative_minor=1000,
+    policy_sha256=POLICY_SHA256,
 )
 GRANT_ROW = LockedGrant(
     id=GRANT,
@@ -104,6 +115,7 @@ def _decide(
         authorized_at=AUTHORIZED_AT,
         # TASK-017: the cumulative re-check is exercised in tests/unit/test_cumulative_limit.py.
         cumulative_before_minor=0,
+        policy=POLICY_ROW,  # TASK-022: tests/unit/test_policy_reevaluation.py
     )
 
 

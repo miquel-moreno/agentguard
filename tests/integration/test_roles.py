@@ -79,6 +79,8 @@ _EXPECTED_TABLE_GRANTS = (
         ("execution_grants", POLICY_ADMIN, "SELECT"),
         # T4 scope re-check (0011, TASK-015): the query of the T1 facts reads the scopes.
         ("agent_subject_scopes", EXECUTOR, "SELECT"),
+        # The reservation order (0014, TASK-022): T1's insert draws the default.
+        ("action_requests_reservation_seq", GATEWAY, "USAGE"),
     }
     | {("audit_events_id_seq", role, "USAGE") for role in APP_ROLES}
 )

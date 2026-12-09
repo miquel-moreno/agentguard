@@ -47,6 +47,7 @@ from tests.unit.test_execution_logic import (
     GRANT_ROW,
     ORDER,
     ORDER_ROW,
+    POLICY_ROW,
     REQUEST_ROW,
 )
 
@@ -221,7 +222,12 @@ def _t4(*, before: int | None, recorded: int | None = 1000, **overrides: Any) ->
         "subject_in_scope": True,
     }
     values.update(overrides)
-    return decide_execution(**values, authorized_at=AUTHORIZED_AT, cumulative_before_minor=before)
+    return decide_execution(
+        **values,
+        authorized_at=AUTHORIZED_AT,
+        cumulative_before_minor=before,
+        policy=POLICY_ROW,  # TASK-022: the demo policy, re-evaluated in the allow band
+    )
 
 
 def test_u3_reason_code_value() -> None:

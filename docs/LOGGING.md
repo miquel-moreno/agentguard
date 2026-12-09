@@ -63,6 +63,17 @@ The same values are record attributes (`http_method`, `route`, `status_code`,
   text are rejected by an AST test over `src/agentguard` (`tests/unit/test_log_hygiene.py`);
 - argument values, API keys, key secrets or hashes, tokens, passwords, read results.
 
+## Scope: the two applications, not the database server
+
+Everything in this document is about the gateway's and the executor's own logs (gate
+C5). PostgreSQL server logs are outside the C5 scope: the server may log failing
+statements and `DETAIL: Failing row contains (...)` with row values, and nothing here
+redacts them. They are not exported: CI collects the logs of the application services
+by name and never `db` (`docs/CI.md`, second external review R05, TASK-022). A
+non-synthetic deployment needs its own PostgreSQL logging policy (which messages,
+details, statements and parameters are logged; retention; redaction), tested with
+synthetic markers, before real data reaches it. Do not enable verbose SQL logging.
+
 ## Errors
 
 - An exception nothing handles is caught by the outermost layer: one ERROR line
@@ -114,4 +125,5 @@ Audit payloads are checked by value as well as by key name:
 value to have its catalogued shape (UUID ids, known reason codes, registered tool,
 `int` version, known effect, aware timestamp, fixed credential and revocation
 vocabularies). The owner-run integration invariants run it over every stored row.
-`verify_chain` does not call it yet (gate C6).
+`verify_chain` applies it to every event of the chain it verifies (gate C6, TASK-019):
+a value outside its shape is a chain violation.

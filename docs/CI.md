@@ -59,7 +59,7 @@ gitleaks runs with `--redact`.
 | | `integration.log` | complete pytest output (one line per test with `-rA`, the summary line with the counts) |
 | | `integration-junit.xml` | per-test results and counts |
 | | `stress.json` | seed, iterations (requested, completed), operations per kind, outcome per kind (`completed`, `lock_timeout`, `deadlock`), SQLSTATEs seen with counts, final request states, duration, `passed` |
-| | `services.log` | the Compose services' logs (db, migrate; sanitized, docs/LOGGING.md) |
+| | `services.log` | the application services' logs, named explicitly (`migrate`, `executor`, `app`, `tests`; sanitized, docs/LOGGING.md). Never `db`: PostgreSQL server logs are outside the C5 scope and are not exported (TASK-022, second external review R05) |
 | | `exit-codes.txt` | `integration exit=…` |
 | `smoke-<sha>` | `versions.txt` | commit, OS, Python 3, Docker, Compose |
 | | `smoke.jsonl` | one JSON line per step: `step`, `result`, `status` or `exit_code`, `state`, `duration_ms`, `reason`; then `summary` |
@@ -90,6 +90,13 @@ gitleaks runs with `--redact`.
   secret is rotated and the history question decided explicitly; a fake test value is
   documented. The allowlist is never widened to make CI green
   (`tests/unit/test_gitleaks_config.py` fails if it is).
+
+## Database server logs
+
+PostgreSQL server logs are outside the C5 scope and are not exported: the integration
+job collects `services.log` from the application services by name, never from `db`
+(second external review R05, TASK-022). A non-synthetic deployment needs its own server
+logging policy (docs/LOGGING.md, "Scope").
 
 ## What CI does not cover
 

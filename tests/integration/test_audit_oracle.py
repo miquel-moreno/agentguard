@@ -171,6 +171,51 @@ def test_i1_the_oracle_and_the_trace_detect_each_planted_inconsistency(
     assert_global_invariants(module_engine, tenant.slug, tenant.tenant_id)
 
 
+# --- I4 (TASK-022): O8, a stricter re-evaluation never has an effect --------------------
+
+
+def test_i4_the_oracle_reports_a_stricter_failure_on_a_request_with_an_effect(
+    module_engine: Engine, gateway_engine: Engine, executor_engine: Engine, tenant: Tenant
+) -> None:
+    done = succeeded(gateway_engine, executor_engine, tenant)
+    assert_global_invariants(module_engine, tenant.slug, tenant.tenant_id)  # positive control
+
+    with module_engine.connect() as connection:
+        transaction = connection.begin()
+        try:
+            # An `action.failed POLICY_STRICTER_AT_EXECUTION` on a SUCCEEDED request with
+            # its refund and CONSUMED grant (an INSERT: append-only allows it).
+            grant_id = connection.execute(
+                text("SELECT id FROM execution_grants WHERE action_request_id = :r"),
+                {"r": done.id},
+            ).scalar_one()
+            connection.execute(
+                text(
+                    "INSERT INTO audit_events "
+                    "(tenant_id, actor_type, actor_id, event_type, correlation_id, payload) "
+                    "VALUES (:t, 'service', 'executor', 'action.failed', :c, "
+                    "CAST(:payload AS jsonb))"
+                ),
+                {
+                    "t": tenant.tenant_id,
+                    "c": done.correlation_id,
+                    "payload": json.dumps(
+                        {
+                            "request_id": str(done.id),
+                            "grant_id": str(grant_id),
+                            "reason_code": "POLICY_STRICTER_AT_EXECUTION",
+                        }
+                    ),
+                },
+            )
+            findings = oracle_violations(connection, tenant.tenant_id)
+            assert _hits(findings, "O8") == {done.id}
+        finally:
+            transaction.rollback()
+
+    assert_global_invariants(module_engine, tenant.slug, tenant.tenant_id)
+
+
 # --- I2: the M04 limit, gateway ---------------------------------------------------------
 
 

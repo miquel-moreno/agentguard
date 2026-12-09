@@ -153,6 +153,27 @@ def test_integration_records_the_postgres_digest() -> None:
     assert "versions.txt" in runs
 
 
+def test_integration_never_exports_the_database_server_logs() -> None:
+    # TASK-022 (second external review R05): the services are named, `db` is not one.
+    runs = _runs("integration").splitlines()
+    logs = [line for line in runs if "compose" in line and " logs" in line]
+    assert len(logs) == 1
+    command = logs[0].split("logs", 1)[1].split(">", 1)[0].replace("\\", " ").split()
+    assert command[0] == "--no-color"
+    services = command[1:]
+    assert services and "db" not in services
+    assert set(services) <= {"migrate", "executor", "app", "tests"}
+    assert "services.log" in _runs("integration")
+
+
+def test_the_tests_image_versions_capture_stdout_only() -> None:
+    # TASK-022: Compose writes progress to stderr; the recorded value is the version only.
+    runs = _runs("integration")
+    for key in ("tests_image_python=", "tests_image_uv="):
+        [line] = [line for line in runs.splitlines() if key in line]
+        assert "2>/dev/null" in line and "2>&1" not in line, key
+
+
 def test_integration_uploads_and_tears_down_always() -> None:
     [upload] = _uses("integration", "actions/upload-artifact")
     assert upload["if"] == "always()"

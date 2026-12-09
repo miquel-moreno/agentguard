@@ -30,6 +30,7 @@ from agentguard.client.intent import (
     Rejected,
     new_intent_key,
 )
+from agentguard.domain.actions import PUBLIC_STATES, ActionState
 from agentguard.domain.canonical import JsonValue
 
 API_KEY = SecretStr("ag_test_" + "k" * 40)
@@ -246,6 +247,50 @@ def test_a_malformed_success_body_is_retried_with_the_same_key() -> None:
     result = _client(script, []).submit(KEY, BODY)
     assert isinstance(result, Recorded) and result.attempts == 2
     assert script.keys == [KEY, KEY]
+
+
+# --- TASK-022 (second external review R02): every 2xx is validated --------------------------
+
+
+def test_the_answer_states_are_the_apis_public_states() -> None:
+    # Taken from the API's enum and state machine, not copied: every state except RECEIVED.
+    assert {s.value for s in ActionState} - {"RECEIVED"} == intent.ANSWER_STATES
+    assert intent.OPERATOR_STATES <= intent.ANSWER_STATES
+    assert {s.value for s in PUBLIC_STATES} == intent.ANSWER_STATES
+
+
+@pytest.mark.parametrize("state", sorted({s.value for s in ActionState} - {"RECEIVED"}))
+def test_every_public_state_is_accepted(state: str) -> None:
+    script = Script(_json(201, _action(state)))
+    result = _client(script, []).submit(KEY, BODY)
+    assert isinstance(result, Recorded | OperatorNeeded)
+    assert len(script.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"[" * 100_000 + b"]" * 100_000,  # deeper than the JSON parser recurses
+        b"\xff\xfe",  # not UTF-8
+        b'"a string"',
+        b"null",
+        b'{"id": "' + REQUEST_ID.encode() + b'"}',  # no state
+        b'{"state": "SUCCEEDED"}',  # no id
+        b'{"id": "' + REQUEST_ID.encode() + b'", "state": 7}',
+        b'{"id": "' + REQUEST_ID.encode() + b'", "state": "succeeded"}',  # exact names only
+    ],
+)
+def test_any_malformed_2xx_is_retried_with_the_same_key_then_not_confirmed(content: bytes) -> None:
+    script = Script(httpx.Response(200, content=content))
+    result = _client(script, []).submit(KEY, BODY)
+    assert result == NotConfirmed(attempts=3, cause="INVALID_RESPONSE")
+    assert script.keys == [KEY] * 3
+    assert len(set(script.bodies)) == 1
+
+
+def test_a_deeply_nested_problem_body_is_still_a_plain_rejection() -> None:
+    script = Script(httpx.Response(422, content=b"[" * 100_000 + b"]" * 100_000))
+    assert _client(script, []).submit(KEY, BODY) == Rejected(http_status=422, code=None)
 
 
 def test_the_request_carries_the_key_and_the_api_key_only() -> None:

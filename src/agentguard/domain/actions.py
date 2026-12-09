@@ -51,7 +51,9 @@ TRANSITIONS: Mapping[ActionState, frozenset[ActionState]] = MappingProxyType(
         # SUCCEEDED: only a read-only tool's request served by the gateway (transaction R,
         # TASK-013), and only without a grant; the 0010 trigger enforces both conditions.
         _S.AUTHORIZED: frozenset({_S.EXECUTING, _S.EXPIRED, _S.REVOKED, _S.SUCCEEDED}),
-        # EXPIRED: the execution grant expired before the executor transaction committed.
+        # EXPIRED: the execution grant (or the approval) had expired at the authorization
+        # instant, T4's single database clock reading after every lock is held
+        # (`authorized_at`, PO decision C2 = A); not judged at commit time.
         _S.EXECUTING: frozenset({_S.SUCCEEDED, _S.FAILED, _S.EXPIRED, _S.REVOKED, _S.UNKNOWN}),
         _S.UNKNOWN: frozenset({_S.SUCCEEDED, _S.FAILED, _S.EXPIRED}),  # reconciliation only
     }
@@ -70,6 +72,15 @@ INITIAL_STATE: Mapping[Effect, ActionState] = MappingProxyType(
         "require_approval": _S.PENDING_APPROVAL,
         "allow": _S.AUTHORIZED,
     }
+)
+
+
+# The states a stored request can be in, hence exactly the states the API reports
+# (`action_body` serializes the stored `ActionState`): every decision's initial state
+# and every transition target. RECEIVED is internal: it is never stored or reported.
+# The reference client accepts nothing else (TASK-022, second external review R02).
+PUBLIC_STATES: frozenset[ActionState] = frozenset(INITIAL_STATE.values()) | frozenset(
+    target for targets in TRANSITIONS.values() for target in targets
 )
 
 

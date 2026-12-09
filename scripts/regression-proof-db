@@ -1,0 +1,284 @@
+#!/usr/bin/env bash
+# Database regression proof (TASK-022, second external review R01): every test in a
+# database regression file FAILS (a `FAILED` line, never `ERROR`) on an old commit and
+# PASSES on HEAD, each run in its own throwaway Compose project against PostgreSQL.
+#
+#   bash scripts/regression-proof-db --docker "sudo docker" \
+#       [--old 071c378] [--file tests/regressions_db/test_r01_reservation_cancel.py]
+#
+# (Scripts are committed without the executable bit, like scripts/gen-demo-secrets.)
+#
+# OWNER-RUN ONLY, on the host, from a clean checkout of the commit under proof (agents
+# never run it: it creates git worktrees and runs Docker). It:
+#   1. checks the preconditions: a git checkout, a clean tree (untracked files included),
+#      the old commit exists, the file (and its package's __init__.py) committed at HEAD;
+#   2. adds two temporary detached worktrees under $(mktemp -d): the old commit, with ONLY
+#      the regression file and its __init__.py copied in, and HEAD (so a `.env` or any
+#      other uncommitted file of the checkout is never seen by Compose);
+#   3. in each, with its own project name (agentguard-proof-old, agentguard-proof-head;
+#      never the `agentguard` project or its volumes):
+#        <docker> compose -p <project> --profile test build migrate tests
+#        <docker> compose -p <project> --profile test run --rm -T \
+#            -e "PYTEST_ADDOPTS=-rA -p no:cacheprovider" \
+#            tests pytest -p no:cacheprovider -m integration <file>
+#        <docker> compose -p <project> --profile test down -v --remove-orphans
+#      (`migrate` is built too: `tests` depends on it, and building it here keeps the
+#      run from building it implicitly);
+#   4. prints one line per test, `<test>  FAIL@<old>  PASS@HEAD`, then the exit codes,
+#      then both complete pytest outputs;
+#   5. a trap tears down both projects (`down -v`), removes both worktrees, prunes and
+#      deletes the temporary directory, also on error or Ctrl-C.
+# Exit 0 only if every test FAILED on the old commit and PASSED on HEAD; 1 otherwise
+# (an ERROR, a test not run, a build failure, a pass on the old commit, a failure on
+# HEAD); 2 on a bad argument or if a precondition does not hold.
+#
+# Compose runs with the repository's development defaults only: an empty --env-file, the
+# interpolated variables unset, `-f compose.yaml` only (never `.env`, `.env.demo` or the
+# demo overlay). Nothing here prints an environment or a secret.
+
+set -euo pipefail
+
+DEFAULT_OLD="071c378"
+DEFAULT_FILE="tests/regressions_db/test_r01_reservation_cancel.py"
+# The variables compose.yaml interpolates; unset so that its dev defaults apply.
+COMPOSE_VARIABLES=(
+  POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB
+  AGENTGUARD_GATEWAY_DB_PASSWORD AGENTGUARD_EXECUTOR_DB_PASSWORD AGENTGUARD_EXECUTOR_TOKEN
+)
+
+OLD_COMMIT="$DEFAULT_OLD"
+TEST_FILE="$DEFAULT_FILE"
+DOCKER=""
+DOCKER_CMD=()
+
+usage() {
+  echo "usage: bash scripts/regression-proof-db --docker \"sudo docker\" [--old <commit>] [--file <tests/…/test_*.py>]" >&2
+}
+
+parse_args() {
+  # Sets OLD_COMMIT, TEST_FILE, DOCKER and DOCKER_CMD; returns 2 on a bad argument.
+  OLD_COMMIT="$DEFAULT_OLD"
+  TEST_FILE="$DEFAULT_FILE"
+  DOCKER=""
+  DOCKER_CMD=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --docker | --old | --file)
+        if [[ $# -lt 2 ]]; then
+          echo "regression-proof-db: $1 needs a value" >&2
+          usage
+          return 2
+        fi
+        case "$1" in
+          --docker) DOCKER="$2" ;;
+          --old) OLD_COMMIT="$2" ;;
+          --file) TEST_FILE="$2" ;;
+        esac
+        shift 2
+        ;;
+      *)
+        echo "regression-proof-db: unknown argument" >&2
+        usage
+        return 2
+        ;;
+    esac
+  done
+  # A command of plain words (`docker`, `sudo docker`, a path): no shell syntax.
+  if [[ -z "$DOCKER" || ! "$DOCKER" =~ ^[A-Za-z0-9_./][A-Za-z0-9_./\ -]*$ ]]; then
+    echo "regression-proof-db: --docker is required, e.g. --docker \"sudo docker\"" >&2
+    return 2
+  fi
+  read -r -a DOCKER_CMD <<<"$DOCKER"
+  if [[ ${#DOCKER_CMD[@]} -eq 0 ]]; then
+    echo "regression-proof-db: --docker is empty" >&2
+    return 2
+  fi
+  if [[ ! "$OLD_COMMIT" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+    echo "regression-proof-db: --old must be a commit name" >&2
+    return 2
+  fi
+  if [[ ! "$TEST_FILE" =~ ^tests/[A-Za-z0-9_./-]+\.py$ || "$TEST_FILE" == *..* ]]; then
+    echo "regression-proof-db: --file must be a relative path tests/…/*.py" >&2
+    return 2
+  fi
+  return 0
+}
+
+outcome() {
+  # $1 pytest output with -rA, $2 test id; prints PASS, FAIL, ERROR or NOT_RUN. An
+  # ERROR line (setup, teardown or collection) wins over a PASSED or FAILED one.
+  awk -v id="$2" '
+    ($1 == "PASSED" && $2 == id) { passed = 1 }
+    ($1 == "FAILED" && $2 == id) { failed = 1 }
+    ($1 == "ERROR" && $2 == id) { errored = 1 }
+    END {
+      if (errored) print "ERROR"
+      else if (failed) print "FAIL"
+      else if (passed) print "PASS"
+      else print "NOT_RUN"
+    }
+  ' "$1"
+}
+
+test_ids() {
+  # The ids in the -rA summary lines of every given output, in first-seen order.
+  awk '
+    ($1 == "PASSED" || $1 == "FAILED" || $1 == "ERROR") && $2 ~ /^tests\// {
+      if (!($2 in seen)) { seen[$2] = 1; print $2 }
+    }
+  ' "$@"
+}
+
+summarize() {
+  # $1 old output, $2 HEAD output, $3 old label, $4 old exit code, $5 HEAD exit code.
+  # Prints the per-test lines and the exit codes; returns 0 iff the proof holds.
+  local old_report="$1" head_report="$2" label="$3" old_status="$4" head_status="$5"
+  local ok=1 id before after count=0
+  local -a ids=()
+  mapfile -t ids < <(test_ids "$head_report" "$old_report")
+  if [[ ${#ids[@]} -eq 0 ]]; then
+    echo "regression-proof-db: no test result in either output"
+    ok=0
+  fi
+  for id in "${ids[@]}"; do
+    before="$(outcome "$old_report" "$id")"
+    after="$(outcome "$head_report" "$id")"
+    echo "${id##*::}  ${before}@${label}  ${after}@HEAD"
+    count=$((count + 1))
+    if [[ "$before" != "FAIL" || "$after" != "PASS" ]]; then
+      ok=0
+    fi
+  done
+  echo "regression-proof-db: pytest exit ${old_status}@${label} ${head_status}@HEAD"
+  if [[ "$old_status" != "1" || "$head_status" != "0" ]]; then
+    ok=0
+  fi
+  if [[ "$ok" -eq 1 ]]; then
+    echo "regression-proof-db: PASS (${count} tests fail on ${label} and pass on HEAD)"
+    return 0
+  fi
+  echo "regression-proof-db: FAIL"
+  return 1
+}
+
+compose_in() {
+  # $1 worktree, $2 project, then the compose arguments.
+  local dir="$1" project="$2"
+  shift 2
+  local -a unset_args=()
+  local name
+  for name in "${COMPOSE_VARIABLES[@]}"; do
+    unset_args+=(-u "$name")
+  done
+  (cd "$dir" && env "${unset_args[@]}" "${DOCKER_CMD[@]}" compose \
+    --env-file "$EMPTY_ENV" -f compose.yaml -p "$project" --profile test "$@")
+}
+
+run_side() {
+  # $1 worktree, $2 project, $3 report; prints pytest's exit code (99: build failed).
+  local dir="$1" project="$2" report="$3" status=0
+  if ! compose_in "$dir" "$project" build migrate tests >"${report}.build" 2>&1; then
+    {
+      echo "build failed for ${project}:"
+      cat "${report}.build"
+    } >"$report"
+    echo 99
+    return 0
+  fi
+  compose_in "$dir" "$project" run --rm -T \
+    -e "PYTEST_ADDOPTS=-rA -p no:cacheprovider" \
+    tests pytest -p no:cacheprovider -m integration "$TEST_FILE" >"$report" 2>&1 || status=$?
+  compose_in "$dir" "$project" down -v --remove-orphans >/dev/null 2>&1 || true
+  echo "$status"
+}
+
+main() {
+  local status=0
+  parse_args "$@" || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    exit "$status"
+  fi
+
+  local repo_root
+  if ! repo_root="$(git rev-parse --show-toplevel 2>/dev/null)"; then
+    echo "regression-proof-db: not inside a git checkout" >&2
+    exit 2
+  fi
+  cd "$repo_root"
+  if [[ -n "$(git status --porcelain --untracked-files=normal)" ]]; then
+    echo "regression-proof-db: uncommitted changes or untracked files; commit or remove them first so HEAD is the proven commit" >&2
+    exit 2
+  fi
+  local old_sha head_sha package_init
+  if ! old_sha="$(git rev-parse --verify --quiet "${OLD_COMMIT}^{commit}")"; then
+    echo "regression-proof-db: commit ${OLD_COMMIT} not found" >&2
+    exit 2
+  fi
+  head_sha="$(git rev-parse HEAD)"
+  package_init="$(dirname "$TEST_FILE")/__init__.py"
+  if ! git cat-file -e "HEAD:${TEST_FILE}" 2>/dev/null; then
+    echo "regression-proof-db: ${TEST_FILE} is not committed at HEAD" >&2
+    exit 2
+  fi
+  if ! git cat-file -e "HEAD:${package_init}" 2>/dev/null; then
+    echo "regression-proof-db: ${package_init} is not committed at HEAD" >&2
+    exit 2
+  fi
+
+  WORKDIR="$(mktemp -d)"
+  REPO_ROOT="$repo_root"
+  OLD_TREE="${WORKDIR}/old"
+  HEAD_TREE="${WORKDIR}/head"
+  EMPTY_ENV="${WORKDIR}/empty.env"
+  : >"$EMPTY_ENV"
+  trap cleanup EXIT
+  trap 'exit 130' INT TERM
+
+  git worktree add --detach --quiet "$OLD_TREE" "$old_sha"
+  git worktree add --detach --quiet "$HEAD_TREE" "$head_sha"
+  mkdir -p "${OLD_TREE}/$(dirname "$TEST_FILE")"
+  cp "$TEST_FILE" "${OLD_TREE}/${TEST_FILE}"
+  cp "$package_init" "${OLD_TREE}/${package_init}"
+
+  local old_report="${WORKDIR}/old.txt" head_report="${WORKDIR}/head.txt"
+  local old_status head_status result=0
+  old_status="$(run_side "$OLD_TREE" agentguard-proof-old "$old_report")"
+  head_status="$(run_side "$HEAD_TREE" agentguard-proof-head "$head_report")"
+
+  echo "regression-proof-db: old=${OLD_COMMIT} (${old_sha}) head=${head_sha} file=${TEST_FILE}"
+  summarize "$old_report" "$head_report" "$OLD_COMMIT" "$old_status" "$head_status" || result=$?
+  echo
+  echo "----- pytest @${OLD_COMMIT} -----"
+  cat "$old_report"
+  echo "----- pytest @HEAD -----"
+  cat "$head_report"
+  exit "$result"
+}
+
+cleanup() {
+  local tree project pair
+  for pair in "${OLD_TREE:-}:agentguard-proof-old" "${HEAD_TREE:-}:agentguard-proof-head"; do
+    tree="${pair%%:*}"
+    project="${pair##*:}"
+    if [[ -n "$tree" && -f "${tree}/compose.yaml" ]]; then
+      compose_in "$tree" "$project" down -v --remove-orphans >/dev/null 2>&1 || true
+    fi
+  done
+  for tree in "${OLD_TREE:-}" "${HEAD_TREE:-}"; do
+    if [[ -n "$tree" ]]; then
+      git -C "$REPO_ROOT" worktree remove --force "$tree" >/dev/null 2>&1 || true
+    fi
+  done
+  if [[ -n "${REPO_ROOT:-}" ]]; then
+    git -C "$REPO_ROOT" worktree prune >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${WORKDIR:-}" ]]; then
+    rm -rf "$WORKDIR"
+  fi
+}
+
+# Sourcing the file (the unit tests) defines the functions only: `return` succeeds only
+# in a sourced file.
+if ! (return 0 2>/dev/null); then
+  main "$@"
+fi

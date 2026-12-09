@@ -126,8 +126,9 @@ jobs:
             echo "postgres_image=${image}"
             echo "postgres_repo_digests=$(docker image inspect --format '{{json .RepoDigests}}' "${image}")"
             echo "postgres_image_id=$(docker image inspect --format '{{.Id}}' "${image}")"
-            echo "tests_image_python=$(docker compose --profile test run --rm --no-deps -T tests python --version 2>&1)"
-            echo "tests_image_uv=$(docker compose --profile test run --rm --no-deps -T tests uv --version 2>&1)"
+            # stderr (Compose's own progress lines) is dropped: the value is the version only.
+            echo "tests_image_python=$(docker compose --profile test run --rm --no-deps -T tests python --version 2>/dev/null)"
+            echo "tests_image_uv=$(docker compose --profile test run --rm --no-deps -T tests uv --version 2>/dev/null)"
           } | tee artifacts/versions.txt
 
       - name: Integration suite (owner procedure, step 2)
@@ -148,7 +149,11 @@ jobs:
         if: always()
         run: |
           cp -r evidence/. artifacts/ 2>/dev/null || true
-          docker compose --profile test logs --no-color > artifacts/services.log 2>&1 || true
+          # The application services only, named: never `db`. PostgreSQL server logs are
+          # outside the C5 log-hygiene scope (they can carry failing rows and statements)
+          # and are not exported (second external review R05; docs/LOGGING.md).
+          docker compose --profile test logs --no-color migrate executor app tests \
+            > artifacts/services.log 2>&1 || true
 
       - name: Upload artifacts
         if: always()

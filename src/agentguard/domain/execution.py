@@ -40,8 +40,28 @@ the first failure wins:
    (`cumulative_before_minor`, see `persistence.cumulative`), plus this request's
    verified amount, must not exceed the `cumulative_minor` T1 recorded and decided on.
    Greater, a recorded NULL (a pre-0012 `refund.create` row) or a current value that
-   could not be computed: `FAILED CUMULATIVE_LIMIT_EXCEEDED`, no effect;
-9. the refundable balance suffices (else `FAILED INSUFFICIENT_REFUNDABLE_BALANCE`).
+   could not be computed: `FAILED CUMULATIVE_LIMIT_EXCEEDED`, no effect. Kept as a
+   defence in depth before 10;
+9. the refundable balance suffices (else `FAILED INSUFFICIENT_REFUNDABLE_BALANCE`);
+10. the policy is re-evaluated (TASK-022, second external review R01, decision C4
+    refined): the immutable version the request was decided under, read under its
+    shared lock and verified against the hash T1 recorded, is evaluated at the
+    **contractual cumulative** (the amount before this request in reservation order,
+    `reservation_seq`, plus its own amount: exactly the value checked in 8). If that
+    outcome is stricter than the one the request obtained (allow < require_approval <
+    deny: `deny` after `allow` or an approved `require_approval`, or `require_approval`
+    after `allow`), `FAILED POLICY_STRICTER_AT_EXECUTION`, no effect. The same or a less
+    strict outcome never relaxes anything: the request continues under the effect it
+    obtained. A missing row, a hash mismatch, an unparsable or invalid document or an
+    evaluation error: `FAILED INTEGRITY_ERROR` (fail closed). See
+    `reevaluate_for_execution`.
+
+Why 10 exists: the policy model accepts thresholds in any direction, so a policy need
+not be monotone in the amount (e.g. `deny` up to 1000, `require_approval` up to 2000,
+`allow` above). A request authorized while an earlier reservation counted can see its
+cumulative fall when that reservation is rejected or expires; check 8 (`<=`) passes,
+yet the same policy would now deny it. 10 makes T4 enforce the policy itself at the
+linearization point, whatever its shape.
 
 Only when all pass does the service apply the effect, and it consumes the grant with a
 conditional update bound to the same instant (`consumed_at = authorized_at`, only while
@@ -57,7 +77,9 @@ from enum import StrEnum
 
 from agentguard.domain.actions import ActionState, args_fingerprint, normalized_args, resource_id
 from agentguard.domain.approvals import ApprovalStatus
-from agentguard.domain.canonical import NonCanonicalValueError, canonical_text
+from agentguard.domain.canonical import NonCanonicalValueError, canonical_text, sha256_hex
+from agentguard.domain.evaluator import NO_MATCHING_RULE, Facts, PolicyMeta, evaluate
+from agentguard.domain.policy import PolicyDocument, PolicyInvalidError, parse_policy
 from agentguard.domain.strict_json import StrictJsonError, parse_strict_json
 from agentguard.domain.tools import (
     RefundCreateArgsV1,
@@ -70,6 +92,13 @@ from agentguard.domain.tools import (
 
 # Same bound as a POST /v1/actions body: stored arguments can never be longer.
 MAX_STORED_ARGS_BYTES = 16 * 1024
+# Same bound as T1's policy load (`persistence.policies.MAX_POLICY_DOCUMENT_BYTES`; the
+# domain does not import persistence, a unit test keeps both equal).
+MAX_POLICY_DOCUMENT_BYTES = 256 * 1024
+
+# How restrictive an effect is (TASK-022): a re-evaluation may never rank above the
+# effect the request obtained.
+_RESTRICTIVENESS: dict[str, int] = {"allow": 0, "require_approval": 1, "deny": 2}
 
 
 class GrantStatus(StrEnum):
@@ -96,6 +125,8 @@ class ReasonCode(StrEnum):
     CURRENCY_MISMATCH = "CURRENCY_MISMATCH"
     CUMULATIVE_LIMIT_EXCEEDED = "CUMULATIVE_LIMIT_EXCEEDED"  # TASK-017
     INSUFFICIENT_REFUNDABLE_BALANCE = "INSUFFICIENT_REFUNDABLE_BALANCE"
+    # TASK-022 (R01): the policy re-evaluated at T4 is stricter than the obtained effect.
+    POLICY_STRICTER_AT_EXECUTION = "POLICY_STRICTER_AT_EXECUTION"
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +155,20 @@ class LockedRequest:
     # The cumulative amount T1 decided on (0012); None on rows from before 0012 and on
     # requests that are not `refund.create`.
     cumulative_minor: int | None
+    # The hash of the policy version T1 decided under (TASK-022: T4 re-evaluates that
+    # exact document); None only when no policy could be trusted (then never executing).
+    policy_sha256: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class LockedPolicy:
+    """The request's policy version as T4 reads it, under the version's shared lock
+    (TASK-022): its id, its document as stored (text, parsed strictly here) and the hash
+    stored with it. Never trusted as is: `reevaluate_for_execution` verifies both hashes."""
+
+    id: uuid.UUID
+    document_text: str
+    sha256: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,6 +269,83 @@ def cumulative_within_recorded(
     return before_minor + amount_minor <= recorded_minor
 
 
+def _obtained_failure(obtained_effect: str, approved: bool) -> ReasonCode | None:
+    """The effect the request obtained does not authorize an execution at all."""
+    if obtained_effect == "allow":
+        return None
+    if obtained_effect != "require_approval":
+        return ReasonCode.APPROVAL_REQUIRED
+    return None if approved is True else ReasonCode.APPROVAL_INTEGRITY_ERROR
+
+
+def _verified_document(policy: LockedPolicy | None, meta: PolicyMeta) -> PolicyDocument | None:
+    """The locked version's document, only if it is the version and the exact document
+    (by hash) the request was decided under, and still a valid policy; else None."""
+    if policy is None or policy.id != meta.policy_version_id:
+        return None
+    try:
+        raw = parse_strict_json(policy.document_text.encode("utf-8"), MAX_POLICY_DOCUMENT_BYTES)
+        computed = sha256_hex(raw)
+    except (StrictJsonError, UnicodeEncodeError, NonCanonicalValueError):
+        return None
+    if computed != policy.sha256 or computed != meta.policy_sha256:
+        return None
+    try:
+        return parse_policy(raw)
+    except PolicyInvalidError:
+        return None
+
+
+def reevaluate_for_execution(
+    policy: LockedPolicy | None,
+    meta: PolicyMeta,
+    call: ToolCall,
+    cumulative_minor: int | None,
+    obtained_effect: str,
+    approved: bool,
+) -> ReasonCode | None:
+    """T4's policy re-evaluation (TASK-022, second external review R01). Pure.
+
+    `policy` is the request's version read under its shared lock; `meta` names the
+    version and hash the request was decided under (T1 recorded them); `call` is the
+    verified stored call; `cumulative_minor` the contractual cumulative recomputed under
+    the T4 locks (the amount before this request in reservation order plus its own);
+    `obtained_effect` the effect T1 decided and `approved` whether a `require_approval`
+    request holds a valid approval.
+
+    Returns None when the execution may continue under the obtained effect (the
+    re-evaluated outcome is the same or less strict: it never relaxes anything);
+    `POLICY_STRICTER_AT_EXECUTION` when it is stricter (`deny` after `allow` or an
+    approved `require_approval`, `require_approval` after `allow`). Fails closed: an
+    obtained effect that authorizes nothing (`APPROVAL_REQUIRED`, or
+    `APPROVAL_INTEGRITY_ERROR` for an unapproved `require_approval`), a read-only tool
+    (never executed by T4), a missing or other version, a hash mismatch, an unparsable or
+    invalid document, a missing cumulative or an evaluation error: `INTEGRITY_ERROR`.
+
+    The facts are those of a request already in scope: T4 re-checked tenant and scope
+    before (`subject_in_scope`), so the evaluator's guard passes and only the rules and
+    the cumulative decide.
+    """
+    obtained = _obtained_failure(obtained_effect, approved)
+    if obtained is not None:
+        return obtained
+    if is_read_only(call.tool_id, call.version):
+        return ReasonCode.INTEGRITY_ERROR
+    document = _verified_document(policy, meta)
+    if document is None or type(cumulative_minor) is not int:
+        return ReasonCode.INTEGRITY_ERROR
+    facts = Facts(
+        subject_in_scope=True, resource_tenant_matches=True, cumulative_minor=cumulative_minor
+    )
+    decision = evaluate(document, meta, call, facts)
+    if decision.rule_id is None and decision.reason_code != NO_MATCHING_RULE:
+        # A system decision (EVALUATION_ERROR, ...), not the policy's: fail closed.
+        return ReasonCode.INTEGRITY_ERROR
+    if _RESTRICTIVENESS[decision.effect] > _RESTRICTIVENESS[obtained_effect]:
+        return ReasonCode.POLICY_STRICTER_AT_EXECUTION
+    return None
+
+
 def _authorization_failure(
     request: LockedRequest, approval: LockedApproval | None, authorized_at: datetime.datetime
 ) -> Conclude | None:
@@ -249,6 +371,7 @@ def decide_execution(
     subject_in_scope: bool,
     authorized_at: datetime.datetime,
     cumulative_before_minor: int | None,
+    policy: LockedPolicy | None,
 ) -> ExecutionDecision:
     """What T4 must do with these locked rows at `authorized_at` (see the module docstring).
 
@@ -257,8 +380,9 @@ def decide_execution(
     scope re-check read after the locks; `authorized_at` is the one database clock
     reading taken after every lock is held, and every deadline is judged against it;
     `cumulative_before_minor` is the order's cumulative amount before this request, read
-    under the order row lock (None: not computable, fails closed). All three are
-    keyword-only without a default: never assumed.
+    under the order row lock (None: not computable, fails closed); `policy` is the
+    request's policy version read under its shared lock (None: not found, fails closed;
+    TASK-022). All four are keyword-only without a default: never assumed.
     """
     if grant.status is not GrantStatus.ISSUED:
         return Refuse(ReasonCode.GRANT_NOT_USABLE)
@@ -300,4 +424,26 @@ def decide_execution(
         return Conclude(ActionState.FAILED, ReasonCode.CUMULATIVE_LIMIT_EXCEEDED)
     if order.refunded_minor + args.amount_minor > order.total_minor:
         return Conclude(ActionState.FAILED, ReasonCode.INSUFFICIENT_REFUNDABLE_BALANCE)
+
+    # 10: the policy itself, at the contractual cumulative (TASK-022, R01).
+    if request.policy_version_id is None or request.policy_sha256 is None:
+        return Conclude(ActionState.FAILED, ReasonCode.INTEGRITY_ERROR)
+    contractual = (
+        None if cumulative_before_minor is None else cumulative_before_minor + args.amount_minor
+    )
+    approved = (
+        approval is not None
+        and approval.status is ApprovalStatus.APPROVED
+        and approval_valid_at(approval, authorized_at)
+    )
+    stricter = reevaluate_for_execution(
+        policy,
+        PolicyMeta(request.policy_version_id, request.policy_sha256),
+        call,
+        contractual,
+        request.effect,
+        approved,
+    )
+    if stricter is not None:
+        return Conclude(ActionState.FAILED, stricter)
     return ApplyRefund(args.order_id, args.amount_minor, args.currency)

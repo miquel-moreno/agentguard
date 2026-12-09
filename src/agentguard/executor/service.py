@@ -18,9 +18,13 @@
    requesting agent's scope (`subject_in_scope`, the query of the T1 facts; TASK-015;
    scope rows are read, not locked: a change committed after this read does not stop
    this T4), for `refund.create` re-read the order's cumulative amount before this
-   request under the order row lock (`persistence.cumulative.cumulative_before_t4`,
-   TASK-017), and let `agentguard.domain.execution.decide_execution` decide at
-   `authorized_at` (strict: a deadline is met iff `authorized_at < expires_at`);
+   request under the order row lock, in reservation order (`reservation_seq`;
+   `persistence.cumulative.cumulative_before_t4`, TASK-017, TASK-022), read the
+   request's policy version (document and stored hash, `locked_policy`) under its
+   shared lock for the re-evaluation (TASK-022, R01), and let
+   `agentguard.domain.execution.decide_execution` decide at `authorized_at` (strict: a
+   deadline is met iff `authorized_at < expires_at`). The lock order is unchanged: the
+   policy and cumulative reads take no lock of their own;
 4. apply the decision, with no pause point, sleep or other I/O between the check and
    the writes:
    - refuse: nothing changes except a `action.execution_refused` audit event;
@@ -42,7 +46,8 @@ Every conditional UPDATE must hit exactly one row; anything else raises
 `InvariantViolationError` and rolls the whole transaction back; the executor app answers
 it with a fixed 503 (TASK-017, M05), which the gateway records as UNKNOWN. Audit
 payloads hold ids and reason codes, never argument values or amounts
-(`CUMULATIVE_LIMIT_EXCEEDED` is audited as `action.failed` with the reason code only).
+(`CUMULATIVE_LIMIT_EXCEEDED` and `POLICY_STRICTER_AT_EXECUTION` are audited as
+`action.failed` with the reason code only).
 """
 
 import datetime
@@ -62,6 +67,7 @@ from agentguard.domain.execution import (
     LockedApproval,
     LockedGrant,
     LockedOrder,
+    LockedPolicy,
     LockedRequest,
     ReasonCode,
     Refuse,
@@ -113,7 +119,8 @@ _READ_POLICY_ID = text(
 )
 _LOCK_REQUEST = text(
     "SELECT id, tenant_id, agent_id, tool_id, tool_version, resource_id, args_canonical, "
-    "args_fingerprint, state, effect, policy_version_id, correlation_id, cumulative_minor "
+    "args_fingerprint, state, effect, policy_version_id, policy_sha256, correlation_id, "
+    "cumulative_minor "
     "FROM action_requests WHERE tenant_id = :tenant_id AND id = :id FOR UPDATE"
 )
 _LOCK_GRANT = text("SELECT id FROM execution_grants WHERE id = :grant_id FOR UPDATE")
@@ -135,6 +142,13 @@ _CHECK_APPROVAL = text(
 )
 _POLICY_STATUS = text(
     "SELECT status FROM policy_versions WHERE tenant_id = :tenant_id AND id = :policy_version_id"
+)
+# The request's version, by id, read under its shared lock (TASK-022): the document as
+# text (parsed strictly and hashed in the pure decision) and the stored hash. Published
+# and revoked content cannot change anyway (0011 trigger).
+_POLICY_CONTENT = text(
+    "SELECT id, document::text AS document_text, sha256 FROM policy_versions "
+    "WHERE tenant_id = :tenant_id AND id = :policy_version_id"
 )
 
 _UPDATE_BALANCE = text(
@@ -183,6 +197,7 @@ class _Locked:
     subject_in_scope: bool
     authorized_at: datetime.datetime  # the one clock reading, after every lock is held
     cumulative_before_minor: int | None  # read under the order row lock (TASK-017)
+    policy: LockedPolicy | None  # read under the version's shared lock (TASK-022)
 
 
 def subject_in_scope(connection: Connection, request: LockedRequest) -> bool:
@@ -213,7 +228,23 @@ def _to_request(row: Row[Any]) -> LockedRequest:
         effect=str(row.effect),
         policy_version_id=row.policy_version_id,
         cumulative_minor=None if row.cumulative_minor is None else int(row.cumulative_minor),
+        policy_sha256=None if row.policy_sha256 is None else str(row.policy_sha256),
     )
+
+
+def locked_policy(
+    connection: Connection, tenant_id: uuid.UUID, policy_version_id: uuid.UUID | None
+) -> LockedPolicy | None:
+    """T4's read of the request's policy version (TASK-022), after its shared lock is
+    held; None when the request has none or the row is not found (fails closed)."""
+    if policy_version_id is None:
+        return None
+    row = connection.execute(
+        _POLICY_CONTENT, {"tenant_id": tenant_id, "policy_version_id": policy_version_id}
+    ).one_or_none()
+    if row is None:
+        return None
+    return LockedPolicy(id=row.id, document_text=str(row.document_text), sha256=str(row.sha256))
 
 
 def cumulative_before(
@@ -281,6 +312,7 @@ def _lock_and_read(connection: Connection, grant_id: uuid.UUID) -> _Locked | Non
     request = _to_request(request_row)
     in_scope = subject_in_scope(connection, request)  # after the pause point, like the rest
     before = cumulative_before(connection, request, order)  # under the order row lock
+    policy = locked_policy(connection, tenant_id, policy_version_id)  # under its shared lock
     return _Locked(
         grant,
         request,
@@ -291,6 +323,7 @@ def _lock_and_read(connection: Connection, grant_id: uuid.UUID) -> _Locked | Non
         in_scope,
         authorized_at,
         before,
+        policy,
     )
 
 
@@ -416,6 +449,7 @@ def _execute_grant(connection: Connection, grant_id: uuid.UUID) -> ExecutionOutc
         subject_in_scope=locked.subject_in_scope,
         authorized_at=locked.authorized_at,
         cumulative_before_minor=locked.cumulative_before_minor,
+        policy=locked.policy,
     )
     request = locked.request
     if isinstance(decision, Refuse):

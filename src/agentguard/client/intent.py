@@ -18,6 +18,18 @@ for clients"):
 - **409: `Conflict`** (the key was used for a different body); other 4xx: `Rejected`
   (nothing to retry: fix the call). Any other state (SUCCEEDED, PENDING_APPROVAL,
   DENIED, REJECTED, EXPIRED, REVOKED, FAILED): `Recorded`.
+- **Every 2xx is validated** (TASK-022, second external review R02): the body is a JSON
+  object, `id` a string that parses as a UUID and `state` a string in the API's public
+  states (`agentguard.domain.actions.PUBLIC_STATES`, the states a stored request can be
+  in; never RECEIVED or an unknown name). Anything else is treated like a lost answer:
+  `INVALID_RESPONSE`, the same key and body again, and `NotConfirmed` once the attempts
+  are exhausted. A malformed answer never raises out of `submit` and never becomes a
+  known state.
+
+Phase 4 condition: the orchestrator persists the intent and its key outside the model
+before the first `submit`, and never creates a new intent (a new key) after
+`NotConfirmed` or `OperatorNeeded`: it replays the same key later or hands over to an
+operator. The model never decides retries.
 
 Only httpx; the transport is injectable, so the client is testable offline. Nothing is
 logged; the API key never leaves the Authorization header.
@@ -34,12 +46,15 @@ from typing import Final
 import httpx
 from pydantic import SecretStr
 
+from agentguard.domain.actions import PUBLIC_STATES
 from agentguard.domain.canonical import JsonValue
 
 ACTIONS_PATH: Final = "/v1/actions"
 IDEMPOTENCY_KEY_HEADER: Final = "Idempotency-Key"
 INTENT_KEY: Final = re.compile(r"[A-Za-z0-9_-]{1,128}")  # the gateway's key format
 
+# The only `state` values a 2xx may carry (the API's own enum, not a copied list).
+ANSWER_STATES: Final = frozenset(state.value for state in PUBLIC_STATES)
 # Decided, but the effect is not known (yet): never resolved by a new key.
 OPERATOR_STATES: Final = frozenset({"UNKNOWN", "EXECUTING", "AUTHORIZED"})
 # Answers worth replaying with the same key (the outcome may exist).
@@ -106,25 +121,36 @@ class _RetryableError(Exception):
         self.cause = cause
 
 
-def _code(response: httpx.Response) -> str | None:
+def _document(response: httpx.Response) -> object:
+    """The parsed body, or None when it is not JSON (also too deeply nested to parse)."""
     try:
-        document = json.loads(response.content)
-    except ValueError:
+        document: object = json.loads(response.content)
+    except (ValueError, RecursionError):  # ValueError includes UnicodeDecodeError
         return None
+    return document
+
+
+def _code(response: httpx.Response) -> str | None:
+    document = _document(response)
     code = document.get("code") if isinstance(document, dict) else None
     return code if isinstance(code, str) else None
 
 
 def _action(response: httpx.Response) -> tuple[uuid.UUID, str]:
-    """`(id, state)` of a 200/201 action body, or _RetryableError when it cannot be read."""
-    try:
-        document = json.loads(response.content)
-        request_id = uuid.UUID(document["id"])
-        state = document["state"]
-    except (ValueError, TypeError, KeyError):
-        raise _RetryableError("INVALID_RESPONSE") from None
-    if not isinstance(state, str):
+    """`(id, state)` of a 200/201 action body, or `_RetryableError("INVALID_RESPONSE")`
+    for anything else: not a JSON object, an `id` that is not a UUID string, a `state`
+    outside the public states. Types are checked before use, so nothing else is raised."""
+    document = _document(response)
+    if not isinstance(document, dict):
         raise _RetryableError("INVALID_RESPONSE")
+    raw_id = document.get("id")
+    state = document.get("state")
+    if not isinstance(raw_id, str) or not isinstance(state, str) or state not in ANSWER_STATES:
+        raise _RetryableError("INVALID_RESPONSE")
+    try:
+        request_id = uuid.UUID(raw_id)
+    except ValueError:
+        raise _RetryableError("INVALID_RESPONSE") from None
     return request_id, state
 
 

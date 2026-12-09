@@ -33,7 +33,10 @@ expectations were fixed by the Tech Lead:
 - O6 every SUCCEEDED `refund.create` has exactly one `action.executed` event, whose
   refund_id and grant_id are the refund and grant rows' ids;
 - O7 every order's `refunded_minor` equals the sum of its refunds and is
-  `<= total_minor` (TASK-013's invariant 2, kept).
+  `<= total_minor` (TASK-013's invariant 2, kept);
+- O8 a request T4 concluded `POLICY_STRICTER_AT_EXECUTION` (an `action.failed` event
+  with that reason code) is FAILED, has no refund row and no CONSUMED grant (TASK-022,
+  second external review R01: the stricter re-evaluation never has an effect).
 
 Each query returns the offending rows; the assertion message names the invariant.
 """
@@ -157,6 +160,18 @@ _ORACLE_QUERIES: tuple[tuple[str, str], ...] = (
         "o.refunded_minor <> (SELECT COALESCE(sum(f.amount_minor), 0) FROM refunds f "
         "WHERE f.tenant_id = o.tenant_id AND f.order_id = o.id) "
         "OR o.refunded_minor > o.total_minor)",
+    ),
+    (
+        "O8 a request failed POLICY_STRICTER_AT_EXECUTION that is not FAILED or has an effect",
+        "SELECT r.id FROM action_requests r WHERE r.tenant_id = :t "
+        "AND EXISTS (SELECT 1 FROM audit_events e WHERE e.tenant_id = r.tenant_id "
+        "AND e.event_type = 'action.failed' AND e.payload ->> 'request_id' = r.id::text "
+        "AND e.payload ->> 'reason_code' = 'POLICY_STRICTER_AT_EXECUTION') "
+        "AND (r.state <> 'FAILED' "
+        "OR EXISTS (SELECT 1 FROM refunds f "
+        "WHERE f.tenant_id = r.tenant_id AND f.action_request_id = r.id) "
+        "OR EXISTS (SELECT 1 FROM execution_grants g WHERE g.tenant_id = r.tenant_id "
+        "AND g.action_request_id = r.id AND g.status = 'CONSUMED'))",
     ),
 )
 

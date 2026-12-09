@@ -9,8 +9,8 @@ Updated: 2026-12-09. Source of truth for phase status; task details live in `doc
 | 2 Vertical slice | Schema and roles, API-key auth and tenant isolation, policy evaluator, action requests, separate executor with single-use grants, human approvals, correlated append-only audit | Done when TASK-010 passes |
 | 3 Security hardening | Reconciliation of UNKNOWN and expiry sweeper (T-011); revocation CLI and race tests with pause points (T-012); fault-injection matrix and hand-written scenario fixtures (T-013); read-only tools bypass the executor | Implemented — external audit 2026-12-08 on `82b59b1`: **NO APTO**, remediation open |
 | **Checkpoint: independent external audit** | See below | Held 2026-12-08 on `82b59b1`: **NO APTO** |
-| **3R Audit remediation** | Gates C1–C8 of the audit (see "Phase 3R gates"), including private CI (T-002, gate C8, moved here from Phase 4), reproducibility and a real two-process smoke | **All gates C1–C8 PASS** (C1 TASK-014; C2 TASK-016; C3 TASK-015; C4 TASK-017; C5 TASK-018; C6 TASK-019; C7 TASK-020; C8 TASK-021 + owner actions, commit `b3bef37`). Next: focused second external review |
-| 4 Real agent + v0.1 | Real Claude agent example in `examples/` (including adversarial prompts), README quickstart, v0.1 release | **Blocked** until the second external review passes and the Product Owner explicitly authorises it (see the checkpoint) |
+| **3R Audit remediation** | Gates C1–C8 of the audit (see "Phase 3R gates"), including private CI (T-002, gate C8, moved here from Phase 4), reproducibility and a real two-process smoke | All gates C1–C8 PASS on `b3bef37` (C1 TASK-014; C2 TASK-016; C3 TASK-015; C4 TASK-017; C5 TASK-018; C6 TASK-019; C7 TASK-020; C8 TASK-021 + owner actions). Second external review 2026-12-09 on `071c378`: **NO APTO** (C4, C7 FAIL); remediation: "Second-review conditions" D1–D4 (TASK-022, TASK-023) |
+| 4 Real agent + v0.1 | Real Claude agent example in `examples/` (including adversarial prompts), README quickstart, v0.1 release | **Blocked** until conditions D1–D4 of the second external review are closed and the Product Owner explicitly authorises it (see the checkpoint) |
 | v0.2 | Policy lab (publish/simulate/diff), minimal reviewer UI, audit hash chain | Later |
 
 ## Mandatory checkpoint between Phase 3 and Phase 4
@@ -31,8 +31,30 @@ Phase 4 starts only after **all** of the following; the authorisation will be re
 2. a focused second external review of the changes and evidence has taken place;
 3. the Product Owner has explicitly authorised Phase 4.
 
-Status 2026-12-09: condition 1 met (C1–C8 PASS, last commit `b3bef37`); conditions 2 and 3
-open.
+Status 2026-12-09: condition 1 met (C1–C8 PASS, last commit `b3bef37`); condition 2 held,
+see below (NO APTO); condition 3 open.
+
+### Second external review (2026-12-09)
+- **Result: NO APTO** for Phase 4, on snapshot `071c378`. Six gates PASS; **C4 FAIL**
+  (functional: R01, plus the client's R02) and **C7 FAIL** (sufficiency of the network
+  evidence: R03). No redesign needed; the corrections are bounded. New findings: R01 high,
+  R02–R04 medium, R05–R06 low, R07 informative.
+- Request (Tech Lead, Spanish): [`docs/audits/2026-12-09_phase3r_review_request.md`](audits/2026-12-09_phase3r_review_request.md).
+- Result (external reviewer, Spanish): [`docs/audits/2026-12-09_phase3r_review_result.md`](audits/2026-12-09_phase3r_review_result.md); gates in §1, findings in §3, the closed list of conditions in §5.
+- The four conditions to unblock Phase 4 (§5): (1) **C4/R01**, fix and enforce the
+  cumulative contract with one of the proposed corrections, with an adversarial
+  regression that fails on `071c378` and passes on the new code and a PostgreSQL test with
+  a reservation leaving flight, keeping the fragmentation, concurrency, expiry and
+  balance cases, and the Product Owner's decision recorded (reservation prefix versus
+  global exposure); never back to a per-action limit; (2) **C4/R02**, an intent client
+  robust to a malformed 2xx and an unrecognized state (negative regression, the same
+  idempotency key on every retry, `NotConfirmed` when the result cannot be verified;
+  persisting the intent and key outside the model is a condition of the real example);
+  (3) **C7/R03**, an IP and port probe with positive controls from the backend and
+  negative ones from the sandbox, recorded by the owner on the new snapshot; (4) **final
+  evidence**, an identified commit, a bounded diff from `071c378`, CI (verify,
+  integration, smoke, secret scan) of the corrected commit, and confirmation that none of
+  C1/C2/C3/C5/C6/C8 was weakened. A third general audit is not needed.
 
 Phase 4 authorisation: not given.
 
@@ -44,6 +66,46 @@ Phase 4 authorisation: not given.
   - the gap between check and write must be minimized;
   - we do **not** claim "no commit after the deadline".
 - **C4 / M01 (economic limit): option B.** The approval and deny thresholds apply to the **cumulative amount per order**: already refunded + in-flight authorized + the new amount. It is not per action. It must be enforced again in T4 under the order lock.
+
+## Product Owner decisions (2026-12-09, decided by the Tech Lead under the PO's explicit delegation)
+- **C4 refined (second external review R01, R06; TASK-022): reservation prefix, T4
+  re-evaluates and never relaxes.**
+  - The **contractual cumulative** of a request is: already refunded + the in-flight
+    requests reserved **before** it (a lower `reservation_seq`) + its own amount. This is
+    the reservation-prefix semantics; it is chosen over the literal global exposure
+    (every in-flight request, earlier or later), which would fail an earlier legitimate
+    request because of a later one.
+  - **T1** decides with it (unchanged: under the order lock, every existing reservation
+    is earlier).
+  - **T4** re-evaluates **the same immutable policy version** (id + sha256, verified under
+    the lock) with the contractual cumulative at the linearization point, with the
+    restrictiveness order `allow < require_approval < deny`:
+    - a result **stricter** than the obtained effect (allow obtained → require_approval or
+      deny now; approved require_approval → deny now) → `FAILED`, reason code
+      `POLICY_STRICTER_AT_EXECUTION`: no effect, the grant is not consumed (`EXPIRED`),
+      nothing refunded;
+    - the **same or a less strict** result never relaxes anything: the request executes as
+      obtained (an approved request stays approved; it is never re-decided as allow);
+    - any evaluation error, unparsable or oversized document, missing version or hash
+      fails closed with the existing integrity reason (`INTEGRITY_ERROR`); a hash mismatch
+      likewise.
+  - The existing bound check (`before + amount ≤ recorded cumulative`) stays and runs
+    **before** the re-evaluation.
+  - **`reservation_seq`**: a monotonic database sequence, drawn by the T1 insert under the
+    order lock, defines "earlier" and replaces `(created_at, id)` (R06: timestamps may tie
+    or step backwards; UUIDs carry no order).
+  - No per-call limit; the balance check, the order lock and uniqueness are kept.
+
+## Second-review conditions
+The closed list of §5 of the second review. Phase 4 stays **blocked** until all four are
+closed with evidence and the Product Owner explicitly authorises it.
+
+| Condition | Findings | Task | Status |
+|---|---|---|---|
+| D1 | C4 / R01 (+ R06) | TASK-022 | In progress (TASK-022) |
+| D2 | C4 / R02 | TASK-022 | In progress (TASK-022) |
+| D3 | C7 / R03 | TASK-023 | Open |
+| D4 | Final evidence (commit, diff from `071c378`, CI, no gate weakened) | after TASK-023 | Open |
 
 ## Phase 3R gates
 Gates from §8 of the audit result. A gate is PASS only with evidence on an identified commit.
@@ -59,6 +121,8 @@ Gates from §8 of the audit result. A gate is PASS only with evidence on an iden
 | C7 | M07 + M08 | TASK-020 | **PASS** — commit `32d888317a40c93f49e405d404c2945b48be23f6` (TASK-020); evidence: [isolation probe, 2026-12-09](evidence/2026-12-09_C7_isolation_probe.md); integration run passed (`ag-check test 020`, 640 integration tests, commit `32d8883`) |
 | C8 | CI, reproducibility, real two-process smoke | TASK-021 (+ owner actions) | **PASS** — commit `b3bef37005704cc77d8b8fd00eabad4ed14bedbe` (TASK-021 `33d2269` + `.mailmap`/`.gitleaksignore`); evidence: [C8, 2026-12-09](evidence/2026-12-09_C8.md) (regression proof, smoke, host secret scan, CI run `48366871962` all PASS) |
 
-**All gates C1–C8 are PASS** (last commit `b3bef37`). Next: the focused second external
-review of C1–C8 and their evidence. Phase 4 stays **blocked** until that review passes and
-the Product Owner explicitly authorises it; the date and commit will be recorded here then.
+**All gates C1–C8 were PASS** on `b3bef37`. The focused second external review
+(2026-12-09, `071c378`) found C4 FAIL (R01, R02) and C7 FAIL (evidence, R03): see
+"Second external review" and "Second-review conditions". Phase 4 stays **blocked** until
+D1–D4 are closed and the Product Owner explicitly authorises it; the date and commit will
+be recorded here then.

@@ -21,12 +21,23 @@ principal; an order outside the tenant contributes 0 (the guard denies it anyway
 T4 (`cumulative_before_t4`, executor): the same formula for the request being executed,
 read after every T4 lock is held (the `orders` row lock serializes every T4 on the
 order). It counts only what T1 serialized **before** this request: in-flight requests
-created before it, and the refunded amount without the refunds of requests created
+reserved before it, and the refunded amount without the refunds of requests reserved
 after it. A request decided after this one already counted this one in its own T1, so
-counting it here would fail legitimate concurrent fragments (I3). "Before" is
-`(created_at, id)` order; `created_at` is the insert's `clock_timestamp()`, taken under
-the order lock, so T1 order and `created_at` order agree (a clock step backwards can
-only make a request look earlier, which adds to the sum: fail closed, never open).
+counting it here would fail legitimate concurrent fragments (I3).
+
+The contractual cumulative (TASK-022, decision C4 refined, second external review R01
+and R06): for a request, the amount already refunded on the order + the amounts of the
+**earlier** requests still in flight + its own amount, all for the same tenant, order
+and currency. Later requests are not counted: the prefix of reservations, a deliberate
+decision, not the global exposure. T4 re-evaluates the policy at this value.
+
+"Before" is reservation order, `action_requests.reservation_seq` (0014): a database
+sequence (no cache, no cycle) assigns it at the T1 insert, which runs while T1 holds the
+order's exclusive lock, so on one order sequence order is exactly T1 order. Clock ties
+and clock steps backwards no longer matter; it replaced `(created_at, id)`, which broke
+ties by UUID. T1's query has no sequence filter: it runs before its own insert, under
+the order lock, so every reservation that exists on the order is earlier than the one
+the insert will draw (every T1 on the order committed before this one got the lock).
 
 Amounts come from the stored canonical arguments (`args_canonical`, RFC 8785 text,
 immutable, written by the gateway; the executor already parses it in T4). Only
@@ -61,9 +72,11 @@ T1_CUMULATIVE_BEFORE = text(
     "AS bigint) AS cumulative_before"
 )
 
-# T4: the same, restricted to what T1 serialized before request :request_id.
+# T4: the same, restricted to what T1 serialized before request :request_id, in
+# reservation order (0014). The in-flight sum is served by ix_action_requests_reservation
+# (tenant_id, resource_id, tool_id, reservation_seq): three equalities and the range.
 T4_CUMULATIVE_BEFORE = text(
-    "WITH x AS (SELECT created_at, id FROM action_requests "
+    "WITH x AS (SELECT reservation_seq FROM action_requests "
     "WHERE tenant_id = :tenant_id AND id = :request_id) "
     "SELECT CAST("
     "o.refunded_minor "
@@ -71,13 +84,13 @@ T4_CUMULATIVE_BEFORE = text(
     "JOIN action_requests later "
     "ON later.tenant_id = f.tenant_id AND later.id = f.action_request_id "
     "WHERE f.tenant_id = :tenant_id AND f.order_id = :order_id "
-    "AND (later.created_at, later.id) > (x.created_at, x.id)), 0) "
+    "AND later.reservation_seq > x.reservation_seq), 0) "
     "+ COALESCE((SELECT sum(CAST(CAST(r.args_canonical AS jsonb) ->> 'amount_minor' AS bigint)) "
     "FROM action_requests r "
     "WHERE r.tenant_id = :tenant_id AND r.resource_id = :order_id "
-    "AND r.tool_id = :tool_id AND r.id <> x.id "
-    "AND r.state = ANY(CAST(:states AS text[])) "
-    "AND (r.created_at, r.id) < (x.created_at, x.id)), 0) "
+    "AND r.tool_id = :tool_id "
+    "AND r.reservation_seq < x.reservation_seq "
+    "AND r.state = ANY(CAST(:states AS text[]))), 0) "
     "AS bigint) AS cumulative_before "
     "FROM orders o CROSS JOIN x "
     "WHERE o.tenant_id = :tenant_id AND o.id = :order_id"

@@ -3,22 +3,30 @@
 # tests/regressions/test_audit_reproductions.py FAILS on the audited snapshot 82b59b1
 # and PASSES on HEAD.
 #
-#   bash scripts/regression-proof
+#   bash scripts/regression-proof [--old <commit>] [--file <path>]
+#
+# Defaults: --old 82b59b1 --file tests/regressions/test_audit_reproductions.py (the
+# TASK-021 proof, unchanged). TASK-022 (second external review R07) added both options,
+# e.g. the second review's reproductions against 071c378:
+#
+#   bash scripts/regression-proof --old 071c378 \
+#       --file tests/regressions/test_review2_reproductions.py
 #
 # (Scripts are committed without the executable bit, like scripts/gen-demo-secrets.)
 #
 # OWNER-RUN ONLY, on the host, from a clean checkout of the commit under proof (agents
 # never run it: it creates a git worktree). It:
-#   1. adds a temporary, detached git worktree of 82b59b1 under $(mktemp -d);
+#   1. adds a temporary, detached git worktree of the old commit under $(mktemp -d);
 #   2. copies ONLY the regression test file into it (nothing else of HEAD);
-#   3. runs `uv run --frozen pytest` on that file there (its own .venv, built from
-#      82b59b1's uv.lock, which is byte-identical to the lockfile of TASK-020 32d8883)
-#      and expects every test to fail;
+#   3. runs `uv run --frozen pytest` on that file there (its own .venv, built from the
+#      old commit's uv.lock) and expects every test to fail;
 #   4. runs the same file on HEAD and expects every test to pass;
 #   5. removes the worktree and the temporary directory (trap, also on error);
-#   6. prints one line per test: `<test>  FAIL@82b59b1|PASS@82b59b1|…  PASS@HEAD|…`.
-# Exit 0 only if every test fails on 82b59b1 and passes on HEAD; 1 otherwise; 2 if the
-# preconditions do not hold (not a git checkout, uncommitted changes, unknown commit).
+#   6. prints one line per test: `<test>  FAIL@<old>|PASS@<old>|…  PASS@HEAD|…`.
+# Exit 0 only if every test fails on the old commit and passes on HEAD; 1 otherwise; 2
+# on a bad argument or if the preconditions do not hold (not a git checkout, a tree that
+# is not clean, untracked files included (TASK-022, R07), unknown commit, the file not
+# committed at HEAD).
 #
 # Needs: git, uv (the version in the Dockerfile, 0.13.13), Python 3.12 available to uv,
 # and PyPI or a warm uv cache (the worktree gets a fresh virtual environment). Nothing
@@ -30,14 +38,50 @@ set -euo pipefail
 OLD_COMMIT="82b59b1"
 TEST_FILE="tests/regressions/test_audit_reproductions.py"
 
+usage() {
+  echo "usage: bash scripts/regression-proof [--old <commit>] [--file <tests/…/test_*.py>]" >&2
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --old)
+      if [[ $# -lt 2 ]]; then usage; exit 2; fi
+      OLD_COMMIT="$2"
+      shift 2
+      ;;
+    --file)
+      if [[ $# -lt 2 ]]; then usage; exit 2; fi
+      TEST_FILE="$2"
+      shift 2
+      ;;
+    *)
+      echo "regression-proof: unknown argument" >&2
+      usage
+      exit 2
+      ;;
+  esac
+done
+
+# A commit-ish without option-like or shell-special characters.
+if [[ ! "$OLD_COMMIT" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+  echo "regression-proof: --old must be a commit name" >&2
+  exit 2
+fi
+# A test file inside tests/, relative, without `..`.
+if [[ ! "$TEST_FILE" =~ ^tests/[A-Za-z0-9_./-]+\.py$ || "$TEST_FILE" == *..* ]]; then
+  echo "regression-proof: --file must be a relative path tests/…/*.py" >&2
+  exit 2
+fi
+
 if ! repo_root="$(git rev-parse --show-toplevel 2>/dev/null)"; then
   echo "regression-proof: not inside a git checkout" >&2
   exit 2
 fi
 cd "$repo_root"
 
-if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
-  echo "regression-proof: uncommitted changes; commit first so HEAD is the proven commit" >&2
+# Untracked files count too (R07): the proven tree is exactly HEAD.
+if [[ -n "$(git status --porcelain --untracked-files=normal)" ]]; then
+  echo "regression-proof: uncommitted changes or untracked files; commit or remove them first so HEAD is the proven commit" >&2
   exit 2
 fi
 if ! old_sha="$(git rev-parse --verify --quiet "${OLD_COMMIT}^{commit}")"; then
@@ -66,8 +110,8 @@ trap cleanup EXIT
 unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
 
 git worktree add --detach --quiet "$worktree" "$old_sha"
-mkdir -p "${worktree}/tests/regressions"
-cp "$TEST_FILE" "${worktree}/tests/regressions/"
+mkdir -p "${worktree}/$(dirname "$TEST_FILE")"
+cp "$TEST_FILE" "${worktree}/${TEST_FILE}"
 
 run_pytest() {
   # $1 directory, $2 report file; prints pytest's exit code.
@@ -100,7 +144,7 @@ outcome() {
   ' "$1"
 }
 
-echo "regression-proof: old=${OLD_COMMIT} (${old_sha}) head=${head_sha}"
+echo "regression-proof: old=${OLD_COMMIT} (${old_sha}) head=${head_sha} file=${TEST_FILE}"
 echo "regression-proof: $(uv --version)"
 ok=1
 for id in "${tests[@]}"; do

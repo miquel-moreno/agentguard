@@ -37,7 +37,7 @@ authorized transactions never create. Such states are not prevented. They are
   `verify_chain` (the events against the request row) and `verify_request_evidence`
   (the events against the approval, grant and refund rows);
 - the independent raw-SQL oracle that every owner-run integration scenario runs
-  (`tests/integration/invariants.py`, O1–O7).
+  (`tests/integration/invariants.py`, O1–O8).
 
 Two more limits apply to every guarantee:
 
@@ -115,7 +115,18 @@ C2 = A). It checks:
 - the grant is `ISSUED` and unexpired, and the approval is `APPROVED` and unexpired;
 - the policy version is still published;
 - the agent's scope still covers the order (TASK-015);
-- the order's balance and the cumulative per-order limit (TASK-017).
+- the order's balance and the cumulative per-order limit (TASK-017);
+- the outcome of the request's own immutable policy version (id + sha256 verified under
+  the lock) for its contractual cumulative (refunded + in-flight requests reserved
+  earlier, by `reservation_seq`, + its own amount) is not stricter than the obtained
+  effect (TASK-022, second external review R01).
+
+**T4 never executes under a less restrictive outcome than the immutable policy gives for
+the contractual cumulative at the linearization point.** A stricter outcome
+(`allow < require_approval < deny`) fails the request with `POLICY_STRICTER_AT_EXECUTION`,
+without effect; the same or a less strict one executes as obtained and never relaxes it
+(an approved request stays an approved one); an evaluation error fails closed
+(`INTEGRITY_ERROR`).
 
 The effect and the consumption are atomic after that point. A confirmed policy or
 action revocation serialises with T4 through the policy lock and the request lock.
@@ -131,7 +142,11 @@ edits are blocked by the 0011 trigger).
 - `tests/integration/test_time_contract.py` (I1–I6).
 - `tests/integration/test_revocation.py` (pause-point races in both orders).
 - `tests/integration/test_scope_guard.py` (I5, I6).
-- `tests/integration/test_cumulative_limit.py`.
+- `tests/integration/test_cumulative_limit.py` (I8: positive controls of the
+  re-evaluation).
+- `tests/regressions_db/test_r01_reservation_cancel.py` (R01: a reservation rejected or
+  expired under a non-monotone policy), `tests/integration/test_reservation_seq.py`.
+- `tests/unit/test_policy_reevaluation.py`; the oracle O8.
 - `tests/integration/test_reads.py` (replay after revocation).
 
 ### G4 — State changes are audited in the same transaction, on the service's paths

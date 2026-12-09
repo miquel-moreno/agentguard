@@ -25,7 +25,12 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   `sudo docker compose run --rm migrate python -m agentguard.cli.revoke policy --tenant acme --version <uuid> --reason-code SECURITY_INCIDENT --operator alice [--dry-run]`,
   `sudo docker compose run --rm migrate python -m agentguard.cli.revoke action --tenant acme --request <uuid> --reason-code CUSTOMER_REQUEST --operator alice [--dry-run]`.
 - Gate C8 evidence (owner, in order, `docs/RELEASE_CHECKLIST.md`): `bash scripts/regression-proof`
-  (temporary worktree of `82b59b1`: the regression file fails there, passes on HEAD; exit 0 iff so),
+  (temporary worktree of `82b59b1`: the regression file fails there, passes on HEAD; exit 0 iff so;
+  `[--old <commit>] [--file <path>]`, e.g. `--old 071c378 --file tests/regressions/test_review2_reproductions.py`;
+  refuses untracked files),
+  `bash scripts/regression-proof-db --docker "sudo docker" [--old 071c378] [--file tests/regressions_db/…]`
+  (TASK-022: worktrees of the old commit and HEAD, Compose projects `agentguard-proof-old|head`, each
+  test FAILED@old and PASSED@HEAD; exit 0 iff so, 1 otherwise, 2 preconditions),
   `python3 scripts/smoke --docker "sudo docker" [--evidence FILE]` (deletes the `agentguard`
   volumes: `down -v` first and last), gitleaks on the host in `git` mode with `.gitleaks.toml`,
   `.mailmap`, private repo, push from Windows PowerShell (no tokens in WSL), green CI.
@@ -58,8 +63,10 @@ transaction (`agentguard.persistence.roles`); a refused role → fixed line, exi
   only; one JSON line per step; `down -v` always. Unit-tested with fakes (`test_smoke_script.py`).
 - Secret scan config `.gitleaks.toml`: allowlist exactly `KNOWN_DEVELOPMENT_SECRETS` + the
   `dev-only-` marker (`tests/unit/test_gitleaks_config.py`); never widen it.
-- Regressions `tests/regressions/` (unit, in `make verify`): the auditor's reproductions; only
-  names that also exist in `82b59b1`.
+- Regressions `tests/regressions/` (unit, in `make verify`): the auditors' reproductions; only
+  names that also exist in the old commit they are proven against (`82b59b1`, `071c378` for
+  `test_review2_reproductions.py`). `tests/regressions_db/` (integration, PostgreSQL): the same rule,
+  proven with `scripts/regression-proof-db`; fixtures bound from `tests.integration.conftest`.
 - Stress evidence: `AGENTGUARD_EVIDENCE_DIR` → the stress test writes `stress.json`
   (`tests/stress_evidence.py`).
 
@@ -97,6 +104,15 @@ alembic, `bootstrap-logins`, the seed and every operator CLI (`ADMIN_SECRETS`, e
   nothing read or written (H01, TASK-014); fresh data needs a new key. Results are never
   persisted, logged or audited (`action.read_served` is `{request_id, reason_code}`).
   No `require_approval` rule for a read-only tool (B03: invalid policy, T1 `POLICY_INVALID`).
+- Cumulative contract (ROADMAP decision 2026-12-09, TASK-022): refunded + in-flight requests
+  reserved earlier (`action_requests.reservation_seq`, 0014: sequence drawn by the T1 insert under
+  the order lock, NOT NULL, UNIQUE, immutable; never `(created_at, id)`) + own amount. T4, after
+  the bound and balance checks, re-evaluates the request's own immutable policy version (id + sha256
+  under the lock) with it (`reevaluate_for_execution`): stricter (`allow < require_approval < deny`)
+  → `FAILED POLICY_STRICTER_AT_EXECUTION`, no effect; same or less strict never relaxes; errors →
+  `INTEGRITY_ERROR`. Lock order unchanged.
+- Intent client (`agentguard.client.intent`): every 2xx is validated (JSON object, UUID `id`,
+  `state` in `agentguard.domain.actions.PUBLIC_STATES`); otherwise same key and body, `NotConfirmed`.
 - Reviewer keys only (agent keys → 403): `GET /v1/approvals?status=&limit=&after=`,
   `GET /v1/approvals/{id}` (arguments = stored canonical form), `POST /v1/approvals/{id}/approve`
   (T2, then executed before the response) and `/reject` (body empty or `{}`). Other tenant,

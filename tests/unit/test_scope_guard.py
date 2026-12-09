@@ -53,6 +53,7 @@ from tests.unit.test_execution_logic import (
     GRANT_ROW,
     ORDER,
     ORDER_ROW,
+    POLICY_ROW,
     REQUEST_ROW,
 )
 
@@ -212,6 +213,7 @@ def _t4(*, subject_in_scope: bool, **overrides: Any) -> object:
         subject_in_scope=subject_in_scope,
         authorized_at=AUTHORIZED_AT,
         cumulative_before_minor=0,  # TASK-017: in limit (tests/unit/test_cumulative_limit.py)
+        policy=POLICY_ROW,  # TASK-022: tests/unit/test_policy_reevaluation.py
     )
 
 
