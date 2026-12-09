@@ -1,0 +1,2 @@
+# False positive (reviewed 2026-12-09): idempotency key fixture "intent-0f3c9a1e" in a unit test, not a credential.
+9cb340a0aef1ebae406d1c4fc9b9166a200a1a58:tests/unit/test_intent_client.py:generic-api-key:36
