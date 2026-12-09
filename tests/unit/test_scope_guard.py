@@ -45,7 +45,7 @@ from agentguard.domain.policy import (
 )
 from agentguard.domain.tools import ToolCall, validate_tool_call
 from agentguard.executor import service as executor_service
-from agentguard.persistence import locks, orders, policies
+from agentguard.persistence import cumulative, locks, orders, policies
 from agentguard.persistence.policies import decide
 from agentguard.seed import DEMO_POLICY_DOCUMENT
 from tests.unit.test_execution_logic import (
@@ -136,7 +136,10 @@ def test_u2_approval_and_read_rules_cannot_authorize_out_of_scope(
 def test_u3_the_minimal_policy_still_decides_in_scope(
     document: dict[str, Any], call: ToolCall, effect: Effect
 ) -> None:
-    decision = evaluate(parse_policy(document), META, call, IN_SCOPE)
+    # TASK-017: a refund carries its cumulative amount (here the first refund on the
+    # order: its own 1 000); orders.read ignores it.
+    facts = dataclasses.replace(IN_SCOPE, cumulative_minor=1_000)
+    decision = evaluate(parse_policy(document), META, call, facts)
     assert decision == Decision(
         effect, "ONLY_TOOL", "only-tool", META.policy_version_id, META.policy_sha256
     )
@@ -205,7 +208,10 @@ def _t4(*, subject_in_scope: bool, **overrides: Any) -> object:
     }
     values.update(overrides)
     return decide_execution(
-        **values, subject_in_scope=subject_in_scope, authorized_at=AUTHORIZED_AT
+        **values,
+        subject_in_scope=subject_in_scope,
+        authorized_at=AUTHORIZED_AT,
+        cumulative_before_minor=0,  # TASK-017: in limit (tests/unit/test_cumulative_limit.py)
     )
 
 
@@ -326,6 +332,11 @@ class _LockingConnection:
             )
         elif statement is locks._LOCK_SHARED:
             row = None
+        elif statement is locks._LOCK_EXCLUSIVE:  # TASK-017: T1's order lock
+            assert params["namespace"] == locks.ORDER_LOCK_NAMESPACE
+            row = None
+        elif statement is cumulative.T1_CUMULATIVE_BEFORE:  # TASK-017: nothing before it
+            row = 0
         elif statement is policies._POLICY_STATUS:
             row = "published"
         elif statement is policies._SELECT_POLICY_CONTENT:
@@ -342,7 +353,9 @@ class _LockingConnection:
             )
         else:
             raise AssertionError(f"unexpected statement {statement}")
-        return SimpleNamespace(one_or_none=lambda: row, scalar_one_or_none=lambda: row)
+        return SimpleNamespace(
+            one_or_none=lambda: row, scalar_one_or_none=lambda: row, scalar_one=lambda: row
+        )
 
 
 def test_t1_decides_on_the_document_and_hash_read_under_the_lock() -> None:

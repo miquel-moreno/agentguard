@@ -113,4 +113,5 @@ def test_fixture_category_counts() -> None:
         "argument_validation": 10,
         "policy_invalid": 8,
         "precedence": 7,
+        "cumulative": 9,  # TASK-017 (M01): thresholds on the per-order cumulative amount
     }

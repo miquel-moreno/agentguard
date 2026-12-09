@@ -592,8 +592,10 @@ def test_f12_crash_after_the_sweep_leaves_the_policy_and_requests_untouched(
     tenant: Tenant,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    pending = pending_approval(gateway_engine, tenant)
+    # TASK-017: the allow-band request first; created after the pending 6 000 on the
+    # same order, its cumulative amount (7 000) would need approval.
     running, grant_id = executing(gateway_engine, tenant)
+    pending = pending_approval(gateway_engine, tenant)
     events_before = _tenant_events(module_engine, tenant)
     argv = [
         "policy",

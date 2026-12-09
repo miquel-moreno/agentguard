@@ -3,9 +3,13 @@
 Problem bodies never contain request input: titles and details are fixed strings, and
 extension members (`code`, `errors`) carry machine codes and field locations only.
 
-Any SQLAlchemyError that escapes a route or dependency becomes a fixed 503 (fail closed:
-the transaction was not committed, so nothing was recorded). Only the exception type is
-logged, never its message, which can quote SQL or values.
+Any SQLAlchemyError that escapes a route or dependency becomes a fixed 503
+`DATABASE_UNAVAILABLE`. The failing transaction is rolled back, but an earlier one of
+the same call may have committed (T1 before R fails, F15), and a commit may succeed
+with its answer lost. So the detail never claims that nothing was recorded (TASK-017,
+external audit finding M05): it says the outcome could not be completed or confirmed
+and tells the client to replay the same Idempotency-Key, never to create a new request.
+Only the exception type is logged, never its message, which can quote SQL or values.
 """
 
 import json
@@ -22,6 +26,12 @@ logger = get_logger(__name__)
 
 PROBLEM_JSON = "application/problem+json"
 _STANDARD_MEMBERS = frozenset({"type", "title", "status", "detail", "instance"})
+
+# Fixed text (M05): makes no claim about what was or was not written.
+DATABASE_UNAVAILABLE_DETAIL = (
+    "The request could not be completed or confirmed. Retry with the same "
+    "Idempotency-Key to read its outcome; do not create a new request."
+)
 
 
 class ProblemError(Exception):
@@ -68,7 +78,7 @@ def database_unavailable() -> ProblemError:
     return ProblemError(
         503,
         "Service Unavailable",
-        "The database could not complete the request. Nothing was recorded.",
+        DATABASE_UNAVAILABLE_DETAIL,
         extensions={"code": "DATABASE_UNAVAILABLE"},
     )
 

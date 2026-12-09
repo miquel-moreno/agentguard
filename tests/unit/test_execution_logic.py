@@ -71,6 +71,9 @@ REQUEST_ROW = LockedRequest(
     state=ActionState.EXECUTING,
     effect="allow",
     policy_version_id=POLICY,
+    # TASK-017: the first refund on its order (nothing refunded or in flight before it);
+    # with `cumulative_before_minor=0` below, the cumulative re-check passes.
+    cumulative_minor=1000,
 )
 GRANT_ROW = LockedGrant(
     id=GRANT,
@@ -99,6 +102,8 @@ def _decide(
         approval,
         subject_in_scope=True,
         authorized_at=AUTHORIZED_AT,
+        # TASK-017: the cumulative re-check is exercised in tests/unit/test_cumulative_limit.py.
+        cumulative_before_minor=0,
     )
 
 

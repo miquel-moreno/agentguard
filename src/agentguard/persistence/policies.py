@@ -23,8 +23,20 @@ the content by id under the lock (`_SELECT_POLICY_CONTENT`). T2-T4 and R lock th
 version too but read only its status, never its content. A published version's content
 cannot change anyway (0011 trigger), so the read under the lock is what the decision,
 its hash and its version id are bound to.
+
+Since TASK-017 (audit finding M01, PO decision C4 = B) T1 of a `refund.create` request
+whose policy was loaded takes the order's exclusive advisory lock right after the
+shared policy lock (lock order: policy -> order advisory -> request rows), computes the
+order's cumulative amount (`persistence.cumulative`) and passes it to the evaluator as
+`Facts.cumulative_minor`; `decide_request` returns it with the decision so that T1
+records exactly the amount the thresholds saw. The lock is taken for every such request,
+also when the order turns out to be outside the agent's scope (the guard then denies
+before any rule): taking it does not depend on what the facts say, and it is harmless.
+When no trustworthy policy exists (NO_POLICY, POLICY_INTEGRITY_ERROR, POLICY_INVALID)
+the request is denied before any rule: no order lock, no cumulative (recorded NULL).
 """
 
+import dataclasses
 import uuid
 from dataclasses import dataclass
 from typing import Literal
@@ -36,9 +48,10 @@ from agentguard.domain.canonical import NonCanonicalValueError, sha256_hex
 from agentguard.domain.evaluator import Decision, PolicyMeta, deny, evaluate
 from agentguard.domain.policy import PolicyDocument, PolicyInvalidError, parse_policy
 from agentguard.domain.strict_json import StrictJsonError, parse_strict_json
-from agentguard.domain.tools import ToolCall
+from agentguard.domain.tools import CUMULATIVE_AMOUNT_TOOL, RefundCreateArgsV1, ToolCall
+from agentguard.persistence.cumulative import cumulative_before_t1
 from agentguard.persistence.facts import gather_facts
-from agentguard.persistence.locks import lock_policy_shared
+from agentguard.persistence.locks import lock_order_exclusive, lock_policy_shared
 from agentguard.testing.hooks import T1_AFTER_POLICY_LOCK, pause_point
 
 MAX_POLICY_DOCUMENT_BYTES = 256 * 1024
@@ -169,14 +182,46 @@ def load_locked_policy(
     return _NO_POLICY
 
 
-def decide(connection: Connection, principal: Principal, call: ToolCall) -> Decision:
-    """Decide `call` for `principal` under its tenant's published policy (fail closed).
+@dataclass(frozen=True, slots=True)
+class Decided:
+    decision: Decision
+    # The amount the thresholds compared (`refund.create` with a loaded policy), else
+    # None. T1 records it in `action_requests.cumulative_minor`.
+    cumulative_minor: int | None
 
-    The policy version's shared lock is held from here until the caller's transaction
-    (T1) ends (`load_locked_policy`).
+
+def _locked_cumulative(connection: Connection, principal: Principal, call: ToolCall) -> int | None:
+    """T1's order lock and cumulative amount for a `refund.create` call, else None."""
+    args = call.args
+    if call.tool_id != CUMULATIVE_AMOUNT_TOOL or not isinstance(args, RefundCreateArgsV1):
+        return None
+    lock_order_exclusive(connection, args.order_id)
+    before = cumulative_before_t1(connection, principal.tenant_id, args.order_id)
+    return before + args.amount_minor
+
+
+def decide_request(connection: Connection, principal: Principal, call: ToolCall) -> Decided:
+    """Decide `call` for `principal` under its tenant's published policy (fail closed),
+    returning the cumulative amount the decision used (see the module docstring).
+
+    The policy version's shared lock (`load_locked_policy`) and, for `refund.create`,
+    the order's exclusive advisory lock are held from here until the caller's
+    transaction (T1) ends.
     """
     loaded = load_locked_policy(connection, principal.tenant_id)
     if isinstance(loaded, PolicyUnavailable):
-        return loaded.decision()
-    facts = gather_facts(connection, principal, call)
-    return evaluate(loaded.document, loaded.meta, call, facts)
+        return Decided(loaded.decision(), None)
+    cumulative = _locked_cumulative(connection, principal, call)
+    facts = dataclasses.replace(
+        gather_facts(connection, principal, call), cumulative_minor=cumulative
+    )
+    return Decided(evaluate(loaded.document, loaded.meta, call, facts), cumulative)
+
+
+def decide(connection: Connection, principal: Principal, call: ToolCall) -> Decision:
+    """Decide `call` for `principal` under its tenant's published policy (fail closed).
+
+    The decision of `decide_request`; the locks are held until the caller's transaction
+    (T1) ends.
+    """
+    return decide_request(connection, principal, call).decision

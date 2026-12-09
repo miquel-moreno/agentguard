@@ -24,6 +24,13 @@ OTHER_TENANT = Facts(subject_in_scope=False, resource_tenant_matches=False)
 DEMO = parse_policy(DEMO_POLICY_DOCUMENT)
 
 
+def first(amount: int) -> Facts:
+    """In scope, and the first refund on its order (TASK-017): nothing refunded or in
+    flight before it, so the cumulative amount the thresholds see is the call's own.
+    Cumulative behaviour itself: tests/unit/test_cumulative_limit.py."""
+    return Facts(subject_in_scope=True, resource_tenant_matches=True, cumulative_minor=amount)
+
+
 def refund(amount: int, currency: str = "EUR") -> ToolCall:
     return validate_tool_call(
         "refund.create", 1, {"order_id": ORDER, "amount_minor": amount, "currency": currency}
@@ -57,17 +64,17 @@ def outcome(decision: Decision) -> tuple[str, str, str | None]:
 
 
 def test_demo_bands() -> None:
-    assert outcome(evaluate(DEMO, META, refund(5000), IN_SCOPE)) == (
+    assert outcome(evaluate(DEMO, META, refund(5000), first(5000))) == (
         "allow",
         "REFUND_WITHIN_AUTO_LIMIT",
         "refund-allow-small",
     )
-    assert outcome(evaluate(DEMO, META, refund(5001), IN_SCOPE)) == (
+    assert outcome(evaluate(DEMO, META, refund(5001), first(5001))) == (
         "require_approval",
         "REFUND_NEEDS_APPROVAL",
         "refund-require-approval",
     )
-    assert outcome(evaluate(DEMO, META, refund(20001), IN_SCOPE)) == (
+    assert outcome(evaluate(DEMO, META, refund(20001), first(20001))) == (
         "deny",
         "REFUND_ABOVE_APPROVAL_LIMIT",
         "refund-deny-above-approval-limit",
@@ -95,7 +102,7 @@ def test_out_of_scope_call_is_denied_by_the_guard_with_meta() -> None:
 
 def test_no_matching_rule_is_deny_with_meta() -> None:
     # In scope, but no demo rule matches a USD refund: the default deny (TASK-016).
-    decision = evaluate(DEMO, META, refund(4999, "USD"), IN_SCOPE)
+    decision = evaluate(DEMO, META, refund(4999, "USD"), first(4999))
     assert decision == Decision("deny", "NO_MATCHING_RULE", None, *_meta())
 
 
@@ -108,17 +115,17 @@ def test_deny_beats_require_approval_and_allow_regardless_of_order() -> None:
         rule("r", "require_approval"),
         rule("d", "deny"),
     )
-    assert outcome(evaluate(document, META, refund(1), IN_SCOPE)) == ("deny", "DENY_D", "d")
+    assert outcome(evaluate(document, META, refund(1), first(1))) == ("deny", "DENY_D", "d")
 
 
 def test_require_approval_beats_allow_regardless_of_order() -> None:
     document = policy(rule("a", "allow"), rule("r", "require_approval"))
-    assert outcome(evaluate(document, META, refund(1), IN_SCOPE))[0] == "require_approval"
+    assert outcome(evaluate(document, META, refund(1), first(1)))[0] == "require_approval"
 
 
 def test_non_matching_deny_does_not_block_allow() -> None:
     document = policy(rule("d", "deny", {"type": "amount_gt", "value": 100}), rule("a", "allow"))
-    assert outcome(evaluate(document, META, refund(100), IN_SCOPE)) == ("allow", "ALLOW_A", "a")
+    assert outcome(evaluate(document, META, refund(100), first(100))) == ("allow", "ALLOW_A", "a")
 
 
 @pytest.mark.parametrize("effect", ["allow", "require_approval", "deny"])
@@ -128,7 +135,7 @@ def test_first_matching_rule_of_the_winning_effect_is_reported(effect: str) -> N
         rule("x-first", effect),
         rule("x-second", effect),
     )
-    assert evaluate(document, META, refund(1), IN_SCOPE).rule_id == "x-first"
+    assert evaluate(document, META, refund(1), first(1)).rule_id == "x-first"
 
 
 def test_later_deny_is_reported_over_earlier_allows_and_approvals() -> None:
@@ -138,8 +145,8 @@ def test_later_deny_is_reported_over_earlier_allows_and_approvals() -> None:
         rule("d1", "deny", {"type": "amount_gt", "value": 10}),
         rule("d2", "deny"),
     )
-    assert outcome(evaluate(document, META, refund(11), IN_SCOPE)) == ("deny", "DENY_D1", "d1")
-    assert outcome(evaluate(document, META, refund(10), IN_SCOPE)) == ("deny", "DENY_D2", "d2")
+    assert outcome(evaluate(document, META, refund(11), first(11))) == ("deny", "DENY_D1", "d1")
+    assert outcome(evaluate(document, META, refund(10), first(10))) == ("deny", "DENY_D2", "d2")
 
 
 # --- conditions --------------------------------------------------------------------------
@@ -159,10 +166,10 @@ def test_amount_and_currency_conditions_are_false_without_those_args() -> None:
 def test_amount_boundaries_are_exact() -> None:
     gt = policy(rule("gt", "allow", {"type": "amount_gt", "value": 5000}))
     lte = policy(rule("lte", "allow", {"type": "amount_lte", "value": 5000}))
-    assert evaluate(gt, META, refund(5000), IN_SCOPE).effect == "deny"
-    assert evaluate(gt, META, refund(5001), IN_SCOPE).effect == "allow"
-    assert evaluate(lte, META, refund(5000), IN_SCOPE).effect == "allow"
-    assert evaluate(lte, META, refund(5001), IN_SCOPE).effect == "deny"
+    assert evaluate(gt, META, refund(5000), first(5000)).effect == "deny"
+    assert evaluate(gt, META, refund(5001), first(5001)).effect == "allow"
+    assert evaluate(lte, META, refund(5000), first(5000)).effect == "allow"
+    assert evaluate(lte, META, refund(5001), first(5001)).effect == "deny"
 
 
 def test_tool_is_does_not_match_other_tools() -> None:
@@ -173,7 +180,7 @@ def test_tool_is_does_not_match_other_tools() -> None:
 @pytest.mark.parametrize(
     ("facts", "effect"),
     [
-        (Facts(subject_in_scope=True, resource_tenant_matches=True), "allow"),
+        (first(1), "allow"),  # TASK-017: in scope, with the refund's cumulative amount
         (Facts(subject_in_scope=False, resource_tenant_matches=True), "deny"),
         (Facts(subject_in_scope=True, resource_tenant_matches=False), "deny"),
         (Facts(subject_in_scope=False, resource_tenant_matches=False), "deny"),
@@ -210,7 +217,7 @@ def test_failing_condition_yields_evaluation_error(
 
     monkeypatch.setattr(evaluator, "_holds", boom)
     with caplog.at_level(logging.ERROR, logger="agentguard.domain.evaluator"):
-        decision = evaluate(DEMO, META, refund(1), IN_SCOPE)
+        decision = evaluate(DEMO, META, refund(1), first(1))
 
     assert decision == Decision("deny", "EVALUATION_ERROR", None, *_meta())
     assert "RuntimeError" in caplog.text
@@ -227,7 +234,7 @@ def test_unknown_condition_object_yields_evaluation_error() -> None:
         id="bad", effect="allow", reason_code="BAD_RULE", conditions=[Injected()]
     )
     document = PolicyDocument.model_construct(schema_version=1, rules=[bad_rule])
-    assert evaluate(document, META, refund(1), IN_SCOPE).reason_code == "EVALUATION_ERROR"
+    assert evaluate(document, META, refund(1), first(1)).reason_code == "EVALUATION_ERROR"
 
 
 def test_failure_after_an_allow_match_still_denies(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -246,7 +253,7 @@ def test_failure_after_an_allow_match_still_denies(monkeypatch: pytest.MonkeyPat
         return real_holds(*args)
 
     monkeypatch.setattr(evaluator, "_holds", fail_on_second_check)
-    assert evaluate(document, META, refund(1), IN_SCOPE).reason_code == "EVALUATION_ERROR"
+    assert evaluate(document, META, refund(1), first(1)).reason_code == "EVALUATION_ERROR"
     assert calls["n"] == 2
 
 
@@ -256,12 +263,13 @@ def test_evaluate_document_rejects_invalid_policy() -> None:
 
 
 def test_evaluate_document_evaluates_a_valid_policy() -> None:
-    decision = evaluate_document(DEMO_POLICY_DOCUMENT, META, refund(1), IN_SCOPE)
+    decision = evaluate_document(DEMO_POLICY_DOCUMENT, META, refund(1), first(1))
     assert outcome(decision) == ("allow", "REFUND_WITHIN_AUTO_LIMIT", "refund-allow-small")
 
 
 def test_evaluation_is_deterministic() -> None:
-    calls = [refund(a) for a in (1, 5000, 5001, 20000, 20001)] + [read_order()]
-    first = [evaluate(DEMO, META, call, IN_SCOPE) for call in calls]
+    amounts = (1, 5000, 5001, 20000, 20001)
+    calls = [(refund(a), first(a)) for a in amounts] + [(read_order(), IN_SCOPE)]
+    initial = [evaluate(DEMO, META, call, facts) for call, facts in calls]
     for _ in range(3):
-        assert [evaluate(DEMO, META, call, IN_SCOPE) for call in calls] == first
+        assert [evaluate(DEMO, META, call, facts) for call, facts in calls] == initial

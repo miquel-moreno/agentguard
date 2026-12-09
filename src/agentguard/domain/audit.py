@@ -165,6 +165,10 @@ _SPECS = (
         (_T2, _GATEWAY_END, _T4, _T4_APPROVAL, _OPERATOR_REVOCATION),
         ActionState.REVOKED,
     ),
+    # T4 conclusions without an effect that are not expiry, revocation or integrity:
+    # UNSUPPORTED_TOOL, ORDER_NOT_FOUND, CURRENCY_MISMATCH, CUMULATIVE_LIMIT_EXCEEDED
+    # (TASK-017; the payload carries the reason code only, never an amount) and
+    # INSUFFICIENT_REFUNDABLE_BALANCE.
     EventSpec(EventType.FAILED, _SERVICE, (_T4, _T4_APPROVAL), ActionState.FAILED),
     EventSpec(EventType.INTEGRITY_ERROR, _SERVICE, (_T4, _T4_APPROVAL), ActionState.FAILED),
     EventSpec(EventType.OUTCOME_UNKNOWN, _SERVICE, (_GATEWAY_END,), ActionState.UNKNOWN),

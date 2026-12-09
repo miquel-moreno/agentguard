@@ -685,9 +685,11 @@ def _all_kinds(
     _expire_grant(admin, executing_grant, seconds_ago=120)
     authorized = _authorized(gateway_engine, tenant)
     _age_request(admin, authorized.id)
+    # TASK-017: the allow-band refund before the 6 000 ones (after them its cumulative
+    # amount on the order, 10 000, would need approval).
+    succeeded = _succeeded_with_lost_response(gateway_engine, executor_engine, tenant)
     pending = _pending_approval(gateway_engine, tenant)
     _expire_approval(admin, pending.id)
-    succeeded = _succeeded_with_lost_response(gateway_engine, executor_engine, tenant)
     denied: StoredAction = _submit(gateway_engine, tenant.agent, tenant.order_id, DENY_AMOUNT)
     fresh_pending = _pending_approval(gateway_engine, tenant)  # deadline not reached
     return {

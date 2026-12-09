@@ -17,7 +17,9 @@
    re-check that the order is in the request's tenant and its customer still in the
    requesting agent's scope (`subject_in_scope`, the query of the T1 facts; TASK-015;
    scope rows are read, not locked: a change committed after this read does not stop
-   this T4), and let `agentguard.domain.execution.decide_execution` decide at
+   this T4), for `refund.create` re-read the order's cumulative amount before this
+   request under the order row lock (`persistence.cumulative.cumulative_before_t4`,
+   TASK-017), and let `agentguard.domain.execution.decide_execution` decide at
    `authorized_at` (strict: a deadline is met iff `authorized_at < expires_at`);
 4. apply the decision, with no pause point, sleep or other I/O between the check and
    the writes:
@@ -36,8 +38,11 @@
    commit latency (or a pause at `t4.before_commit`). `consumed_at` therefore records
    the authorization instant, not the commit time.
 
-Every conditional UPDATE must hit exactly one row; anything else raises and rolls the
-whole transaction back. Audit payloads hold ids and reason codes, never argument values.
+Every conditional UPDATE must hit exactly one row; anything else raises
+`InvariantViolationError` and rolls the whole transaction back; the executor app answers
+it with a fixed 503 (TASK-017, M05), which the gateway records as UNKNOWN. Audit
+payloads hold ids and reason codes, never argument values or amounts
+(`CUMULATIVE_LIMIT_EXCEEDED` is audited as `action.failed` with the reason code only).
 """
 
 import datetime
@@ -62,6 +67,8 @@ from agentguard.domain.execution import (
     Refuse,
     decide_execution,
 )
+from agentguard.domain.tools import CUMULATIVE_AMOUNT_TOOL
+from agentguard.persistence.cumulative import cumulative_before_t4
 from agentguard.persistence.locks import lock_policy_shared
 from agentguard.persistence.orders import get_agent_order
 from agentguard.testing.hooks import T4_AFTER_LOCKS, T4_BEFORE_COMMIT, pause_point
@@ -106,7 +113,7 @@ _READ_POLICY_ID = text(
 )
 _LOCK_REQUEST = text(
     "SELECT id, tenant_id, agent_id, tool_id, tool_version, resource_id, args_canonical, "
-    "args_fingerprint, state, effect, policy_version_id, correlation_id "
+    "args_fingerprint, state, effect, policy_version_id, correlation_id, cumulative_minor "
     "FROM action_requests WHERE tenant_id = :tenant_id AND id = :id FOR UPDATE"
 )
 _LOCK_GRANT = text("SELECT id FROM execution_grants WHERE id = :grant_id FOR UPDATE")
@@ -175,6 +182,7 @@ class _Locked:
     approval: LockedApproval | None
     subject_in_scope: bool
     authorized_at: datetime.datetime  # the one clock reading, after every lock is held
+    cumulative_before_minor: int | None  # read under the order row lock (TASK-017)
 
 
 def subject_in_scope(connection: Connection, request: LockedRequest) -> bool:
@@ -204,7 +212,18 @@ def _to_request(row: Row[Any]) -> LockedRequest:
         state=ActionState(row.state),
         effect=str(row.effect),
         policy_version_id=row.policy_version_id,
+        cumulative_minor=None if row.cumulative_minor is None else int(row.cumulative_minor),
     )
+
+
+def cumulative_before(
+    connection: Connection, request: LockedRequest, order: LockedOrder | None
+) -> int | None:
+    """T4's cumulative re-read (TASK-017): only for a `refund.create` request whose order
+    row is locked; None otherwise (the decision fails closed if it gets that far)."""
+    if request.tool_id != CUMULATIVE_AMOUNT_TOOL or order is None:
+        return None
+    return cumulative_before_t4(connection, request.tenant_id, order.id, request.id)
 
 
 def _lock_and_read(connection: Connection, grant_id: uuid.UUID) -> _Locked | None:
@@ -261,6 +280,7 @@ def _lock_and_read(connection: Connection, grant_id: uuid.UUID) -> _Locked | Non
         ).scalar_one_or_none()
     request = _to_request(request_row)
     in_scope = subject_in_scope(connection, request)  # after the pause point, like the rest
+    before = cumulative_before(connection, request, order)  # under the order row lock
     return _Locked(
         grant,
         request,
@@ -270,6 +290,7 @@ def _lock_and_read(connection: Connection, grant_id: uuid.UUID) -> _Locked | Non
         approval,
         in_scope,
         authorized_at,
+        before,
     )
 
 
@@ -394,6 +415,7 @@ def _execute_grant(connection: Connection, grant_id: uuid.UUID) -> ExecutionOutc
         locked.approval,
         subject_in_scope=locked.subject_in_scope,
         authorized_at=locked.authorized_at,
+        cumulative_before_minor=locked.cumulative_before_minor,
     )
     request = locked.request
     if isinstance(decision, Refuse):

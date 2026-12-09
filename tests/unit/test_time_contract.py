@@ -76,6 +76,7 @@ def _t4(
         approval,
         subject_in_scope=True,
         authorized_at=authorized_at,
+        cumulative_before_minor=0,  # TASK-017: in limit (tests/unit/test_cumulative_limit.py)
     )
 
 

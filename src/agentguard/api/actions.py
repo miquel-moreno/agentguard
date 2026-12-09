@@ -18,7 +18,8 @@ request input (only fixed text, machine codes and field locations):
 6. transaction T1 in the store: replay (200) / conflict (409) / decide + insert (201);
    a `require_approval` decision also inserts its PENDING approval in the same
    transaction (TASK-009; reviewers decide it through api.approvals);
-   database errors become 503 through the global handler, with nothing recorded;
+   database errors become 503 through the global handler; the 503 makes no claim about
+   what was written and tells the client to replay the same key (TASK-017, M05);
 7. new AUTHORIZED request only: dispatch (T3 + executor call), never failing the
    response once T1 has committed.
 

@@ -11,6 +11,7 @@ Amounts follow the demo policy: <= 5000 allow, 5001-20000 require_approval, abov
 Owner-run only: `sudo docker compose --profile test run --rm tests`.
 """
 
+import dataclasses
 import json
 import threading
 import uuid
@@ -218,6 +219,22 @@ def _as_admin(admin: Engine, *statements: str, **params: Any) -> None:
     with admin.begin() as connection:
         for statement in statements:
             connection.execute(text(statement), params)
+
+
+def _sibling_order(admin: Engine, tenant: Tenant) -> Tenant:
+    """The tenant with a fresh order of the same customer, total and currency (TASK-017:
+    refunds on one order count together, so independent approvals need their own)."""
+    order_id = uuid.uuid4()
+    _as_admin(
+        admin,
+        "INSERT INTO orders (id, tenant_id, customer_id, total_minor, currency) "
+        "SELECT :new_id, tenant_id, customer_id, total_minor, currency FROM orders "
+        "WHERE tenant_id = :tenant_id AND id = :order_id",
+        new_id=order_id,
+        tenant_id=tenant.tenant_id,
+        order_id=tenant.order_id,
+    )
+    return dataclasses.replace(tenant, order_id=order_id)
 
 
 def _expire_approval(admin: Engine, approval_id: uuid.UUID) -> None:
@@ -774,7 +791,10 @@ def test_list_shows_own_tenant_permitted_unexpired_pending_and_paginates(
 ) -> None:
     client, _executor = api
     agent_key = _agent_key(module_engine, tenant)
-    submitted = [uuid.UUID(_submit_via_api(client, agent_key, tenant)["id"]) for _ in range(5)]
+    # TASK-017: one order per request; five 6 000 refunds on one order would reach the
+    # deny band (cumulative 24 000) at the fourth.
+    orders = [tenant] + [_sibling_order(module_engine, tenant) for _ in range(4)]
+    submitted = [uuid.UUID(_submit_via_api(client, agent_key, o)["id"]) for o in orders]
     approval_ids = [_approval_of(module_engine, r).id for r in submitted]
     _expire_approval(module_engine, approval_ids[2])  # PENDING past its deadline: hidden
     other = make_tenant(module_engine, total_minor=12_000)

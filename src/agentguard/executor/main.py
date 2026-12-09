@@ -14,7 +14,10 @@ Checks, in order:
 3. transaction T4 (`agentguard.executor.service`): 200 with
    `{grant_id, request_id, state, reason_code}` when it decided an outcome; 409 when it
    refused (unknown, used or expired grant; request not executing), nothing changed;
-   503 on database errors (rolled back, nothing recorded).
+   503 on database errors (T4 rolled back) and on `InvariantViolationError` (a
+   conditional update under held locks, e.g. the grant's conditional consumption, did
+   not hit exactly one row: T4 rolled back; TASK-017, audit finding M05). Both are
+   fixed bodies; the gateway turns any non-200 answer into UNKNOWN.
 
 The token protects the executor; the internal network is defence in depth only.
 Problem bodies never contain request input. The gateway's `X-Correlation-Id` (the
@@ -34,18 +37,23 @@ from fastapi.responses import JSONResponse, Response
 from sqlalchemy import Engine
 
 from agentguard.api.correlation import CorrelationIdMiddleware
-from agentguard.api.problems import ProblemError, install_problem_handlers
+from agentguard.api.problems import ProblemError, install_problem_handlers, problem_response
 from agentguard.config import Settings, refuse_test_hooks_outside_test, require_executor_token
 from agentguard.correlation import get_logger
 from agentguard.db import build_engine
 from agentguard.domain.strict_json import StrictJsonError, parse_strict_json
 from agentguard.executor.client import EXECUTIONS_PATH, ExecutionResult, result_body
-from agentguard.executor.service import EngineExecutionStore, ExecutionStore
+from agentguard.executor.service import (
+    EngineExecutionStore,
+    ExecutionStore,
+    InvariantViolationError,
+)
 
 logger = get_logger(__name__)
 
 MAX_EXECUTION_BODY_BYTES = 1024
 UNAUTHORIZED_DETAIL = "Missing or invalid service credentials."
+EXECUTION_NOT_CONFIRMED_DETAIL = "The execution could not be completed or confirmed."
 
 _HEX = "[0-9a-fA-F]"
 _UUID_TEXT = re.compile(f"{_HEX}{{8}}-{_HEX}{{4}}-{_HEX}{{4}}-{_HEX}{{4}}-{_HEX}{{12}}")
@@ -64,6 +72,22 @@ def _bad_request() -> ProblemError:
         'The body must be exactly {"grant_id": "<uuid>"}.',
         extensions={"code": "INVALID_REQUEST"},
     )
+
+
+def execution_not_confirmed() -> ProblemError:
+    """The fixed 503 for an InvariantViolationError (T4 rolled back). Echoes nothing."""
+    return ProblemError(
+        503,
+        "Service Unavailable",
+        EXECUTION_NOT_CONFIRMED_DETAIL,
+        extensions={"code": "EXECUTION_NOT_CONFIRMED"},
+    )
+
+
+async def _handle_invariant_violation(_request: Request, exc: Exception) -> Response:
+    # Only the type is logged: the message may name ids.
+    logger.error("execution invariant violated: %s", type(exc).__name__)
+    return problem_response(execution_not_confirmed())
 
 
 def token_matches(header_values: list[str], expected: bytes) -> bool:
@@ -152,6 +176,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.engine = engine
     app.state.service_token = token.get_secret_value().encode("utf-8")
     install_problem_handlers(app)
+    app.add_exception_handler(InvariantViolationError, _handle_invariant_violation)
     app.add_middleware(CorrelationIdMiddleware)
     app.include_router(router)
     return app

@@ -64,6 +64,10 @@ ACME_AGENT = Principal(ACME, "acme", PrincipalType.AGENT, ACME_AGENT_ID, "suppor
 ORDER_1 = seed_id("acme/order-1")  # customer ada (in scope), total 3000
 ORDER_2 = seed_id("acme/order-2")  # customer ben (in scope), total 12000
 ORDER_3 = seed_id("acme/order-3")  # customer ada (in scope), total 25000, only refunded once
+# Customer ben (in scope), total 50000; no committed request in this module. TASK-017: the
+# rolled-back repository tests below expect an allow-band AUTHORIZED; on ORDER_1 the
+# requests committed earlier in this module now count towards the cumulative amount.
+ORDER_4 = seed_id("acme/order-4")
 DEMO_SHA = sha256_hex(DEMO_POLICY_DOCUMENT)
 
 
@@ -465,7 +469,7 @@ def test_get_is_an_identical_404_outside_the_agent(
 def test_gateway_role_can_run_t1_and_read_back(db: Connection) -> None:
     set_local_role(db, GATEWAY)
 
-    result = submit_action(db, ACME_AGENT, _refund_call(ORDER_1, 500), _new_key(), uuid.uuid4())
+    result = submit_action(db, ACME_AGENT, _refund_call(ORDER_4, 500), _new_key(), uuid.uuid4())
 
     assert result.created
     assert result.action.state is ActionState.AUTHORIZED
@@ -474,7 +478,7 @@ def test_gateway_role_can_run_t1_and_read_back(db: Connection) -> None:
 
 def test_replay_never_re_evaluates_the_policy(db: Connection) -> None:
     key = _new_key()
-    call = _refund_call(ORDER_1, 1_000)
+    call = _refund_call(ORDER_4, 1_000)
     first = submit_action(db, ACME_AGENT, call, key, uuid.uuid4())
     assert first.action.state is ActionState.AUTHORIZED
 
@@ -498,7 +502,7 @@ def test_replay_never_re_evaluates_the_policy(db: Connection) -> None:
 
 
 def _authorized_request(db: Connection) -> uuid.UUID:
-    result = submit_action(db, ACME_AGENT, _refund_call(ORDER_1, 700), _new_key(), uuid.uuid4())
+    result = submit_action(db, ACME_AGENT, _refund_call(ORDER_4, 700), _new_key(), uuid.uuid4())
     assert result.action.state is ActionState.AUTHORIZED
     return result.action.id
 

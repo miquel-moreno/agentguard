@@ -748,16 +748,19 @@ def test_revoke_policy_revokes_every_open_request_once_and_then_fails_closed(
     api: TestClient,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # TASK-017: the allow-band requests first (cumulative 1 000 to 4 000 on the order),
+    # then the approval-band ones (10 000 and 16 000); created after the two 6 000
+    # requests, the allow-band ones would need approval.
+    allowed = authorized(gateway_engine, tenant)
+    running, running_grant = executing(gateway_engine, tenant)
+    done = succeeded(gateway_engine, executor_engine, tenant)
+    lost, lost_grant = unknown(gateway_engine, executor_engine, tenant)
     pending = pending_approval(gateway_engine, tenant)
     approved = pending_approval(gateway_engine, tenant)
     approved_approval, _ = approval_of(module_engine, approved.id)
     reviewed = approve(gateway_engine, reviewer, approved_approval)
     assert reviewed is not None and reviewed.action.state is ActionState.AUTHORIZED
-    allowed = authorized(gateway_engine, tenant)
-    running, running_grant = executing(gateway_engine, tenant)
-    done = succeeded(gateway_engine, executor_engine, tenant)
     denied = submit(gateway_engine, tenant.agent, tenant.order_id, DENY_AMOUNT)
-    lost, lost_grant = unknown(gateway_engine, executor_engine, tenant)
     revocable = {pending.id, approved.id, allowed.id, running.id}
 
     # Dry run: the same decisions, nothing written.

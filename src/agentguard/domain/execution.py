@@ -33,8 +33,15 @@ the first failure wins:
    linearization point: a scope change committed before this read stops the effect,
    one committed after it does not;
 7. the tool has an executor handler (an effectful tool without one: `FAILED
-   UNSUPPORTED_TOOL`), the order exists in the request's tenant, the
-   currencies match and the refundable balance suffices (else `FAILED`).
+   UNSUPPORTED_TOOL`), the order exists in the request's tenant and the currencies
+   match (else `FAILED`);
+8. the cumulative amount per order (TASK-017, audit finding M01, PO decision C4 = B):
+   the amount T1 serialized before this request, re-read under the order row lock
+   (`cumulative_before_minor`, see `persistence.cumulative`), plus this request's
+   verified amount, must not exceed the `cumulative_minor` T1 recorded and decided on.
+   Greater, a recorded NULL (a pre-0012 `refund.create` row) or a current value that
+   could not be computed: `FAILED CUMULATIVE_LIMIT_EXCEEDED`, no effect;
+9. the refundable balance suffices (else `FAILED INSUFFICIENT_REFUNDABLE_BALANCE`).
 
 Only when all pass does the service apply the effect, and it consumes the grant with a
 conditional update bound to the same instant (`consumed_at = authorized_at`, only while
@@ -87,6 +94,7 @@ class ReasonCode(StrEnum):
     UNSUPPORTED_TOOL = "UNSUPPORTED_TOOL"
     ORDER_NOT_FOUND = "ORDER_NOT_FOUND"
     CURRENCY_MISMATCH = "CURRENCY_MISMATCH"
+    CUMULATIVE_LIMIT_EXCEEDED = "CUMULATIVE_LIMIT_EXCEEDED"  # TASK-017
     INSUFFICIENT_REFUNDABLE_BALANCE = "INSUFFICIENT_REFUNDABLE_BALANCE"
 
 
@@ -113,6 +121,9 @@ class LockedRequest:
     state: ActionState
     effect: str
     policy_version_id: uuid.UUID | None
+    # The cumulative amount T1 decided on (0012); None on rows from before 0012 and on
+    # requests that are not `refund.create`.
+    cumulative_minor: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,6 +214,16 @@ def approval_valid_at(approval: LockedApproval, authorized_at: datetime.datetime
     return authorized_at < approval.expires_at
 
 
+def cumulative_within_recorded(
+    recorded_minor: int | None, before_minor: int | None, amount_minor: int
+) -> bool:
+    """T4's cumulative re-check: the current cumulative amount (`before_minor` +
+    `amount_minor`) is at most the one recorded in T1. Anything missing fails closed."""
+    if type(recorded_minor) is not int or type(before_minor) is not int:
+        return False
+    return before_minor + amount_minor <= recorded_minor
+
+
 def _authorization_failure(
     request: LockedRequest, approval: LockedApproval | None, authorized_at: datetime.datetime
 ) -> Conclude | None:
@@ -227,14 +248,17 @@ def decide_execution(
     *,
     subject_in_scope: bool,
     authorized_at: datetime.datetime,
+    cumulative_before_minor: int | None,
 ) -> ExecutionDecision:
     """What T4 must do with these locked rows at `authorized_at` (see the module docstring).
 
     `approval` is the request's approval (None if it has none); it is only consulted for
     `require_approval` requests, for which None fails closed. `subject_in_scope` is the
     scope re-check read after the locks; `authorized_at` is the one database clock
-    reading taken after every lock is held, and every deadline is judged against it
-    (both keyword-only, no default: never assumed).
+    reading taken after every lock is held, and every deadline is judged against it;
+    `cumulative_before_minor` is the order's cumulative amount before this request, read
+    under the order row lock (None: not computable, fails closed). All three are
+    keyword-only without a default: never assumed.
     """
     if grant.status is not GrantStatus.ISSUED:
         return Refuse(ReasonCode.GRANT_NOT_USABLE)
@@ -270,6 +294,10 @@ def decide_execution(
         return Conclude(ActionState.FAILED, ReasonCode.ORDER_NOT_FOUND)
     if order.currency != args.currency:
         return Conclude(ActionState.FAILED, ReasonCode.CURRENCY_MISMATCH)
+    if not cumulative_within_recorded(
+        request.cumulative_minor, cumulative_before_minor, args.amount_minor
+    ):
+        return Conclude(ActionState.FAILED, ReasonCode.CUMULATIVE_LIMIT_EXCEEDED)
     if order.refunded_minor + args.amount_minor > order.total_minor:
         return Conclude(ActionState.FAILED, ReasonCode.INSUFFICIENT_REFUNDABLE_BALANCE)
     return ApplyRefund(args.order_id, args.amount_minor, args.currency)

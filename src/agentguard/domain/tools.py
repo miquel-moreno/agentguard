@@ -86,6 +86,12 @@ TOOLS: Mapping[tuple[str, int], type[ToolArgs]] = MappingProxyType(
 )
 
 
+# The tool whose amount thresholds are cumulative per order (TASK-017, audit finding M01,
+# PO decision C4 = B): its `amount_gt` / `amount_lte` conditions compare the order's
+# refunded amount + the in-flight requests' amounts + this call's amount (ADR-001).
+CUMULATIVE_AMOUNT_TOOL = "refund.create"
+
+
 def is_read_only(tool_id: str, version: int) -> bool:
     """True only for a registered read-only tool version (unknown -> False, fail closed:
     an unknown tool is never served without the executor's checks)."""

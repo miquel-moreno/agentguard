@@ -286,5 +286,6 @@ def test_money_columns_are_bigint(db: Connection) -> None:
         ("orders", "total_minor"),
         ("orders", "refunded_minor"),
         ("refunds", "amount_minor"),
+        ("action_requests", "cumulative_minor"),
     }
     assert {r[2] for r in rows} == {"bigint"}

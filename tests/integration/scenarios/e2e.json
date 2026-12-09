@@ -195,37 +195,37 @@
     {
       "id": "S19",
       "description": "Two allowed refunds exceeding the balance: the second fails at T4",
-      "setup": {"order_total": 8000, "prior_refunds": []},
+      "setup": {"order_total": 4000, "prior_refunds": []},
       "steps": [
-        {"do": "request", "ref": "r1", "body": {"tool": "refund.create", "version": 1, "arguments": {"order_id": "$order", "amount_minor": 5000, "currency": "EUR"}},
+        {"do": "request", "ref": "r1", "body": {"tool": "refund.create", "version": 1, "arguments": {"order_id": "$order", "amount_minor": 3000, "currency": "EUR"}},
          "status": 201, "state": "SUCCEEDED"},
-        {"do": "request", "ref": "r2", "body": {"tool": "refund.create", "version": 1, "arguments": {"order_id": "$order", "amount_minor": 4000, "currency": "EUR"}},
+        {"do": "request", "ref": "r2", "body": {"tool": "refund.create", "version": 1, "arguments": {"order_id": "$order", "amount_minor": 2000, "currency": "EUR"}},
          "status": 201, "state": "FAILED", "reason_code": "REFUND_WITHIN_AUTO_LIMIT"}
       ],
-      "expect": {"states": {"r1": "SUCCEEDED", "r2": "FAILED"}, "refunded_minor": 5000,
+      "expect": {"states": {"r1": "SUCCEEDED", "r2": "FAILED"}, "refunded_minor": 3000,
                  "events": ["action.requested", "action.grant_issued", "action.executed",
                             "action.requested", "action.grant_issued", "action.failed"]}
     },
     {
       "id": "S20",
       "description": "After prior refunds, a refund of exactly the remaining balance succeeds",
-      "setup": {"order_total": 10000, "prior_refunds": [4000, 3000]},
+      "setup": {"order_total": 5000, "prior_refunds": [2000, 1500]},
       "steps": [
-        {"do": "request", "ref": "r1", "body": {"tool": "refund.create", "version": 1, "arguments": {"order_id": "$order", "amount_minor": 3000, "currency": "EUR"}},
+        {"do": "request", "ref": "r1", "body": {"tool": "refund.create", "version": 1, "arguments": {"order_id": "$order", "amount_minor": 1500, "currency": "EUR"}},
          "status": 201, "state": "SUCCEEDED"}
       ],
-      "expect": {"states": {"r1": "SUCCEEDED"}, "refunded_minor": 10000,
+      "expect": {"states": {"r1": "SUCCEEDED"}, "refunded_minor": 5000,
                  "events": ["action.requested", "action.grant_issued", "action.executed"]}
     },
     {
       "id": "S21",
       "description": "After prior refunds, a refund above the remaining balance fails without effect",
-      "setup": {"order_total": 10000, "prior_refunds": [5000, 4000]},
+      "setup": {"order_total": 4000, "prior_refunds": [2000, 1000]},
       "steps": [
         {"do": "request", "ref": "r1", "body": {"tool": "refund.create", "version": 1, "arguments": {"order_id": "$order", "amount_minor": 2000, "currency": "EUR"}},
          "status": 201, "state": "FAILED"}
       ],
-      "expect": {"states": {"r1": "FAILED"}, "refunded_minor": 9000,
+      "expect": {"states": {"r1": "FAILED"}, "refunded_minor": 3000,
                  "events": ["action.requested", "action.grant_issued", "action.failed"]}
     },
     {
@@ -575,13 +575,13 @@
     {
       "id": "S49",
       "description": "An approved refund above the remaining balance fails at T4",
-      "setup": {"order_total": 12000, "prior_refunds": [5000, 2000]},
+      "setup": {"order_total": 10000, "prior_refunds": [5000]},
       "steps": [
         {"do": "request", "ref": "r1", "body": {"tool": "refund.create", "version": 1, "arguments": {"order_id": "$order", "amount_minor": 6000, "currency": "EUR"}},
          "status": 201, "state": "PENDING_APPROVAL"},
         {"do": "approve", "ref": "r1", "status": 200, "state": "FAILED", "reason_code": "INSUFFICIENT_REFUNDABLE_BALANCE", "approval_status": "APPROVED"}
       ],
-      "expect": {"states": {"r1": "FAILED"}, "refunded_minor": 7000,
+      "expect": {"states": {"r1": "FAILED"}, "refunded_minor": 5000,
                  "events": ["action.requested", "action.approval_requested", "action.approved", "action.grant_issued", "action.failed"]}
     },
     {
@@ -597,15 +597,15 @@
     {
       "id": "S51",
       "description": "orders.read after the order was refunded in full reports FULLY_REFUNDED",
-      "setup": {"order_total": 6000, "prior_refunds": [1000]},
+      "setup": {"order_total": 5000, "prior_refunds": [1000]},
       "steps": [
-        {"do": "request", "ref": "r1", "body": {"tool": "refund.create", "version": 1, "arguments": {"order_id": "$order", "amount_minor": 5000, "currency": "EUR"}},
+        {"do": "request", "ref": "r1", "body": {"tool": "refund.create", "version": 1, "arguments": {"order_id": "$order", "amount_minor": 4000, "currency": "EUR"}},
          "status": 201, "state": "SUCCEEDED"},
         {"do": "request", "ref": "r2", "body": {"tool": "orders.read", "version": 1, "arguments": {"order_id": "$order"}},
          "status": 201, "state": "SUCCEEDED",
-         "result": {"id": "$order", "status": "FULLY_REFUNDED", "currency": "EUR", "total_minor": 6000, "refunded_minor": 6000}}
+         "result": {"id": "$order", "status": "FULLY_REFUNDED", "currency": "EUR", "total_minor": 5000, "refunded_minor": 5000}}
       ],
-      "expect": {"states": {"r1": "SUCCEEDED", "r2": "SUCCEEDED"}, "refunded_minor": 6000,
+      "expect": {"states": {"r1": "SUCCEEDED", "r2": "SUCCEEDED"}, "refunded_minor": 5000,
                  "events": ["action.requested", "action.grant_issued", "action.executed",
                             "action.requested", "action.read_served"]}
     }

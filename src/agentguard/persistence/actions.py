@@ -5,8 +5,12 @@ Transaction T1 (ADR-002), all on one connection inside the caller's transaction:
 1. look up (tenant, agent, idempotency key); if a row exists this is a replay: compare
    `request_hash` and return the stored row or raise IdempotencyConflictError. The
    policy is not evaluated for a replay;
-2. otherwise decide() under the tenant's published policy;
-3. INSERT … ON CONFLICT (tenant_id, agent_id, idempotency_key) DO NOTHING RETURNING;
+2. otherwise decide under the tenant's published policy (`decide_request`): shared
+   policy lock, then for `refund.create` the order's exclusive advisory lock and the
+   order's cumulative amount (TASK-017, audit finding M01), then the evaluator;
+3. INSERT … ON CONFLICT (tenant_id, agent_id, idempotency_key) DO NOTHING RETURNING,
+   with `cumulative_minor` = the amount the thresholds compared (NULL for other tools
+   and when no policy was evaluated; immutable, 0012);
    no row back means a concurrent submission with the same key committed first (the
    insert waited for it): the freshly computed decision is discarded, never stored or
    returned, and the winner's row is handled as a replay;
@@ -16,8 +20,12 @@ Transaction T1 (ADR-002), all on one connection inside the caller's transaction:
    transaction, so a request never exists without its approval or vice versa;
 6. the caller commits.
 
-Database errors propagate unchanged: nothing is committed and the API answers 503.
-Every query filters by the tenant and agent taken from the authenticated principal.
+Database errors propagate unchanged: this transaction is rolled back and the API answers
+503. The 503 never claims that nothing was recorded (TASK-017, audit finding M05): the
+commit itself may have succeeded with its answer lost, and later steps (R, T3) run in
+their own transactions after T1 committed. Clients replay the same Idempotency-Key to
+read the outcome. Every query filters by the tenant and agent taken from the
+authenticated principal.
 """
 
 import uuid
@@ -39,7 +47,7 @@ from agentguard.domain.approvals import DEFAULT_APPROVAL_TTL_SECONDS
 from agentguard.domain.canonical import JsonValue, canonical_text
 from agentguard.domain.policy import Effect
 from agentguard.domain.tools import ToolCall
-from agentguard.persistence.policies import decide
+from agentguard.persistence.policies import decide_request
 from agentguard.testing.hooks import T1_BEFORE_COMMIT, pause_point
 
 AUDIT_ACTOR_TYPE = "agent"
@@ -96,11 +104,11 @@ _INSERT = text(
     "INSERT INTO action_requests ("
     "id, tenant_id, agent_id, tool_id, tool_version, resource_id, args_canonical, "
     "args_fingerprint, request_hash, idempotency_key, correlation_id, state, effect, "
-    "reason_code, rule_id, policy_version_id, policy_sha256"
+    "reason_code, rule_id, policy_version_id, policy_sha256, cumulative_minor"
     ") VALUES ("
     ":id, :tenant_id, :agent_id, :tool_id, :tool_version, :resource_id, :args_canonical, "
     ":args_fingerprint, :request_hash, :idempotency_key, :correlation_id, :state, :effect, "
-    ":reason_code, :rule_id, :policy_version_id, :policy_sha256"
+    ":reason_code, :rule_id, :policy_version_id, :policy_sha256, :cumulative_minor"
     ") ON CONFLICT (tenant_id, agent_id, idempotency_key) DO NOTHING "
     "RETURNING id, state, effect, reason_code, rule_id, policy_version_id, correlation_id, "
     "request_hash"
@@ -225,7 +233,8 @@ def submit_action(
     if existing is not None:
         return _replay(existing, expected_hash)
 
-    decision = decide(connection, principal, call)
+    decided = decide_request(connection, principal, call)
+    decision = decided.decision
     request_id = uuid.uuid4()
     resource = resource_id(call)
     fingerprint = args_fingerprint(
@@ -258,6 +267,7 @@ def submit_action(
             "rule_id": decision.rule_id,
             "policy_version_id": decision.policy_version_id,
             "policy_sha256": decision.policy_sha256,
+            "cumulative_minor": decided.cumulative_minor,
         },
     ).one_or_none()
 

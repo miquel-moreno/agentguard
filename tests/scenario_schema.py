@@ -122,6 +122,10 @@ def _check_setup(where: str, setup: object) -> None:
         _is_int(a) and 1 <= a <= MAX_PRIOR_REFUND for a in prior
     ):
         raise _fail(where, f"prior_refunds must be integers in 1..{MAX_PRIOR_REFUND}")
+    if sum(prior) > MAX_PRIOR_REFUND:
+        # TASK-017 (M01): the thresholds compare the order's cumulative amount, so the
+        # setup refunds are all `allow` only while their sum stays in the allow band.
+        raise _fail(where, f"prior_refunds must sum to at most {MAX_PRIOR_REFUND}")
     if sum(prior) > total:
         raise _fail(where, "prior refunds exceed the order total")
 

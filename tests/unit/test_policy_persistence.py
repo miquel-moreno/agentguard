@@ -17,7 +17,7 @@ from agentguard.auth.principal import Principal, PrincipalType
 from agentguard.domain.canonical import sha256_hex
 from agentguard.domain.evaluator import Decision, Facts
 from agentguard.domain.tools import ToolCall, validate_tool_call
-from agentguard.persistence import locks, orders, policies
+from agentguard.persistence import cumulative, locks, orders, policies
 from agentguard.persistence.facts import gather_facts
 from agentguard.persistence.policies import (
     PolicyUnavailable,
@@ -50,6 +50,9 @@ class FakeResult:
     def scalar_one_or_none(self) -> object | None:
         return self._row
 
+    def scalar_one(self) -> object | None:  # TASK-017: the T1 cumulative query
+        return self._row
+
 
 class FakeConnection:
     """Answers the policy query with `policy_row` (or, given `reselected`, that row on
@@ -72,6 +75,11 @@ class FakeConnection:
         self.scoped = {IN_SCOPE_ORDER}
         self.in_tenant = {IN_SCOPE_ORDER, UNSCOPED_ORDER}
         self.statements: list[object] = []
+        # TASK-017: T1 of a refund also takes the order lock and reads the order's
+        # cumulative amount (nothing refunded or in flight here). Kept apart from
+        # `locked`, which records the policy locks only.
+        self.order_locked: list[int] = []
+        self.cumulative_before = 0
 
     def execute(self, statement: object, params: dict[str, Any]) -> FakeResult:
         self.statements.append(statement)
@@ -85,7 +93,13 @@ class FakeConnection:
             assert params["namespace"] == locks.POLICY_LOCK_NAMESPACE
             self.locked.append(params["key"])
             return FakeResult(None)
+        if statement is locks._LOCK_EXCLUSIVE:
+            assert params["namespace"] == locks.ORDER_LOCK_NAMESPACE
+            self.order_locked.append(params["key"])
+            return FakeResult(None)
         assert params["tenant_id"] == TENANT
+        if statement is cumulative.T1_CUMULATIVE_BEFORE:
+            return FakeResult(self.cumulative_before)
         if statement is policies._POLICY_STATUS:
             return FakeResult(self.statuses.pop(0) if self.statuses else "published")
         if statement is policies._SELECT_POLICY_CONTENT:
