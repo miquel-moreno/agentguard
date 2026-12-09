@@ -28,7 +28,8 @@ COPY migrations ./migrations
 RUN uv sync --frozen --no-dev --no-editable
 USER app
 EXPOSE 8000
-CMD ["uvicorn", "agentguard.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+# The launcher: shared log config, Uvicorn's access log off (own access line; TASK-018).
+CMD ["python", "-m", "agentguard.serve", "gateway", "--host", "0.0.0.0", "--port", "8000"]
 
 # ---- test: dev group included, runs integration tests against the db service ----
 FROM base AS test

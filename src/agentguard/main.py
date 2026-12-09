@@ -1,4 +1,8 @@
-"""Application factory. Run with: uvicorn agentguard.main:create_app --factory"""
+"""Application factory. Run with: python -m agentguard.serve gateway --host … --port …
+
+(`agentguard.serve` applies the shared log configuration and turns Uvicorn's access log
+off; the outermost layer, `CorrelationIdMiddleware`, writes the access line.)
+"""
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -6,9 +10,14 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from agentguard.api import actions, approvals, health, whoami
-from agentguard.api.correlation import CorrelationIdMiddleware
+from agentguard.api.correlation import GuardedFastAPI
 from agentguard.api.problems import install_problem_handlers
-from agentguard.config import Settings, refuse_test_hooks_outside_test, require_executor_token
+from agentguard.config import (
+    Settings,
+    refuse_debug_outside_dev_or_test,
+    refuse_test_hooks_outside_test,
+    require_executor_token,
+)
 from agentguard.db import build_engine
 from agentguard.executor.client import ExecutorClient, HttpExecutorClient
 
@@ -20,6 +29,7 @@ def create_app(
     in-process); without it AGENTGUARD_EXECUTOR_TOKEN is required at startup."""
     resolved = settings if settings is not None else Settings()
     refuse_test_hooks_outside_test(resolved)  # pause points only ever in AGENTGUARD_ENV=test
+    refuse_debug_outside_dev_or_test(resolved)  # debug only with AGENTGUARD_ENV=dev|test
     client: ExecutorClient = (
         executor_client
         if executor_client is not None
@@ -37,12 +47,13 @@ def create_app(
         client.close()
         engine.dispose()
 
-    app = FastAPI(title="AgentGuard", debug=resolved.debug, lifespan=lifespan)
+    # GuardedFastAPI: CorrelationIdMiddleware is the outermost layer (catch-all, access
+    # line, X-Correlation-Id).
+    app = GuardedFastAPI(title="AgentGuard", debug=resolved.debug, lifespan=lifespan)
     app.state.settings = resolved
     app.state.engine = engine
     app.state.executor_client = client
     install_problem_handlers(app)
-    app.add_middleware(CorrelationIdMiddleware)
     app.include_router(health.router)
     app.include_router(whoami.router)
     app.include_router(actions.router)

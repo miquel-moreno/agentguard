@@ -1,6 +1,8 @@
 """Executor application. Run with:
 
-    uvicorn agentguard.executor.main:create_app --factory --host 0.0.0.0 --port 8001
+    python -m agentguard.serve executor --host 0.0.0.0 --port 8001
+
+(the shared log configuration, Uvicorn's access log off; TASK-018)
 
 One route, `POST /internal/v1/executions` with body `{"grant_id": "<uuid>"}`, and
 nothing else (no docs, no OpenAPI schema, no health route). It connects with its own
@@ -20,7 +22,10 @@ Checks, in order:
    fixed bodies; the gateway turns any non-200 answer into UNKNOWN.
 
 The token protects the executor; the internal network is defence in depth only.
-Problem bodies never contain request input. The gateway's `X-Correlation-Id` (the
+Problem bodies never contain request input; unrouted paths, other methods and any
+unexpected exception get the same fixed problems as the gateway (`GuardedFastAPI`,
+`install_problem_handlers`; TASK-018). Debug is refused outside AGENTGUARD_ENV=dev|test.
+The gateway's `X-Correlation-Id` (the
 request's correlation id) is put in the executor's logs by CorrelationIdMiddleware and
 nowhere else: T4 decides from the grant alone and audits with the request's stored id.
 """
@@ -36,9 +41,14 @@ from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy import Engine
 
-from agentguard.api.correlation import CorrelationIdMiddleware
+from agentguard.api.correlation import GuardedFastAPI
 from agentguard.api.problems import ProblemError, install_problem_handlers, problem_response
-from agentguard.config import Settings, refuse_test_hooks_outside_test, require_executor_token
+from agentguard.config import (
+    Settings,
+    refuse_debug_outside_dev_or_test,
+    refuse_test_hooks_outside_test,
+    require_executor_token,
+)
 from agentguard.correlation import get_logger
 from agentguard.db import build_engine
 from agentguard.domain.strict_json import StrictJsonError, parse_strict_json
@@ -156,6 +166,7 @@ def execute(
 def create_app(settings: Settings | None = None) -> FastAPI:
     resolved = settings if settings is not None else Settings()
     refuse_test_hooks_outside_test(resolved)  # pause points only ever in AGENTGUARD_ENV=test
+    refuse_debug_outside_dev_or_test(resolved)  # debug only with AGENTGUARD_ENV=dev|test
     token = require_executor_token(resolved)  # refuse to start without a usable token
     engine = build_engine(resolved)
 
@@ -164,7 +175,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         yield
         engine.dispose()
 
-    app = FastAPI(
+    app = GuardedFastAPI(
         title="AgentGuard executor",
         debug=resolved.debug,
         lifespan=lifespan,
@@ -177,6 +188,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.service_token = token.get_secret_value().encode("utf-8")
     install_problem_handlers(app)
     app.add_exception_handler(InvariantViolationError, _handle_invariant_violation)
-    app.add_middleware(CorrelationIdMiddleware)
     app.include_router(router)
     return app

@@ -56,7 +56,8 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
-    command: ["uvicorn", "agentguard.executor.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8001"]
+    # The launcher: shared log config, Uvicorn's access log off (own access line).
+    command: ["python", "-m", "agentguard.serve", "executor", "--host", "0.0.0.0", "--port", "8001"]
     networks: [backend]
 
   # Gateway: connects as gateway_app; the only published port, on 127.0.0.1.
@@ -74,7 +75,8 @@ services:
         condition: service_completed_successfully
       executor:
         condition: service_started
-    command: ["uvicorn", "agentguard.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+    # The launcher: shared log config, Uvicorn's access log off (own access line).
+    command: ["python", "-m", "agentguard.serve", "gateway", "--host", "0.0.0.0", "--port", "8000"]
     ports:
       - "127.0.0.1:8000:8000"
     networks: [backend, frontend]

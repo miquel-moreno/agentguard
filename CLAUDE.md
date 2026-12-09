@@ -28,6 +28,8 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
 ## Services and settings
 - `app` (gateway, `agentguard.main:create_app`) connects as `gateway_app`; `executor`
   (`agentguard.executor.main:create_app`, port 8001, not published) as `executor_app`.
+  Both run via `python -m agentguard.serve gateway|executor` (shared dict log config,
+  Uvicorn access log off, own access line; never the `uvicorn` CLI). `docs/LOGGING.md`.
 - `AGENTGUARD_DATABASE_URL` = the service's own login; `AGENTGUARD_ADMIN_DATABASE_URL` =
   migration owner (migrations, seed, CLIs). `AGENTGUARD_EXECUTOR_TOKEN` (≥ 32 chars) is
   required by both services; `AGENTGUARD_GATEWAY_DB_PASSWORD` / `AGENTGUARD_EXECUTOR_DB_PASSWORD`
@@ -37,6 +39,7 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
 undispatched `AUTHORIZED` request. `AGENTGUARD_ENV` (`dev` | `test` | `prod`, default `dev`);
 `AGENTGUARD_TEST_HOOKS=1` (pause points, `agentguard.testing.hooks`) only with `AGENTGUARD_ENV=test`,
 else the gateway, executor and every CLI refuse to start; integration tests set both via monkeypatch.
+`AGENTGUARD_DEBUG=true` only with an explicit `AGENTGUARD_ENV=dev|test`, else both apps refuse to start.
 No secret defaults in code; fake dev defaults only in `compose.yaml`.
 
 ## Endpoints
@@ -64,7 +67,10 @@ No secret defaults in code; fake dev defaults only in `compose.yaml`.
 ## Invariants
 - No secrets in the repo; `.env` / `.env.local` are never read or committed.
 - `audit_events` is append-only (0008 triggers, owner included); every `event_type` is in
-  `agentguard.domain.audit.CATALOGUE`; no argument values, keys or tokens in payloads or logs.
+  `agentguard.domain.audit.CATALOGUE`; no argument values, keys or tokens in payloads or logs;
+  every payload value has its shape (`validate_payload_values`).
+- Logs: fixed text + `type(exc).__name__` only (no `exc_info`, `.exception`, exception text;
+  AST-tested); never raw path, query, headers or body. Errors: fixed problem+json only.
 - No `eval`/`exec`; no wildcard CORS; debug off by default.
 - No lint/type weakening: no global ignores, no `ignore_errors`, no blanket `noqa`/`type: ignore`.
 - `db` publishes no ports; `app` binds 127.0.0.1 only; no bind mounts, privileged,

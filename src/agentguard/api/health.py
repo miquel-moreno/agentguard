@@ -29,8 +29,10 @@ def readyz(
     """Readiness: the app can serve real traffic, i.e. the database answers SELECT 1."""
     try:
         probe.ping()
-    except SQLAlchemyError:
-        logger.warning("readiness check failed: database unreachable", exc_info=True)
+    except SQLAlchemyError as exc:
+        # The type name only: the message and a traceback can quote SQL, the URL or
+        # driver text (TASK-018, external audit M02).
+        logger.warning("readiness check failed: %s", type(exc).__name__)
         return JSONResponse(
             status_code=503,
             media_type=PROBLEM_JSON,

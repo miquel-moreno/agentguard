@@ -37,6 +37,9 @@ class Settings(BaseSettings):
     database_url: str = _PLACEHOLDER_URL
     admin_database_url: str = _PLACEHOLDER_URL
     db_connect_timeout_seconds: int = 2
+    # FastAPI debug. Only with an explicit AGENTGUARD_ENV=dev or test; anything else
+    # (prod, or the env left unset) makes the gateway and the executor refuse to start
+    # (`refuse_debug_outside_dev_or_test`, TASK-018).
     debug: bool = False
 
     # Gateway -> executor. The executor publishes no port; this is the Compose DNS name.
@@ -95,6 +98,24 @@ def refuse_test_hooks_outside_test(settings: Settings) -> None:
     """
     if settings.test_hooks and settings.env != "test":
         raise ConfigurationError(TEST_HOOKS_OUTSIDE_TEST_MESSAGE)
+
+
+DEBUG_OUTSIDE_DEV_MESSAGE = (
+    "AGENTGUARD_DEBUG=true is only allowed with AGENTGUARD_ENV=dev or AGENTGUARD_ENV=test"
+)
+_DEBUG_ENVS = frozenset({"dev", "test"})
+
+
+def refuse_debug_outside_dev_or_test(settings: Settings) -> None:
+    """ConfigurationError (fixed message) if debug is on and the env is not an explicitly
+    set `dev` or `test`: `prod`, or AGENTGUARD_ENV left unset (its default `dev` does not
+    count, so a deployment that forgets the env cannot run in debug).
+
+    Called at startup by the gateway and the executor (TASK-018, audit finding M02).
+    """
+    explicit = "env" in settings.model_fields_set
+    if settings.debug and not (explicit and settings.env in _DEBUG_ENVS):
+        raise ConfigurationError(DEBUG_OUTSIDE_DEV_MESSAGE)
 
 
 def require_executor_token(settings: Settings) -> SecretStr:

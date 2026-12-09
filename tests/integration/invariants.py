@@ -10,7 +10,10 @@ For one tenant (tests build isolated tenants, so nothing else can interfere):
 5. effectful tools: grant CONSUMED <=> request SUCCEEDED;
 6. read-only tools: no grant, ever (TASK-013);
 7. every request's audit chain verifies (`agentguard.cli.audit.trace_request`, the same
-   `verify_chain` the operator runs), against the request's stored state.
+   `verify_chain` the operator runs), against the request's stored state;
+8. every stored audit payload of the tenant has its catalogued value shapes
+   (`agentguard.domain.audit.validate_payload_values`, TASK-018) and no forbidden key.
+   Checked always, also with `chains=False`.
 
 Each query returns the offending rows; the assertion message names the invariant.
 """
@@ -21,6 +24,7 @@ from typing import Any
 from sqlalchemy import Engine, text
 
 from agentguard.cli import audit as audit_cli
+from agentguard.domain.audit import forbidden_keys, validate_payload_values
 
 _QUERIES: tuple[tuple[str, str], ...] = (
     (
@@ -80,6 +84,7 @@ def assert_global_invariants(
     for message, sql in _QUERIES:
         offending = _rows(admin, sql, t=tenant_id)
         assert offending == [], f"{message}: {offending}"
+    assert_payload_values(admin, tenant_id)
     if not chains:
         return
     for row in _rows(admin, "SELECT id FROM action_requests WHERE tenant_id = :t", t=tenant_id):
@@ -87,3 +92,29 @@ def assert_global_invariants(
             trace = audit_cli.trace_request(connection, tenant_slug, row.id)
         assert trace is not None and trace.verdict is not None
         assert trace.verdict.violations == (), f"chain of {row.id}: {trace.verdict.violations}"
+
+
+_ALL_PAYLOADS = "SELECT id, event_type, payload FROM audit_events"
+_TENANT_PAYLOADS = "SELECT id, event_type, payload FROM audit_events WHERE tenant_id = :t"
+
+
+def payload_violations(admin: Engine, tenant_id: uuid.UUID | None) -> dict[int, list[str]]:
+    """Stored audit rows (of one tenant, or all with None) whose payload has a forbidden
+    key or a value outside its catalogued shape: row id -> key names and fixed texts."""
+    rows = (
+        _rows(admin, _ALL_PAYLOADS)
+        if tenant_id is None
+        else _rows(admin, _TENANT_PAYLOADS, t=tenant_id)
+    )
+    offending: dict[int, list[str]] = {}
+    for row in rows:
+        problems = [f"{key}: forbidden key" for key in sorted(forbidden_keys(row.payload))]
+        problems.extend(validate_payload_values(row.event_type, row.payload))
+        if problems:
+            offending[row.id] = problems
+    return offending
+
+
+def assert_payload_values(admin: Engine, tenant_id: uuid.UUID | None) -> None:
+    offending = payload_violations(admin, tenant_id)
+    assert offending == {}, f"audit payload values outside their shape: {offending}"

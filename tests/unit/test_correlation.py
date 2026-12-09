@@ -143,6 +143,7 @@ def test_unhandled_exception_is_a_fixed_500_with_the_header(client: TestClient) 
         "title": "Internal Server Error",
         "status": 500,
         "detail": "The request could not be completed.",
+        "code": "INTERNAL_ERROR",  # TASK-018 contract §2
     }
     assert MARKER not in response.text
 

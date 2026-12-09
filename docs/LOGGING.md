@@ -1,0 +1,117 @@
+# Logging and error bodies
+
+Updated: 2026-12-09 (TASK-018, external audit finding **M02**, gate C5).
+
+Both services (gateway and executor) log through one configuration and answer every
+error with a fixed `application/problem+json` body. This page says what is logged, what
+never is, and the operator rules that go with it.
+
+## Runtime
+
+Both services start through the launcher, never through the `uvicorn` CLI:
+
+```sh
+python -m agentguard.serve gateway  --host 0.0.0.0 --port 8000   # compose `app`, Dockerfile CMD
+python -m agentguard.serve executor --host 0.0.0.0 --port 8001   # compose `executor`
+```
+
+`agentguard.serve` builds the app, then runs Uvicorn with
+`agentguard.logging_config.logging_config()` (a `dictConfig` dict in code) and
+`access_log=False`. A configuration the app refuses exits with code 2 and one line on
+stderr: the fixed `ConfigurationError` message, or the *names* of invalid settings,
+never their values and never a traceback.
+
+| Logger | Level | Notes |
+|---|---|---|
+| root | WARNING | the only handler: a plain stream to stderr |
+| `agentguard` | INFO | fixed messages, `[correlation_id=<uuid>]` prefix |
+| `agentguard.access` | INFO | the access line (below) |
+| `uvicorn`, `uvicorn.error` | WARNING | Uvicorn's messages at this level are fixed texts |
+| `uvicorn.access` | sink | NullHandler, no propagation; Uvicorn's access log is off anyway |
+| `httpx`, `httpcore`, `sqlalchemy` | WARNING | they would print URLs (with query) or SQL at INFO |
+
+## The access line
+
+Uvicorn's access log prints the raw path and query, so it is **replaced, not filtered**.
+The outermost layer of each app (`agentguard.api.correlation.CorrelationIdMiddleware`)
+writes exactly one INFO record per HTTP request on `agentguard.access`:
+
+```
+<time> INFO agentguard.access [correlation_id=<uuid>] access method=<M> route=<template> status=<n> duration_ms=<n>
+```
+
+- `method`: a standard method name (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`,
+  `OPTIONS`, `TRACE`, `CONNECT`), else `OTHER` (the method token is request data);
+- `route`: the matched route's **template** from `scope["route"].path`, e.g.
+  `/v1/actions/{action_id}`; `-` when no route matched;
+- `status`: the status sent; `0` if no response could be sent (client gone);
+- `duration_ms`: integer milliseconds;
+- `correlation_id`: the validated inbound UUID, a generated UUID4, or the id the route
+  rebound (the action request's stored correlation id), the same as the
+  `X-Correlation-Id` response header.
+
+The same values are record attributes (`http_method`, `route`, `status_code`,
+`duration_ms`, `correlation_id`) for structured handlers.
+
+## Never logged
+
+- the raw path, query string, headers (including `Authorization` and an invalid
+  `X-Correlation-Id`), client address or body;
+- exception messages, `repr`s, tracebacks or stack info: failures are logged as a fixed
+  text plus `type(exc).__name__` (`database error: OperationalError`); `exc_info`,
+  `stack_info`, `.exception(...)`, `traceback` and logging an exception object or its
+  text are rejected by an AST test over `src/agentguard` (`tests/unit/test_log_hygiene.py`);
+- argument values, API keys, key secrets or hashes, tokens, passwords, read results.
+
+## Errors
+
+- An exception nothing handles is caught by the outermost layer: one ERROR line
+  `unhandled exception: <TypeName>` (correlation id in the prefix) and the fixed 500
+  `{"type":"about:blank","title":"Internal Server Error","status":500,"detail":"The request could not be completed.","code":"INTERNAL_ERROR"}`.
+  If the response had already started it is ended without more body. The exception is
+  never re-raised, so Uvicorn never logs "Exception in ASGI application" with a
+  traceback. `GuardedFastAPI` makes this layer the outermost one and removes
+  Starlette's `ServerErrorMiddleware` (its plain-text or debug traceback page).
+- Framework errors are fixed problems: unrouted path → 404 `NOT_FOUND` ("No such
+  resource."), wrong method → 405 `METHOD_NOT_ALLOWED` with `Allow` kept, FastAPI's
+  `RequestValidationError` → 422 `INVALID_REQUEST` without the error list (it quotes the
+  input), any other framework `HTTPException` → its status with a fixed text.
+- The 503 mappings are unchanged: `DATABASE_UNAVAILABLE` (both apps),
+  `EXECUTION_NOT_CONFIRMED` (executor).
+
+## Uvicorn's own messages
+
+At WARNING and above (Uvicorn 0.56, h11), Uvicorn logs fixed texts only:
+`Invalid HTTP request received.` (a malformed request line: the line itself is not
+quoted; the 400 body is the same fixed text), `Unsupported upgrade request.`,
+`Exceeded concurrency limit.`, `ASGI callable returned without starting/completing
+response.`. The one message with a traceback, `Exception in ASGI application`, cannot
+occur because the outermost layer never re-raises. No threshold above WARNING was
+needed. Not covered: `asyncio.CancelledError` and other non-`Exception`
+`BaseException`s propagate on purpose (cancellation); their traceback holds code
+locations, not request data.
+
+## Debug
+
+`AGENTGUARD_DEBUG=true` is allowed only with an **explicit** `AGENTGUARD_ENV=dev` or
+`AGENTGUARD_ENV=test`. With `prod`, or with `AGENTGUARD_ENV` unset (its default `dev`
+does not count), the gateway and the executor refuse to start
+(`refuse_debug_outside_dev_or_test`, the same pattern as the test-hooks refusal). The
+compose runtime services set `AGENTGUARD_DEBUG: "false"`.
+
+## Key-issuing CLI
+
+`python -m agentguard.cli.keys issue …` prints the new API key **once, on stdout**, and
+only the prefix on stderr. No log record at any level contains the key, its secret or
+its hash (`tests/unit/test_keys_cli_logging.py`). Operator rule: **never capture the
+stdout of `keys issue` into logs, CI artifacts, shell history files or chat
+transcripts**; read it once into the secret store that needs it.
+
+## Audit payloads
+
+Audit payloads are checked by value as well as by key name:
+`agentguard.domain.audit.validate_payload_values(event_type, payload)` requires every
+value to have its catalogued shape (UUID ids, known reason codes, registered tool,
+`int` version, known effect, aware timestamp, fixed credential and revocation
+vocabularies). The owner-run integration invariants run it over every stored row.
+`verify_chain` does not call it yet (gate C6).

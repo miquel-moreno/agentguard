@@ -59,7 +59,10 @@ SYSTEM_REASON_CODES = frozenset(
 
 ToolId = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$", max_length=64)]
 RuleId = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$")]
-ReasonCode = Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9_]{2,63}$")]
+# A rule's reason code. Also the shape `action.requested` audits a rule's decision with
+# (`agentguard.domain.audit.validate_payload_values`).
+REASON_CODE_PATTERN = r"^[A-Z][A-Z0-9_]{2,63}$"
+ReasonCode = Annotated[str, Field(pattern=REASON_CODE_PATTERN)]
 Currency = Annotated[str, Field(pattern=r"^[A-Z]{3}$")]
 AmountMinor = Annotated[int, Field(ge=0)]
 

@@ -46,6 +46,7 @@ from tests.integration.dbutil import (
     migrate,
     set_local_role,
 )
+from tests.integration.invariants import payload_violations
 from tests.integration.services import (
     InProcessExecutor,
     Tenant,
@@ -763,3 +764,10 @@ def test_no_audit_payload_in_the_database_holds_a_forbidden_key(module_engine: E
     }
     offending = {row.id: sorted(forbidden_keys(row.payload)) for row in rows}
     assert {k: v for k, v in offending.items() if v} == {}
+
+
+def test_every_audit_payload_value_in_the_database_has_its_shape(module_engine: Engine) -> None:
+    # TASK-018 (M02): key names are not enough; every stored value of every event of this
+    # module's scenarios (all tenants, credential and policy events included) must have
+    # its catalogued shape.
+    assert payload_violations(module_engine, None) == {}
