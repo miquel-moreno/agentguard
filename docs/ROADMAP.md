@@ -9,8 +9,8 @@ Updated: 2026-12-09. Source of truth for phase status; task details live in `doc
 | 2 Vertical slice | Schema and roles, API-key auth and tenant isolation, policy evaluator, action requests, separate executor with single-use grants, human approvals, correlated append-only audit | Done when TASK-010 passes |
 | 3 Security hardening | Reconciliation of UNKNOWN and expiry sweeper (T-011); revocation CLI and race tests with pause points (T-012); fault-injection matrix and hand-written scenario fixtures (T-013); read-only tools bypass the executor | Implemented — external audit 2026-12-08 on `82b59b1`: **NO APTO**, remediation open |
 | **Checkpoint: independent external audit** | See below | Held 2026-12-08 on `82b59b1`: **NO APTO** |
-| **3R Audit remediation** | Gates C1–C8 of the audit (see "Phase 3R gates"), including private CI (T-002, gate C8, moved here from Phase 4), reproducibility and a real two-process smoke | All gates C1–C8 PASS on `b3bef37` (C1 TASK-014; C2 TASK-016; C3 TASK-015; C4 TASK-017; C5 TASK-018; C6 TASK-019; C7 TASK-020; C8 TASK-021 + owner actions). Second external review 2026-12-09 on `071c378`: **NO APTO** (C4, C7 FAIL); remediation: "Second-review conditions" D1–D4 (TASK-022, TASK-023) |
-| 4 Real agent + v0.1 | Real Claude agent example in `examples/` (including adversarial prompts), README quickstart, v0.1 release | **Blocked** until conditions D1–D4 of the second external review are closed and the Product Owner explicitly authorises it (see the checkpoint) |
+| **3R Audit remediation** | Gates C1–C8 of the audit (see "Phase 3R gates"), including private CI (T-002, gate C8, moved here from Phase 4), reproducibility and a real two-process smoke | All gates C1–C8 PASS on `b3bef37` (C1 TASK-014; C2 TASK-016; C3 TASK-015; C4 TASK-017; C5 TASK-018; C6 TASK-019; C7 TASK-020; C8 TASK-021 + owner actions). Second external review 2026-12-09 on `071c378`: **NO APTO** (C4, C7 FAIL); remediation: "Second-review conditions" D1–D4 all PASS (TASK-022 to TASK-026; D4 on `2aa4350`, CI run `48510176430`); next: the focused closing review of C4 and C7 |
+| 4 Real agent + v0.1 | Real Claude agent example in `examples/` (including adversarial prompts), README quickstart, v0.1 release | **Blocked** until the focused closing review of C4 and C7 has taken place and the Product Owner explicitly authorises it (conditions D1–D4 of the second external review are PASS; see the checkpoint) |
 | v0.2 | Policy lab (publish/simulate/diff), minimal reviewer UI, audit hash chain | Later |
 
 ## Mandatory checkpoint between Phase 3 and Phase 4
@@ -32,10 +32,10 @@ Phase 4 starts only after **all** of the following; the authorisation will be re
 3. the Product Owner has explicitly authorised Phase 4.
 
 Status 2026-12-09: condition 1 met (C1–C8 PASS, last commit `b3bef37`); condition 2 held,
-see below (NO APTO); condition 3 open. Second-review conditions: D1–D3 PASS (D1, D2
-`32091e6`; D3 `02c395c`), D4 in progress. Phase 4 stays **blocked** until the focused
-closing review of C4 and C7 (second review §5, last paragraph) and the Product Owner's
-explicit authorisation.
+see below (NO APTO); condition 3 open. Second-review conditions: D1–D4 PASS (D1, D2
+`32091e6`; D3 `02c395c`; D4 `2aa4350`, CI run `48510176430`). Next: the focused closing
+review of C4 and C7 (second review §5, last paragraph). Phase 4 stays **blocked** until
+that review and the Product Owner's explicit authorisation, recorded with date and commit.
 
 ### Second external review (2026-12-09)
 - **Result: NO APTO** for Phase 4, on snapshot `071c378`. Six gates PASS; **C4 FAIL**
@@ -108,7 +108,7 @@ closed with evidence and the Product Owner explicitly authorises it.
 | D1 | C4 / R01 (+ R06) | TASK-022 | **PASS** — commit `32091e68c96506bb2afe45a7c03a4524678bcebb` (TASK-022); evidence: [D1/D2 regression proofs, 2026-12-09](evidence/2026-12-09_D1_D2_regression_proofs.md): `regression-proof-db` PASS (2 tests FAIL@`071c378`, PASS@HEAD); `regression-proof` against `82b59b1` still PASS (3 tests); integration run passed (`ag-check test 022`, 661 integration tests, commit `32091e6`) |
 | D2 | C4 / R02 | TASK-022 | **PASS** — commit `32091e68c96506bb2afe45a7c03a4524678bcebb` (TASK-022); evidence: [D1/D2 regression proofs, 2026-12-09](evidence/2026-12-09_D1_D2_regression_proofs.md): `regression-proof --old 071c378` PASS (4 tests FAIL@`071c378`, PASS@HEAD) |
 | D3 | C7 / R03 | TASK-023 | **PASS** — commit `02c395c79ca81f9f78f920b68777aaf22f276ff5` (TASK-023); evidence: [D3 isolation by IP and port, 2026-12-09](evidence/2026-12-09_D3_ip_isolation.md): `scripts/demo-isolation-check` p1, p2 and a–n PASS, summary PASS, `exit=0` (after a first attempt that failed closed on a stale sandbox image; rebuild step added by TASK-024); integration run passed (`ag-check test 023`, 661 integration tests, commit `02c395c`) |
-| D4 | Final evidence (commit, diff from `071c378`, CI, no gate weakened) | after TASK-023 | In progress. Evidence: the push of the final commit and a green CI run on it, with artifacts; `git diff --name-status 071c378..<final>`; a statement that no gate was weakened. CI exit-status defect found and fixed (TASK-025); final CI run on the fixed commit required. |
+| D4 | Final evidence (commit, diff from `071c378`, CI, no gate weakened) | TASK-025, TASK-026 | **PASS** — commit `2aa4350692d499e42e282f5806271b076f2c3691` (TASK-025); evidence: [D4 final evidence, 2026-12-10](evidence/2026-12-10_D4_final_evidence.md): CI run `48510176430` (#12) all four jobs green, the first with the commands' own exit statuses (pipefail, TASK-025); unit 2646, regressions 7, integration 661 tests, 0 failures; smoke 24 steps + summary PASS; gitleaks no leaks; no gate weakened |
 
 ## Phase 3R gates
 Gates from §8 of the audit result. A gate is PASS only with evidence on an identified commit.
@@ -126,7 +126,7 @@ Gates from §8 of the audit result. A gate is PASS only with evidence on an iden
 
 **All gates C1–C8 were PASS** on `b3bef37`. The focused second external review
 (2026-12-09, `071c378`) found C4 FAIL (R01, R02) and C7 FAIL (evidence, R03): see
-"Second external review" and "Second-review conditions". Status: D1–D3 PASS, D4 in
-progress. Phase 4 stays **blocked** until D1–D4 are closed, the focused closing review of
-C4 and C7 (second review §5, last paragraph) has taken place and the Product Owner
-explicitly authorises it; the date and commit will be recorded here then.
+"Second external review" and "Second-review conditions". Status: D1–D4 PASS. Next: the
+focused closing review of C4 and C7 (second review §5, last paragraph). Phase 4 stays
+**blocked** until that review and the Product Owner's explicit authorisation, recorded
+with date and commit.

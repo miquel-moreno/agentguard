@@ -40,6 +40,7 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   output is redirected; never `> file`/`| tee` a command that calls `sudo docker` (smoke,
   regression-proof-db, demo-isolation-check): run it directly, or `script -q -e -c "…" FILE`.
   Evidence: `docs/evidence/2026-12-09_D1_D2_regression_proofs.md` (D1, D2 PASS on `32091e6`).
+- Second-review conditions D1–D4 are PASS; `docs/evidence/` holds the records (D4: `2026-12-10_D4_final_evidence.md`).
 
 ## Operator roles (TASK-020; `docs/ARCHITECTURE.md`, "Operator CLI → role")
 Every operator CLI connects with the owner URL and runs `SET LOCAL ROLE` first in each
