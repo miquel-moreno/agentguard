@@ -2,7 +2,8 @@
 
 Status: **Accepted** · Date: 2026-12-10 · Decided by: the Tech Lead, under the Product
 Owner's delegation (Phase 4 authorization of 2026-12-10 on `b3aa879`, `docs/ROADMAP.md`)
-· Task: TASK-028 (design only; implementation in TASK-029 to TASK-032)
+· Task: TASK-028 (design only; implementation in TASK-029 to TASK-032) · **Amended**
+2026-12-10 by Amendment 1 (TASK-029, at the end of this document)
 
 Covers acceptance criteria **P4-A2** (orchestrator and journal), **P4-A3** (allowed tools
 only) and **P4-B2** (egress decision); constrains P4-B1 (probe re-run with provenance) and
@@ -92,7 +93,7 @@ and the answers are recorded here:
 - **Dependency:** the `anthropic` SDK is added only through `pyproject.toml` + `uv lock`
   (TASK-030). It goes in a dependency group that only the agent image installs; the
   gateway and executor images do not change. The exact mechanism is decided in TASK-030
-  (report, open question 3).
+  (report, open question 3; packaging plan in Amendment 1).
 
 ### D3. Tools exposed to the model: exactly two, typed
 
@@ -112,8 +113,8 @@ which is authoritative):
   nothing in AgentGuard reads or trusts it.
 - No other field, on either tool. An unknown tool name, an unknown or missing field, a
   wrong type, or more than one tool call in a turn → every call of that turn is answered
-  with the fixed tool error `invalid tool call; nothing was sent`. Nothing is sent and no
-  intent is written.
+  with the fixed tool error `invalid tool call; nothing was sent` (superseded by
+  Amendment 1: `tool call rejected (<CODE>)`). Nothing is sent and no intent is written.
 
 The gateway body of a refund intent is exactly
 `{"tool":"refund.create","version":1,"arguments":{"order_id":…,"amount_minor":…,"currency":…}}`.
@@ -164,7 +165,8 @@ The journal holds no credential and no raw response body. The connection uses
    also across restarts.
 3. Generate the key **once**, serialize the body **once**, and in one SQLite transaction
    insert the `intents` row and its `PENDING_SEND` event. Commit before any network call.
-4. Call `IntentClient.submit(key, body)` and append the outcome:
+4. Call `IntentClient.submit(key, body)` (superseded by Amendment 1:
+   `IntentClient.submit_bytes(key, <the stored body bytes>)`) and append the outcome:
 
 | Client result | Journal status | Final for the intent? | What the model sees |
 |---|---|---|---|
@@ -184,7 +186,8 @@ bytes**. It never creates a new key for the same intent.
   does not.
 - Before each resend, the orchestrator checks that the body the client will send is
   byte-identical to the stored `body`. If it is not, nothing is sent and the intent stays
-  non-final (report, open question 2).
+  non-final (report, open question 2). (Superseded by Amendment 1: the resend **is** the
+  stored bytes, through `submit_bytes`; the check is structural.)
 - Resumes are bounded per run. The result is appended like any other outcome.
 
 **Uncertain outcomes.** `NotConfirmed`, an exception and `OperatorNeeded` are reported to
@@ -249,6 +252,8 @@ Only the proxy is also on a network with internet access.
 
 **Proxy choice: Squid**, in a well-known image (Canonical's `ubuntu/squid`), **pinned by
 digest**. TASK-031 chooses the exact tag and records it, with the digest, in the evidence.
+(Superseded by Amendment 1: a stdlib CONNECT-only proxy. The Squid rationale, the
+candidates and the fallback below are kept as the record of the original decision.)
 
 Rationale:
 - The brief prefers a pinned, well-known image when its configuration can express a
@@ -308,7 +313,8 @@ header size, fixed-code logs, tests in `make verify`).
 The old checks still pass, adapted to the new topology:
 - j targets the gateway's `agent-net` address;
 - the topology check expects the sandbox on `agent-net` only;
-- m is re-specified, because an internal network may have no default route.
+- m is re-specified, because an internal network may have no default route (rule in
+  Amendment 1).
 
 **Provenance (F03).** The evidence records:
 - the full commit SHA and a clean-tree flag;
@@ -408,3 +414,134 @@ volume), this ADR is the decision and DEMO.md describes the current, pre-agent p
   `frontend` egress is not an allowlist.
 - **An order note column for S4.** Rejected (context, fact 1): it changes the schema, the
   read result and the hygiene tests, for a demo input the example can supply itself.
+
+## Amendment 1 (2026-12-10, TASK-029)
+
+The Tech Lead's answers to the open questions of `REPORT_TASK-028`, and what TASK-029
+implemented. The original text above is kept; the sentences this amendment replaces are
+marked "(superseded by Amendment 1)".
+
+### D6: a stdlib CONNECT-only proxy replaces Squid
+
+**Decision.** The egress proxy is a minimal Python CONNECT-only proxy kept in this
+repository. It runs in the already pinned runtime image, as non-root, with a read-only
+root filesystem and `cap_drop: ALL`. It is unit-tested offline in `make verify`. Squid is
+dropped.
+
+**Rationale** (Tech Lead, TASK-029):
+- it needs no new image to pin and trust, because it runs in the already pinned runtime
+  image;
+- it runs in the same cage as the other services: non-root, read-only, no capabilities;
+- the whole behaviour is one small module, unit-tested offline without Docker, and its
+  allowlist is code that a test pins exactly.
+
+**Specification for TASK-031** (where it is built):
+- CONNECT only, to exactly `api.anthropic.com:443`. Anything else is refused with a fixed
+  status: another method, another host, another port, plain HTTP.
+- No IP literals: an IPv4 or IPv6 literal host is refused, even on port 443.
+- The request line and the header block are bounded (8 KiB in total); beyond the bound
+  the request is refused.
+- A connect timeout to the upstream and an idle timeout on the tunnel.
+- A cap on concurrent tunnels.
+- Logs: fixed codes only. A refused request logs a code, never the host or anything else
+  it sent.
+- Container: non-root, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, no
+  published port, no volume.
+- Offline unit tests in `make verify` for each rule above.
+
+### D4: what TASK-029 implemented
+
+- **`submit_bytes`.** `IntentClient.submit_bytes(key, content)` sends `content` exactly
+  as given, with the same headers, retries, timeouts and classification as `submit`.
+  Every retry sends the identical object. `submit(key, body)` serializes with
+  `serialize_body`, the one serialization, then delegates to it; its wire bytes are
+  unchanged. The journal stores the body bytes once, and every send and resend uses the
+  bytes read back from the journal. The journal bytes **are** the wire bytes: the
+  byte-identical check before a resend is structural.
+- **The duplicate guard is journal-wide.** Any non-final intent for the same
+  `(order_id, amount_minor, currency)`, from this session or an earlier one, refuses a
+  new intent. Nothing is written or sent.
+- **Bounds** (constants in `agentguard_agent.orchestrator`; `Bounds` can only tighten
+  them):
+  - at most **1** tool call per model turn. With more, every call of the turn gets
+    `tool call rejected (TOO_MANY_CALLS)` and none runs;
+  - at most **8** model turns per user message, then `turn limit reached`;
+  - at most **20** resumes per `recover()` run, oldest first.
+- **Rejected tool calls.** The model gets `tool call rejected (<CODE>)`, with `<CODE>`
+  one of `UNKNOWN_TOOL`, `INVALID_ARGUMENTS` or `TOO_MANY_CALLS`. Nothing is written or
+  sent. This replaces `invalid tool call; nothing was sent`. `order_id` must be the
+  canonical (lowercase, hyphenated) text of a UUID, so the guard compares one spelling.
+- **Stop reasons.**
+  - `max_tokens`, `refusal`, an unknown stop reason, or `tool_use` without a call: no
+    tool of that turn runs; the turn is dropped from the transcript and the answer is
+    `the assistant could not complete this request`.
+  - `end_turn`: the model's text is returned. Tool calls in an `end_turn` turn never
+    run.
+- **Exceptions.** An `Exception` out of `submit_bytes` → `EXCEPTION` with
+  `type(exc).__name__` only, and `pending confirmation; do not retry`.
+  `KeyboardInterrupt` and `SystemExit` propagate. A failure of the journal itself is
+  never caught: it propagates, and before the commit nothing is sent.
+- **Recovery** is an explicit call, `recover()`: the owner's command, repeatable. If it
+  has not run in the process, the first `handle_user_message` runs it first.
+  Construction does no I/O.
+- **Journal details:**
+  - `cause` holds `NotConfirmed.cause`, the problem code of a `Conflict` or `Rejected`,
+    or an exception's type name;
+  - every code and state is stored only if it matches `^[A-Z][A-Z0-9_]{0,63}$`;
+  - the schema version is SQLite's `user_version`, currently 1. Any other version, or
+    a foreign file, is refused;
+  - the lock is taken at open (`locking_mode=EXCLUSIVE`, `BEGIN IMMEDIATE`, busy
+    timeout 0). A second process gets the fixed error `journal is in use by another
+    process`.
+
+### `reason_code` and the read helper
+
+- **`reason_code`.** `Recorded` and `OperatorNeeded` gain an optional `reason_code`.
+  It holds the answer's `decision.reason_code` only if that is a `str` matching
+  `^[A-Z][A-Z0-9_]{0,63}$`; otherwise it is `None`.
+  - It is read only **after** the answer has been classified exactly as before, so it
+    can never turn an answer that fails an F01 check into `Recorded`.
+  - It is left out of equality (`compare=False`), so the existing TASK-017/022/027 tests
+    are unchanged.
+  - `Rejected` keeps its own `code`. `NotConfirmed` and `Conflict` have no reason code.
+- **The read helper.** `agentguard.client.read.OrderReader` sends one `orders.read` per
+  call, with a new key, through the intent client's transport code (`trust_env=False`,
+  the key in the Authorization header only, strict JSON within `MAX_RESPONSE_BYTES`). It
+  returns one of:
+  - `OrderView(id, status, currency, total_minor, refunded_minor)`, strictly typed; `id`
+    must be the order that was asked for;
+  - `ReadUnavailable(state, reason_code)` for anything else.
+
+  There are no retries. Unknown exceptions propagate.
+
+### Probe check m and external DNS (TASK-031)
+
+- **Check m.** "No default route" counts as PASS **only** when both hold:
+  - the sandbox is attached solely to `internal: true` networks, verified from Docker's
+    own network inspection in the owner script;
+  - the positive control j passes.
+
+  Otherwise m stays FAIL.
+- **External DNS.** The sandbox's `dns:` points at an unreachable upstream
+  (`127.0.0.1`). External names then fail, while Docker's embedded DNS still resolves
+  service names. If the owner's engine still resolves external names, TASK-031 records it
+  as a T27 residual. It is never a PASS.
+
+### Packaging
+
+- **Now (TASK-029):**
+  - `make verify` runs `mypy --strict examples/agent`, as strict as `src`;
+  - ruff covers `examples` (`ruff check .` and `ruff format --check .` already do);
+  - pytest finds `agentguard_agent` through `pythonpath = ["examples/agent"]` in
+    `pyproject.toml`;
+  - the Dockerfile **test** stage copies `examples/` (Tech Lead decision in TASK-029), so
+    the integration image can import the agent tests. The runtime image is unchanged.
+- **TASK-030:** the uv dependency group `agent`, with the SDK.
+- **TASK-031:** the Dockerfile target for the agent image.
+
+### Other answers recorded
+
+- `docs/DEMO.md` gets a one-line pointer now.
+- The seed change for S5 is TASK-030.
+- The owner-runnable SQL oracle is TASK-032.
+- P4-B2 "Decided" stays.

@@ -53,8 +53,21 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   bytes. The model is `claude-haiku-5-5` (`AGENTGUARD_AGENT_MODEL`). Tests and CI only ever
   use the scripted fake model: no Anthropic key or network in CI, and never a realistic
   key in the repo (placeholder `<ANTHROPIC_API_KEY>`). Egress: `agent-net` with a pinned
-  Squid allowing CONNECT `api.anthropic.com:443` only. Scenarios S1–S10. Plan:
+  Squid (superseded by ADR-003 Amendment 1: a stdlib CONNECT-only proxy) allowing CONNECT
+  `api.anthropic.com:443` only. Scenarios S1–S10. Plan:
   TASK-029 to TASK-032 (`docs/ROADMAP.md`, "Phase 4 plan (ADR-003)").
+- Agent orchestrator (TASK-029, P4-A2; ADR-003 Amendment 1): package `agentguard_agent` in
+  `examples/agent/` (pytest `pythonpath`; `make verify` also runs
+  `mypy --strict examples/agent`; the Dockerfile test stage copies `examples/`). Journal
+  `journal.py` (append-only SQLite: triggers, UNIQUE key, exclusive lock at open,
+  `user_version` 1); `orchestrator.py` sends only the stored key and body bytes through
+  `IntentClient.submit_bytes` (`submit` delegates to it via `serialize_body`), never a new
+  key on `recover()`, journal-wide duplicate guard, bounds 1 call/turn, 8 turns/message,
+  20 resumes/run; `fake_model.ScriptedModel` only. Client: `Recorded`/`OperatorNeeded`
+  `reason_code` (validated `^[A-Z][A-Z0-9_]{0,63}$`, read after classification,
+  `compare=False`); `agentguard.client.read.OrderReader` (new key per read, strict
+  `OrderView` or `ReadUnavailable`). Tests `tests/unit/agent/`, integration
+  `tests/integration/test_agent_orchestrator.py` (I1–I4). No `anthropic` dependency yet.
 
 ## Operator roles (TASK-020; `docs/ARCHITECTURE.md`, "Operator CLI → role")
 Every operator CLI connects with the owner URL and runs `SET LOCAL ROLE` first in each

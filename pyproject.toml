@@ -49,6 +49,9 @@ plugins = ["pydantic.mypy"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# The demo agent example (TASK-029) is not part of the installed package: its package
+# `agentguard_agent` lives in examples/agent (outside the TCB, ADR-003 D1).
+pythonpath = ["examples/agent"]
 addopts = "--strict-markers"
 markers = [
     "integration: needs a running PostgreSQL (owner-run via docker compose)",

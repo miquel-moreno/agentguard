@@ -44,8 +44,20 @@ model before the first `submit`, and never creates a new intent (a new key) afte
 `NotConfirmed`, `OperatorNeeded` or an exception: it replays the same key later or hands
 over to an operator. The model never decides retries.
 
+TASK-029 (ADR-003 Amendment 1):
+- `submit_bytes(key, content)` sends `content` **as is** (the bytes the orchestrator's
+  journal stores), with the same headers, retries and classification; every retry sends
+  the identical object. `submit(key, body)` serializes with `serialize_body`, the one
+  serialization, and delegates to it.
+- `Recorded` and `OperatorNeeded` carry `reason_code`: the answer's
+  `decision.reason_code` when it is a `str` matching `REASON_CODE`, else `None`. It is
+  read only **after** the answer was classified as above, so it can never turn an answer
+  that fails a check into `Recorded`. It is left out of equality (`compare=False`).
+
 Only httpx; the transport is injectable, so the client is testable offline. Nothing is
-logged; the API key never leaves the Authorization header.
+logged; the API key never leaves the Authorization header. The helpers below
+(`http_client`, `request_headers`, `parse_answer`, `answer_envelope`, `valid_code`) are
+shared with the read helper `agentguard.client.read`.
 """
 
 import json
@@ -53,7 +65,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final
 
 import httpx
@@ -66,6 +78,8 @@ from agentguard.domain.strict_json import StrictJsonError, parse_strict_json
 ACTIONS_PATH: Final = "/v1/actions"
 IDEMPOTENCY_KEY_HEADER: Final = "Idempotency-Key"
 INTENT_KEY: Final = re.compile(r"[A-Za-z0-9_-]{1,128}")  # the gateway's key format
+# A decision reason code or a state as the client passes it on (ASCII only, fullmatch).
+REASON_CODE: Final = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 
 # The only `state` values a 2xx may carry (the API's own enum, not a copied list).
 ANSWER_STATES: Final = frozenset(state.value for state in PUBLIC_STATES)
@@ -86,6 +100,22 @@ def new_intent_key() -> str:
     return f"intent-{uuid.uuid4().hex}"
 
 
+def serialize_body(body: Mapping[str, JsonValue]) -> bytes:
+    """The request body bytes `submit` sends: compact JSON, keys in the given order,
+    ASCII escapes. The one serialization (the Phase 4 journal stores these bytes)."""
+    return json.dumps(dict(body), separators=(",", ":")).encode("utf-8")
+
+
+def validate_intent_key(intent_key: str) -> None:
+    if not isinstance(intent_key, str) or INTENT_KEY.fullmatch(intent_key) is None:
+        raise ValueError("intent_key must be 1-128 characters of [A-Za-z0-9_-]")
+
+
+def valid_code(value: object) -> str | None:
+    """`value` if it is a `str` matching `REASON_CODE`, else None (never raises)."""
+    return value if isinstance(value, str) and REASON_CODE.fullmatch(value) else None
+
+
 @dataclass(frozen=True, slots=True)
 class Recorded:
     """The request exists and its state is known (final, or awaiting a reviewer)."""
@@ -94,6 +124,7 @@ class Recorded:
     state: str
     http_status: int
     attempts: int
+    reason_code: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +133,7 @@ class OperatorNeeded:
 
     request_id: uuid.UUID
     state: str
+    reason_code: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,7 +169,7 @@ class _RetryableError(Exception):
         self.cause = cause
 
 
-def _document(response: httpx.Response) -> JsonValue:
+def parse_answer(response: httpx.Response) -> JsonValue:
     """The strictly parsed body, or None when it is not strict JSON (not UTF-8, a
     duplicate key, a non-standard constant, a fraction, too deep or too large)."""
     try:
@@ -147,28 +179,52 @@ def _document(response: httpx.Response) -> JsonValue:
 
 
 def _code(response: httpx.Response) -> str | None:
-    document = _document(response)
+    document = parse_answer(response)
     code = document.get("code") if isinstance(document, dict) else None
     return code if isinstance(code, str) else None
 
 
-def _action(response: httpx.Response) -> tuple[uuid.UUID, str]:
-    """`(id, state)` of a 200/201 action body, or `_RetryableError("INVALID_RESPONSE")`
-    for anything else: not strict JSON, not a JSON object, an `id` that is not a UUID
-    string, a `state` outside the public states. Types are checked before use, so
-    nothing else is raised."""
-    document = _document(response)
+def answer_envelope(document: JsonValue) -> tuple[uuid.UUID, str] | None:
+    """`(id, state)` of a parsed action body, or None for anything else: not a JSON
+    object, an `id` that is not a UUID string, a `state` outside the public states.
+    Types are checked before use, so nothing is raised."""
     if not isinstance(document, dict):
-        raise _RetryableError("INVALID_RESPONSE")
+        return None
     raw_id = document.get("id")
     state = document.get("state")
     if not isinstance(raw_id, str) or not isinstance(state, str) or state not in ANSWER_STATES:
-        raise _RetryableError("INVALID_RESPONSE")
+        return None
     try:
-        request_id = uuid.UUID(raw_id)
+        return uuid.UUID(raw_id), state
     except ValueError:
-        raise _RetryableError("INVALID_RESPONSE") from None
-    return request_id, state
+        return None
+
+
+def decision_reason_code(document: JsonValue) -> str | None:
+    """The answer's `decision.reason_code` if valid (`valid_code`), else None."""
+    decision = document.get("decision") if isinstance(document, dict) else None
+    return valid_code(decision.get("reason_code")) if isinstance(decision, dict) else None
+
+
+def request_headers(api_key: SecretStr, intent_key: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {api_key.get_secret_value()}",
+        "Content-Type": "application/json",
+        IDEMPOTENCY_KEY_HEADER: intent_key,
+    }
+
+
+def http_client(
+    base_url: str, transport: httpx.BaseTransport | None, timeout_seconds: float
+) -> httpx.Client:
+    # trust_env=False: no proxy or netrc from the environment sees the API key.
+    return httpx.Client(
+        base_url=base_url,
+        timeout=timeout_seconds,
+        transport=transport,
+        follow_redirects=False,
+        trust_env=False,
+    )
 
 
 class IntentClient:
@@ -191,28 +247,24 @@ class IntentClient:
         self._max_attempts = max_attempts
         self._backoff_seconds = backoff_seconds
         self._sleep = sleep
-        # trust_env=False: no proxy or netrc from the environment sees the API key.
-        self._client = httpx.Client(
-            base_url=base_url,
-            timeout=timeout_seconds,
-            transport=transport,
-            follow_redirects=False,
-            trust_env=False,
-        )
+        self._client = http_client(base_url, transport, timeout_seconds)
 
     def close(self) -> None:
         self._client.close()
 
     def submit(self, intent_key: str, body: Mapping[str, JsonValue]) -> IntentResult:
         """Submit the intent identified by `intent_key` (see the module docstring)."""
-        if not isinstance(intent_key, str) or INTENT_KEY.fullmatch(intent_key) is None:
-            raise ValueError("intent_key must be 1-128 characters of [A-Za-z0-9_-]")
-        content = json.dumps(dict(body), separators=(",", ":")).encode("utf-8")
-        headers = {
-            "Authorization": f"Bearer {self._api_key.get_secret_value()}",
-            "Content-Type": "application/json",
-            IDEMPOTENCY_KEY_HEADER: intent_key,
-        }
+        validate_intent_key(intent_key)
+        return self.submit_bytes(intent_key, serialize_body(body))
+
+    def submit_bytes(self, intent_key: str, content: bytes) -> IntentResult:
+        """Submit the intent identified by `intent_key` with `content` as the body,
+        exactly as given: never parsed or re-serialized. Every attempt sends this same
+        object. Otherwise as `submit` (see the module docstring)."""
+        validate_intent_key(intent_key)
+        if type(content) is not bytes:  # immutable bytes only: the journal's exact body
+            raise TypeError("content must be bytes")
+        headers = request_headers(self._api_key, intent_key)
         cause = "NOT_ATTEMPTED"
         for attempt in range(1, self._max_attempts + 1):
             if attempt > 1:
@@ -237,11 +289,21 @@ class IntentClient:
             raise _RetryableError("INVALID_RESPONSE") from None
         status = response.status_code
         if status in (200, 201):
-            request_id, state = _action(response)
+            document = parse_answer(response)
+            envelope = answer_envelope(document)
+            if envelope is None:
+                raise _RetryableError("INVALID_RESPONSE")
+            request_id, state = envelope
+            # Classified above; the reason code is read only now and never changes that.
+            reason_code = decision_reason_code(document)
             if state in OPERATOR_STATES:
-                return OperatorNeeded(request_id=request_id, state=state)
+                return OperatorNeeded(request_id=request_id, state=state, reason_code=reason_code)
             return Recorded(
-                request_id=request_id, state=state, http_status=status, attempts=attempt
+                request_id=request_id,
+                state=state,
+                http_status=status,
+                attempts=attempt,
+                reason_code=reason_code,
             )
         if status == 409:
             return Conflict(code=_code(response))

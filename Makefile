@@ -5,6 +5,7 @@ verify:
 	uv run ruff check .
 	uv run ruff format --check .
 	uv run mypy --strict src
+	uv run mypy --strict examples/agent
 	uv run pytest -m "not integration"
 
 # ---- OWNER-RUN ONLY: these need Docker via sudo. Agents must not run them. ----

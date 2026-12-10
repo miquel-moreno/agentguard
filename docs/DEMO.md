@@ -4,6 +4,8 @@ Updated: 2026-12-09 (TASK-020; external audit 2026-12-08, findings M07 and M08, 
 TASK-023: second external review R03, condition D3, isolation by IP and port;
 TASK-024: the sandbox image build step).
 
+> The integrated agent demo follows [ADR-003](adr/ADR-003-demo-agent.md) (with its Amendment 1) and replaces parts of this procedure in TASK-031.
+
 The development stack (`compose.yaml`) runs with obviously fake, shipped secrets and
 `AGENTGUARD_ENV=dev`. The **demo profile** is the stack the Phase 4 agent will be shown
 against: the same services with generated secrets and `AGENTGUARD_ENV=prod`, plus a cage

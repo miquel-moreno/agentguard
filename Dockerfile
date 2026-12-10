@@ -38,6 +38,9 @@ COPY src ./src
 COPY alembic.ini ./
 COPY migrations ./migrations
 COPY tests ./tests
+# The demo agent example: its unit and integration tests import `agentguard_agent`
+# (pytest `pythonpath`, TASK-029). Test stage only; the runtime image is unchanged.
+COPY examples ./examples
 RUN uv sync --frozen
 USER app
 CMD ["pytest", "-p", "no:cacheprovider", "-m", "integration"]
