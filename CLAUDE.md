@@ -41,6 +41,11 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   regression-proof-db, demo-isolation-check): run it directly, or `script -q -e -c "…" FILE`.
   Evidence: `docs/evidence/2026-12-09_D1_D2_regression_proofs.md` (D1, D2 PASS on `32091e6`).
 - Second-review conditions D1–D4 are PASS; `docs/evidence/` holds the records (D4: `2026-12-10_D4_final_evidence.md`).
+- Closing review 2026-12-10 (`docs/audits/2026-12-10_phase3r_closing_review_result.md`): APTO CON
+  RESERVAS; Phase 3R closed. **Phase 4 authorized by the PO on 2026-12-10, on `b3aa879`**, with the
+  acceptance criteria P4-A1…P4-D8 in `docs/ROADMAP.md` ("Phase 4 acceptance criteria (from the
+  closing review)"). Never edit or reformat `docs/audits/` (owner copies, byte-exact).
+  F01 proof (owner): `bash scripts/regression-proof --old b3aa879 --file tests/regressions/test_closing_review_reproductions.py`.
 
 ## Operator roles (TASK-020; `docs/ARCHITECTURE.md`, "Operator CLI → role")
 Every operator CLI connects with the owner URL and runs `SET LOCAL ROLE` first in each
@@ -128,15 +133,25 @@ alembic, `bootstrap-logins`, the seed and every operator CLI (`ADMIN_SECRETS`, e
   nothing read or written (H01, TASK-014); fresh data needs a new key. Results are never
   persisted, logged or audited (`action.read_served` is `{request_id, reason_code}`).
   No `require_approval` rule for a read-only tool (B03: invalid policy, T1 `POLICY_INVALID`).
-- Cumulative contract (ROADMAP decision 2026-12-09, TASK-022): refunded + in-flight requests
-  reserved earlier (`action_requests.reservation_seq`, 0014: sequence drawn by the T1 insert under
-  the order lock, NOT NULL, UNIQUE, immutable; never `(created_at, id)`) + own amount. T4, after
+- Cumulative contract (ROADMAP decision 2026-12-09, TASK-022; exact formula ADR-002 "T4 re-check",
+  wording F02/TASK-027): at T4 = refunds already executed **by reservations earlier in
+  `reservation_seq` order** (`refunded_minor` minus later reservations' refunds) + amounts of
+  earlier reservations still in flight + own amount (`action_requests.reservation_seq`, 0014:
+  sequence drawn by the T1 insert under the order lock, NOT NULL, UNIQUE, immutable; never
+  `(created_at, id)`). E.g. a later reservation paid first: its refund is not in the earlier one's
+  prefix. Not an instantaneous global cap; the absolute refundable balance is still enforced in
+  T4. T1, by contrast, counts every existing reservation and refund on the order (all of
+  `refunded_minor` + every in-flight reservation + own amount) under the order lock. T4, after
   the bound and balance checks, re-evaluates the request's own immutable policy version (id + sha256
   under the lock) with it (`reevaluate_for_execution`): stricter (`allow < require_approval < deny`)
   → `FAILED POLICY_STRICTER_AT_EXECUTION`, no effect; same or less strict never relaxes; errors →
   `INTEGRITY_ERROR`. Lock order unchanged.
-- Intent client (`agentguard.client.intent`): every 2xx is validated (JSON object, UUID `id`,
-  `state` in `agentguard.domain.actions.PUBLIC_STATES`); otherwise same key and body, `NotConfirmed`.
+- Intent client (`agentguard.client.intent`): a 200/201 is trusted only if its body decodes, parses
+  strictly (`parse_strict_json`: no duplicate keys at any depth, no `NaN`/`Infinity`, no fraction;
+  canonical form not required) as a JSON object with a UUID string `id` and `state` in
+  `agentguard.domain.actions.PUBLIC_STATES` (F01, TASK-027); otherwise `INVALID_RESPONSE`, same key
+  and body bytes, `NotConfirmed`. Only httpx errors are caught; unknown exceptions propagate (the
+  Phase 4 orchestrator recovers with the same persisted key, criterion P4-A2).
 - Reviewer keys only (agent keys → 403): `GET /v1/approvals?status=&limit=&after=`,
   `GET /v1/approvals/{id}` (arguments = stored canonical form), `POST /v1/approvals/{id}/approve`
   (T2, then executed before the response) and `/reject` (body empty or `{}`). Other tenant,

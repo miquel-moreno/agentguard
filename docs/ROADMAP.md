@@ -1,6 +1,6 @@
 # Roadmap
 
-Updated: 2026-12-09. Source of truth for phase status; task details live in `docs/STATUS.md`.
+Updated: 2026-12-10. Source of truth for phase status; task details live in `docs/STATUS.md`.
 
 | Phase | Scope | Status |
 |---|---|---|
@@ -9,8 +9,8 @@ Updated: 2026-12-09. Source of truth for phase status; task details live in `doc
 | 2 Vertical slice | Schema and roles, API-key auth and tenant isolation, policy evaluator, action requests, separate executor with single-use grants, human approvals, correlated append-only audit | Done when TASK-010 passes |
 | 3 Security hardening | Reconciliation of UNKNOWN and expiry sweeper (T-011); revocation CLI and race tests with pause points (T-012); fault-injection matrix and hand-written scenario fixtures (T-013); read-only tools bypass the executor | Implemented — external audit 2026-12-08 on `82b59b1`: **NO APTO**, remediation open |
 | **Checkpoint: independent external audit** | See below | Held 2026-12-08 on `82b59b1`: **NO APTO** |
-| **3R Audit remediation** | Gates C1–C8 of the audit (see "Phase 3R gates"), including private CI (T-002, gate C8, moved here from Phase 4), reproducibility and a real two-process smoke | All gates C1–C8 PASS on `b3bef37` (C1 TASK-014; C2 TASK-016; C3 TASK-015; C4 TASK-017; C5 TASK-018; C6 TASK-019; C7 TASK-020; C8 TASK-021 + owner actions). Second external review 2026-12-09 on `071c378`: **NO APTO** (C4, C7 FAIL); remediation: "Second-review conditions" D1–D4 all PASS (TASK-022 to TASK-026; D4 on `2aa4350`, CI run `48510176430`); next: the focused closing review of C4 and C7 |
-| 4 Real agent + v0.1 | Real Claude agent example in `examples/` (including adversarial prompts), README quickstart, v0.1 release | **Blocked** until the focused closing review of C4 and C7 has taken place and the Product Owner explicitly authorises it (conditions D1–D4 of the second external review are PASS; see the checkpoint) |
+| **3R Audit remediation** | Gates C1–C8 of the audit (see "Phase 3R gates"), including private CI (T-002, gate C8, moved here from Phase 4), reproducibility and a real two-process smoke | **Closed (2026-12-10).** All gates C1–C8 PASS on `b3bef37` (C1 TASK-014; C2 TASK-016; C3 TASK-015; C4 TASK-017; C5 TASK-018; C6 TASK-019; C7 TASK-020; C8 TASK-021 + owner actions). Second external review 2026-12-09 on `071c378`: **NO APTO** (C4, C7 FAIL); remediation: "Second-review conditions" D1–D4 all PASS (TASK-022 to TASK-026; D4 on `2aa4350`, CI run `48510176430`). Closing review 2026-12-10 on `b3aa879`: **APTO CON RESERVAS** (see "Closing review (2026-12-10)") |
+| 4 Real agent + v0.1 | Real Claude agent example in `examples/` (including adversarial prompts), README quickstart, v0.1 release | **Authorized (2026-12-10)**, in progress — authorized by the Product Owner on `b3aa879`, with the closing review's reservations as acceptance criteria (see "Phase 4 acceptance criteria (from the closing review)"); first task TASK-027 |
 | v0.2 | Policy lab (publish/simulate/diff), minimal reviewer UI, audit hash chain | Later |
 
 ## Mandatory checkpoint between Phase 3 and Phase 4
@@ -37,6 +37,16 @@ see below (NO APTO); condition 3 open. Second-review conditions: D1–D4 PASS (D
 review of C4 and C7 (second review §5, last paragraph). Phase 4 stays **blocked** until
 that review and the Product Owner's explicit authorisation, recorded with date and commit.
 
+Status 2026-12-10: **conditions 1–3 met.** (1) C1–C8 PASS (`b3bef37`), with the
+second-review conditions D1–D4 PASS; (2) the second external review (2026-12-09,
+`071c378`) and its focused closing review (2026-12-10, `b3aa879`: **APTO CON RESERVAS**,
+see "Closing review (2026-12-10)") have taken place; (3) the Product Owner has
+explicitly authorised Phase 4:
+
+> **Phase 4 authorization — 2026-12-10, on commit `b3aa879`:** "Autorizo iniciar la Fase 4 con las reservas del dictamen de cierre como criterios de aceptación." (Product Owner, Miquel Moreno)
+
+The reservations are tracked as "Phase 4 acceptance criteria (from the closing review)".
+
 ### Second external review (2026-12-09)
 - **Result: NO APTO** for Phase 4, on snapshot `071c378`. Six gates PASS; **C4 FAIL**
   (functional: R01, plus the client's R02) and **C7 FAIL** (sufficiency of the network
@@ -59,7 +69,72 @@ that review and the Product Owner's explicit authorisation, recorded with date a
   integration, smoke, secret scan) of the corrected commit, and confirmation that none of
   C1/C2/C3/C5/C6/C8 was weakened. A third general audit is not needed.
 
-Phase 4 authorisation: not given.
+Phase 4 authorisation: not given at this review (given on 2026-12-10 after the closing
+review, see the checkpoint status above).
+
+### Closing review (2026-12-10)
+- **Verdict: APTO CON RESERVAS** for starting Phase 4, on snapshot `b3aa879` (code under
+  test `2aa4350`, CI run `48510176430`). No reservation blocks starting development. It is
+  not a production certification.
+- **Conditions:** D1 **PASS**; D2 **PASS** (with reservation F01 on the universal claim
+  "any malformed 2xx"); D3 **PASS**; D4 **PASS** (with the provenance limits described:
+  the CI metadata and the bridge from `2aa4350` to `b3aa879` are consistent but not a
+  signed attestation).
+- **Findings:** **F01 MEDIUM** (intent client parsing: non-standard constants and
+  duplicate keys were accepted, an undecodable body raised `httpx.DecodingError` out of
+  `submit`); **F02 LOW** (cumulative contract wording: the summaries omitted that T4's
+  prefix excludes the refunds of later reservations); **F03 INFORMATIVE** (isolation probe
+  provenance: the JSONL carries no commit, image or topology).
+- Request (Tech Lead, Spanish): [`docs/audits/2026-12-10_phase3r_closing_review_request.md`](audits/2026-12-10_phase3r_closing_review_request.md).
+- Result (external reviewer, Spanish): [`docs/audits/2026-12-10_phase3r_closing_review_result.md`](audits/2026-12-10_phase3r_closing_review_result.md); conditions in §1–§3 and §6, findings in §5, moments of acceptance in §6.
+- Governance action (§6, last paragraph): record the verdict and the Product Owner's
+  explicit authorization here before changing Phase 4's status. Done: see the checkpoint
+  status above; the reservations became "Phase 4 acceptance criteria (from the closing
+  review)".
+
+## Phase 4 acceptance criteria (from the closing review)
+The reservations of the closing review (2026-12-10, §5 and §6) are Phase 4 and release
+acceptance criteria, not a redesign. A criterion is done only with its task and commit.
+
+**A. Before running the real agent**
+
+| Id | Criterion | Status | Source |
+|---|---|---|---|
+| P4-A1 | F01 fixed: the intent client parses a 2xx strictly (no duplicate keys at any depth, no `NaN`/`Infinity`/`-Infinity`), an undecodable body is unconfirmed (`INVALID_RESPONSE`, same key and body bytes, `NotConfirmed`), unknown exceptions propagate; the wording says exactly what is validated | **Done** — TASK-027 (commit: pending, the owner commits) | §5 F01; §6 item 1 |
+| P4-A2 | The orchestrator persists the intent, key and body outside the LLM before sending. It never creates a new intent after an uncertain result or an exception | Open | §5 F01 (last paragraph); §6 item 1 |
+| P4-A3 | The agent has only the allowed tools: no shell, no arbitrary HTTP, no operator, reviewer, DB or executor credentials, no Docker. Shown by tests and adversarial scenarios | Open | §6 item 1 |
+
+**B. Before running the integrated demo**
+
+| Id | Criterion | Status | Source |
+|---|---|---|---|
+| P4-B1 | Rebuild the sandbox image and repeat the C7 isolation check, with commit and image provenance (F03) | Open | §2 (last paragraph); §5 F03; §6 item 2 |
+| P4-B2 | Decide and document the egress needed to reach the model provider and the gateway, without exposing control of the host | Open | §2 (last paragraph); §6 item 2 |
+| P4-B3 | Generated secrets, synthetic data and synthetic effects only. No exactly-once external claim, no real money | Open | §6 item 2 |
+| P4-B4 | Keep the prefix and expiry contracts. F02 clarified | F02 wording **done** — TASK-027 (commit: pending, the owner commits); keeping the contracts stays open until the integrated demo runs | §5 F02; §6 item 2 |
+
+**C. Before publication**
+
+| Id | Criterion | Status | Source |
+|---|---|---|---|
+| P4-C1 | CI green on the publishable SHA, including a secret scan of the final history | Open | §6 item 3 |
+| P4-C2 | Branch protection with the required checks where the plan allows. Otherwise, document the owner's alternative control | Open | §6 item 3 |
+| P4-C3 | Actions pinned to full verified SHAs. Dependabot PRs reviewed one update at a time | Open | §6 item 3 |
+
+**D. Accepted, non-blocking for the synthetic v0.1**
+
+| Id | Item | Status | Source |
+|---|---|---|---|
+| P4-D1 | R04 (bounded scope of the audit verifier) | Accepted | §3 C6; §6 item 4 |
+| P4-D2 | Separate operator logins (owner credentials stay outside the sandbox) | Accepted | §6 item 4 |
+| P4-D3 | B05: clean install only | Accepted | §6 item 4 |
+| P4-D4 | The httpx/TestClient warning | Accepted | §6 item 4 |
+| P4-D5 | R05: scope of app logs (PostgreSQL server logs are outside C5) | Accepted | §3 C5; §6 item 4 |
+| P4-D6 | F03 provenance (beyond P4-B1) | Accepted | §5 F03; §6 item 4 |
+| P4-D7 | No hash chain or anti-DBA protection | Accepted | §6 item 4 |
+| P4-D8 | Showing the cumulative amount to the reviewer (UX improvement) | Accepted | §6 item 4 |
+
+This does not mean acceptance of multi-user production or of general data migrations.
 
 ## Product Owner decisions (2026-12-08)
 - **C2 / H02 (time contract): option A.** A grant or approval is valid if it was valid at the authorization linearization point:
@@ -68,18 +143,30 @@ Phase 4 authorisation: not given.
   - commit visibility may follow the deadline by the commit latency;
   - the gap between check and write must be minimized;
   - we do **not** claim "no commit after the deadline".
-- **C4 / M01 (economic limit): option B.** The approval and deny thresholds apply to the **cumulative amount per order**: already refunded + in-flight authorized + the new amount. It is not per action. It must be enforced again in T4 under the order lock.
+- **C4 / M01 (economic limit): option B.** The approval and deny thresholds apply to the **cumulative amount per order**: already refunded + in-flight authorized + the new amount. It is not per action. It must be enforced again in T4 under the order lock. (Refined on 2026-12-09, below: that is T1's count; T4 uses the reservation prefix, exact formula there.)
 
 ## Product Owner decisions (2026-12-09, decided by the Tech Lead under the PO's explicit delegation)
 - **C4 refined (second external review R01, R06; TASK-022): reservation prefix, T4
   re-evaluates and never relaxes.**
-  - The **contractual cumulative** of a request is: already refunded + the in-flight
-    requests reserved **before** it (a lower `reservation_seq`) + its own amount. This is
-    the reservation-prefix semantics; it is chosen over the literal global exposure
-    (every in-flight request, earlier or later), which would fail an earlier legitimate
-    request because of a later one.
-  - **T1** decides with it (unchanged: under the order lock, every existing reservation
-    is earlier).
+  - The **contractual cumulative** of a request at T4 (exact formula: ADR-002 "T4
+    re-check", `agentguard.persistence.cumulative.T4_CUMULATIVE_BEFORE`; wording made
+    exact in TASK-027, closing review F02) = refunds already executed **by reservations
+    earlier in `reservation_seq` order** (`orders.refunded_minor` minus the refunds of
+    reservations later in that order; a refunded amount on the order that belongs to no
+    request also counts) + the amounts of earlier reservations still in flight
+    (`PENDING_APPROVAL`, `AUTHORIZED`, `EXECUTING`, `UNKNOWN`) + the request's own amount.
+    This is the reservation-prefix semantics; it is chosen over the literal global
+    exposure (every in-flight request, earlier or later), which would fail an earlier
+    legitimate request because of a later one.
+    - Example: if a later reservation is paid first, its refund does not count in the
+      earlier reservation's prefix.
+    - It is not an instantaneous global cap. The absolute refundable balance is still
+      enforced in T4 (`refunded_minor + amount ≤ total_minor`, conditional update).
+  - **T1**, by contrast, counts every existing reservation and refund on the order,
+    under the order's exclusive lock (`T1_CUMULATIVE_BEFORE`): all of
+    `orders.refunded_minor` + every `refund.create` reservation on the order still in
+    flight + its own amount. Under that lock no later reservation exists yet, so at T1
+    the prefix and this full count coincide; they can differ only at T4.
   - **T4** re-evaluates **the same immutable policy version** (id + sha256, verified under
     the lock) with the contractual cumulative at the linearization point, with the
     restrictiveness order `allow < require_approval < deny`:
@@ -100,8 +187,9 @@ Phase 4 authorisation: not given.
   - No per-call limit; the balance check, the order lock and uniqueness are kept.
 
 ## Second-review conditions
-The closed list of §5 of the second review. Phase 4 stays **blocked** until all four are
-closed with evidence and the Product Owner explicitly authorises it.
+The closed list of §5 of the second review. All four PASS; confirmed by the closing
+review (2026-12-10, `b3aa879`: D2 with reservation F01, D4 with its provenance limits).
+Phase 4 authorized on 2026-12-10 (see the checkpoint).
 
 | Condition | Findings | Task | Status |
 |---|---|---|---|
@@ -126,7 +214,7 @@ Gates from §8 of the audit result. A gate is PASS only with evidence on an iden
 
 **All gates C1–C8 were PASS** on `b3bef37`. The focused second external review
 (2026-12-09, `071c378`) found C4 FAIL (R01, R02) and C7 FAIL (evidence, R03): see
-"Second external review" and "Second-review conditions". Status: D1–D4 PASS. Next: the
-focused closing review of C4 and C7 (second review §5, last paragraph). Phase 4 stays
-**blocked** until that review and the Product Owner's explicit authorisation, recorded
-with date and commit.
+"Second external review" and "Second-review conditions". Status: D1–D4 PASS. The
+focused closing review of C4 and C7 (2026-12-10, `b3aa879`) gave **APTO CON RESERVAS**;
+Phase 3R is **closed (2026-12-10)** and Phase 4 is authorized (see the checkpoint and
+"Phase 4 acceptance criteria (from the closing review)").

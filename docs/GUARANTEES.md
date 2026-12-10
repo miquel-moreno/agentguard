@@ -117,9 +117,23 @@ C2 = A). It checks:
 - the agent's scope still covers the order (TASK-015);
 - the order's balance and the cumulative per-order limit (TASK-017);
 - the outcome of the request's own immutable policy version (id + sha256 verified under
-  the lock) for its contractual cumulative (refunded + in-flight requests reserved
-  earlier, by `reservation_seq`, + its own amount) is not stricter than the obtained
-  effect (TASK-022, second external review R01).
+  the lock) for its contractual cumulative is not stricter than the obtained effect
+  (TASK-022, second external review R01).
+
+**Contractual cumulative** (exact formula: ADR-002 "T4 re-check"; wording made exact in
+TASK-027, closing review F02): refunds already executed **by reservations earlier in
+`reservation_seq` order** (`orders.refunded_minor` minus the refunds of later
+reservations; a refunded amount that belongs to no request also counts) + amounts of
+earlier reservations still in flight (`PENDING_APPROVAL`, `AUTHORIZED`, `EXECUTING`,
+`UNKNOWN`) + the request's own amount.
+
+- Example: if a later reservation is paid first, its refund does not count in the
+  earlier reservation's prefix.
+- It is not an instantaneous global cap. The absolute refundable balance is still
+  enforced in T4 (`refunded_minor + amount ≤ total_minor`).
+- T1, by contrast, counts every existing reservation and refund on the order, under the
+  order lock: all of `orders.refunded_minor` + every in-flight `refund.create`
+  reservation on the order + its own amount.
 
 **T4 never executes under a less restrictive outcome than the immutable policy gives for
 the contractual cumulative at the linearization point.** A stricter outcome

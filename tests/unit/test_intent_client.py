@@ -288,6 +288,73 @@ def test_any_malformed_2xx_is_retried_with_the_same_key_then_not_confirmed(conte
     assert len(set(script.bodies)) == 1
 
 
+# --- TASK-027 (closing review F01): strict parsing of 2xx bodies ----------------------------
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        # a duplicate key below the top level: ambiguous, the stdlib keeps the last one
+        b'{"id": "' + REQUEST_ID.encode() + b'", "state": "SUCCEEDED",'
+        b' "decision": {"effect": "deny", "effect": "allow"}}',
+        # non-standard constants anywhere in the body
+        b'{"id": "' + REQUEST_ID.encode() + b'", "state": "SUCCEEDED", "x": Infinity}',
+        b'{"id": "' + REQUEST_ID.encode() + b'", "state": "SUCCEEDED", "x": [-Infinity]}',
+    ],
+    ids=["nested-duplicate-key", "infinity", "negative-infinity"],
+)
+def test_an_ambiguous_2xx_body_is_retried_with_the_same_key_then_not_confirmed(
+    content: bytes,
+) -> None:
+    script = Script(httpx.Response(200, content=content))
+    result = _client(script, []).submit(KEY, BODY)
+    assert result == NotConfirmed(attempts=3, cause="INVALID_RESPONSE")
+    assert script.keys == [KEY] * 3
+    assert len(set(script.bodies)) == 1
+
+
+def test_a_body_that_cannot_be_decoded_is_retried_then_not_confirmed() -> None:
+    # A streamed body, as a real transport returns it: httpx decodes it while the client
+    # reads the answer (inside `post`), and the bytes are not valid deflate.
+    requests: list[httpx.Request] = []
+
+    def gateway(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            201,
+            headers={"Content-Encoding": "deflate"},
+            stream=httpx.ByteStream(b"\x00not-deflate"),
+        )
+
+    client = IntentClient(
+        "http://gateway.invalid",
+        API_KEY,
+        transport=httpx.MockTransport(gateway),
+        backoff_seconds=BACKOFF,
+        sleep=[].append,
+    )
+    result = client.submit(KEY, BODY)
+    assert result == NotConfirmed(attempts=3, cause="INVALID_RESPONSE")
+    assert [r.headers["Idempotency-Key"] for r in requests] == [KEY] * 3
+    assert len({r.content for r in requests}) == 1
+
+
+def test_an_unknown_exception_propagates_and_is_never_an_answer() -> None:
+    """Only httpx errors are caught: anything else escapes `submit` (the orchestrator
+    recovers with the same persisted key, Phase 4 criterion P4-A2)."""
+
+    class UnexpectedError(Exception):
+        pass
+
+    def boom(_request: httpx.Request) -> Exception:
+        return UnexpectedError()
+
+    script = Script(boom)
+    with pytest.raises(UnexpectedError):
+        _client(script, []).submit(KEY, BODY)
+    assert script.keys == [KEY]
+
+
 def test_a_deeply_nested_problem_body_is_still_a_plain_rejection() -> None:
     script = Script(httpx.Response(422, content=b"[" * 100_000 + b"]" * 100_000))
     assert _client(script, []).submit(KEY, BODY) == Rejected(http_status=422, code=None)
