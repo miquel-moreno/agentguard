@@ -1,6 +1,7 @@
 # Private CI
 
-Updated: 2026-12-09 (TASK-021; external audit 2026-12-08, §6 8.13 and 6.1, §8 gate C8).
+Updated: 2026-12-09 (TASK-021; external audit 2026-12-08, §6 8.13 and 6.1, §8 gate C8;
+TASK-025, exit status).
 
 `.github/workflows/ci.yml` runs on every `push` and `pull_request` of the **private**
 GitHub repository. It needs no repository secret: the integration suite and the smoke test
@@ -76,6 +77,8 @@ gitleaks runs with `--redact`.
   (`N passed, M deselected in …`). For example:
   `python3 -c "import sys,xml.etree.ElementTree as E; s=E.parse(sys.argv[1]).getroot(); s=s if s.tag=='testsuite' else s[0]; print({k: s.get(k) for k in ('tests','failures','errors','skipped')})" integration-junit.xml`.
 - **Exit codes.** `exit-codes.txt` in each artifact; a job is green only if every code is 0.
+  From the first run on the TASK-025 commit on, each line is the command's own status. For
+  runs #1–#11 it is not: see "Exit status (TASK-025)" below.
 - **Versions.** `versions.txt`; the PostgreSQL line `postgres_repo_digests=["postgres@sha256:…"]`
   is the exact image the suite ran against.
 - **Stress.** `stress.json`: `passed: true`, `completed_iterations == iterations` (200 by
@@ -90,6 +93,55 @@ gitleaks runs with `--redact`.
   secret is rotated and the history question decided explicitly; a fake test value is
   documented. The allowlist is never widened to make CI green
   (`tests/unit/test_gitleaks_config.py` fails if it is).
+
+## Exit status (TASK-025)
+
+**Default shell and pipefail.** The workflow sets `defaults: run: shell: bash`, so GitHub
+runs every `run:` step as `bash --noprofile --norc -eo pipefail {0}`: `-e` stops the step
+at the first failing command, and with `pipefail` a pipeline fails when any of its
+commands fails, not only the last one. As defence in depth, every `run:` script that
+contains a pipe also starts with `set -o pipefail`, so it stays correct if the default is
+ever removed. Every command substitution is a plain assignment (`v="$(cmd)"`), so a
+failing `docker version`, `uv --version`, `git rev-list` or `docker image inspect` in a
+versions step fails that step; an `echo "x=$(cmd)"` would not. The only tolerated failures
+are the two `|| true` of "Collect evidence and service logs" (`if: always()`), commented as
+intentional.
+
+**The defect.** Until TASK-025 the workflow had no `shell`. On a Linux runner GitHub then
+runs `bash -e {0}`, without `pipefail`. The steps that capture output as
+`cmd 2>&1 | tee artifacts/x.log || status=$?` took the status of the pipeline's last
+command, `tee`, which is always 0. `status` stayed 0, `exit-codes.txt` recorded `exit=0`
+and the step passed **whatever `cmd` returned**. Affected: `verify` (`uv sync --frozen`,
+`make verify`, `pytest tests/unit`, `pytest tests/regressions`), `integration` (`build`,
+the integration suite), `secret-scan` (gitleaks) and the three versions steps. `smoke`'s
+own status was not affected (`python3 scripts/smoke … || status=$?` has no pipe).
+
+**Earlier runs (#1–#11).** For these runs `exit-codes.txt` and the job's green check are
+not proof of success on their own. The authority is the JUnit files (the `<testsuite>`
+`failures` and `errors` attributes; "Reading the evidence" above) and the logs (pytest's
+summary line, `gitleaks.log`, `smoke.jsonl`). In the runs so far the JUnit files and logs
+show 0 failures and 0 errors: no false green hid a test failure.
+
+**The one observed false green: run #10, `secret-scan`** (commit `071c378`).
+`gitleaks.log` and `gitleaks.json` report `leaks found: 1` (the C8 evidence quoting the
+idempotency-key fixture, `docs/evidence/2026-12-09_C8.md:41`), yet `exit-codes.txt` says
+`gitleaks exit=0` and the job was green. The finding was triaged as a false positive and is
+ignored by its exact fingerprint (`79de943`); the allowlist is unchanged.
+
+**Tests.** `tests/unit/test_ci_workflow.py` ("exit status (TASK-025)"): the default shell
+is bash; every piped step starts with `set -o pipefail` (a small tokenizer, not a regex;
+quoted pipes, `||`, comments and arithmetic do not count); every recorded `exit=${var}` is
+initialised to 0, set only by `|| var=$?` and ends the step as `exit`; no step or job uses
+another shell; no command substitution loses its status; `|| true` only in the evidence
+collection. Behavioural: each affected step's own script runs under bash exactly as GitHub
+would (and once more as `bash -e`, as if the default were removed) with fake tools on
+`PATH` under `tmp_path`, no Docker: with gitleaks stubbed to exit 1 the step exits 1 and
+records `gitleaks exit=1` (before the fix: exit 0 and `gitleaks exit=0`); likewise
+`make verify`, both pytest runs, `uv sync`, the build, the integration suite and the
+versions commands; a positive control runs every step with every tool passing.
+
+**Final evidence.** Condition D4 needs a green CI run on the TASK-025 commit (or later):
+the first run whose `exit-codes.txt` lines are the commands' own statuses.
 
 ## Database server logs
 

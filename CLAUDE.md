@@ -79,6 +79,8 @@ transaction (`agentguard.persistence.roles`); a refused role → fixed line, exi
 - CI `.github/workflows/ci.yml` (`docs/CI.md`): jobs `verify`, `integration`, `smoke`,
   `secret-scan`; `permissions: contents: read`; no `secrets.`; actions by major tag (SHA pinning
   is an owner follow-up); Dependabot weekly. `tests/unit/test_ci_workflow.py` guards it.
+  TASK-025: `defaults: run: shell: bash` (`-eo pipefail`), `set -o pipefail` first in every piped
+  `run:`, substitutions only as `v="$(cmd)"`; `exit-codes.txt` of runs #1–#11 is not proof (JUnit/logs are).
 - Smoke `scripts/smoke` (stdlib, owner/CI only): real gateway → executor over TCP; keys in memory
   only; one JSON line per step; `down -v` always. Unit-tested with fakes (`test_smoke_script.py`).
   Likewise `scripts/demo-isolation-check` (`test_demo_isolation_check_script.py`).

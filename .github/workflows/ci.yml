@@ -14,6 +14,16 @@ on:
 permissions:
   contents: read
 
+# TASK-025: with an explicit `shell: bash`, GitHub runs every `run:` step as
+# `bash --noprofile --norc -eo pipefail {0}`; without it, as `bash -e {0}` (no pipefail),
+# where `cmd | tee log || status=$?` recorded tee's 0 whatever cmd returned (CI run #10:
+# `gitleaks exit=0` with a leak found). Every piped step also starts with
+# `set -o pipefail` (defence in depth), and every command substitution is a plain
+# assignment so that its failure fails the step. docs/CI.md, "Exit status (TASK-025)".
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -48,22 +58,31 @@ jobs:
 
       - name: Record versions
         run: |
+          set -o pipefail
           mkdir -p artifacts
+          # Each value is assigned first: a failing command then fails the step.
+          os="$(. /etc/os-release && echo "${PRETTY_NAME}")"
+          kernel="$(uname -r)"
+          python_version="$(python --version 2>&1)"
+          uv_version="$(uv --version)"
           {
             echo "commit=${GITHUB_SHA}"
             echo "ref=${GITHUB_REF}"
             echo "run=${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}"
-            echo "os=$(. /etc/os-release && echo "${PRETTY_NAME}")"
-            echo "kernel=$(uname -r)"
-            echo "python=$(python --version 2>&1)"
-            echo "uv=$(uv --version)"
+            echo "os=${os}"
+            echo "kernel=${kernel}"
+            echo "python=${python_version}"
+            echo "uv=${uv_version}"
           } | tee artifacts/versions.txt
 
       - name: uv sync --frozen
-        run: uv sync --frozen 2>&1 | tee artifacts/uv-sync.log
+        run: |
+          set -o pipefail
+          uv sync --frozen 2>&1 | tee artifacts/uv-sync.log
 
       - name: make verify
         run: |
+          set -o pipefail
           status=0
           make verify 2>&1 | tee artifacts/verify.log || status=$?
           echo "make verify exit=${status}" | tee -a artifacts/exit-codes.txt
@@ -72,6 +91,7 @@ jobs:
       - name: Unit tests with JUnit
         if: always()
         run: |
+          set -o pipefail
           status=0
           uv run pytest tests/unit -q -p no:cacheprovider --junitxml=artifacts/unit-junit.xml \
             2>&1 | tee artifacts/unit.log || status=$?
@@ -109,30 +129,44 @@ jobs:
           chmod 0777 evidence
 
       - name: Build (owner procedure, step 1)
-        run: docker compose --profile test build 2>&1 | tee artifacts/build.log
+        run: |
+          set -o pipefail
+          docker compose --profile test build 2>&1 | tee artifacts/build.log
 
       - name: Record versions and the PostgreSQL image digest
         run: |
+          set -o pipefail
           image="$(docker compose config --format json | jq -r '.services.db.image')"
           docker pull --quiet "${image}"
+          # Each value is assigned first: a failing command then fails the step.
+          os="$(. /etc/os-release && echo "${PRETTY_NAME}")"
+          kernel="$(uname -r)"
+          docker_version="$(docker version --format '{{.Server.Version}}')"
+          compose_version="$(docker compose version --short)"
+          repo_digests="$(docker image inspect --format '{{json .RepoDigests}}' "${image}")"
+          image_id="$(docker image inspect --format '{{.Id}}' "${image}")"
+          # stderr (Compose's own progress lines) is dropped: the value is the version only.
+          # These two variables hold the whole versions.txt line.
+          tests_image_python="tests_image_python=$(docker compose --profile test run --rm --no-deps -T tests python --version 2>/dev/null)"
+          tests_image_uv="tests_image_uv=$(docker compose --profile test run --rm --no-deps -T tests uv --version 2>/dev/null)"
           {
             echo "commit=${GITHUB_SHA}"
             echo "ref=${GITHUB_REF}"
             echo "run=${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}"
-            echo "os=$(. /etc/os-release && echo "${PRETTY_NAME}")"
-            echo "kernel=$(uname -r)"
-            echo "docker=$(docker version --format '{{.Server.Version}}')"
-            echo "compose=$(docker compose version --short)"
+            echo "os=${os}"
+            echo "kernel=${kernel}"
+            echo "docker=${docker_version}"
+            echo "compose=${compose_version}"
             echo "postgres_image=${image}"
-            echo "postgres_repo_digests=$(docker image inspect --format '{{json .RepoDigests}}' "${image}")"
-            echo "postgres_image_id=$(docker image inspect --format '{{.Id}}' "${image}")"
-            # stderr (Compose's own progress lines) is dropped: the value is the version only.
-            echo "tests_image_python=$(docker compose --profile test run --rm --no-deps -T tests python --version 2>/dev/null)"
-            echo "tests_image_uv=$(docker compose --profile test run --rm --no-deps -T tests uv --version 2>/dev/null)"
+            echo "postgres_repo_digests=${repo_digests}"
+            echo "postgres_image_id=${image_id}"
+            echo "${tests_image_python}"
+            echo "${tests_image_uv}"
           } | tee artifacts/versions.txt
 
       - name: Integration suite (owner procedure, step 2)
         run: |
+          set -o pipefail
           status=0
           # The owner's `docker compose --profile test run --rm tests`, plus: -T (no TTY in
           # CI), the evidence directory and pytest options for the JUnit file and a
@@ -148,6 +182,8 @@ jobs:
       - name: Collect evidence and service logs
         if: always()
         run: |
+          # Intentionally tolerant (`|| true`, TASK-025): this step only gathers what exists
+          # after a failure, so a missing file never hides the failing step's own status.
           cp -r evidence/. artifacts/ 2>/dev/null || true
           # The application services only, named: never `db`. PostgreSQL server logs are
           # outside the C5 log-hygiene scope (they can carry failing rows and statements)
@@ -179,17 +215,24 @@ jobs:
 
       - name: Record versions
         run: |
+          set -o pipefail
           mkdir -p artifacts
+          # Each value is assigned first: a failing command then fails the step.
+          os="$(. /etc/os-release && echo "${PRETTY_NAME}")"
+          python3_version="$(python3 --version 2>&1)"
+          docker_version="$(docker version --format '{{.Server.Version}}')"
+          compose_version="$(docker compose version --short)"
           {
             echo "commit=${GITHUB_SHA}"
-            echo "os=$(. /etc/os-release && echo "${PRETTY_NAME}")"
-            echo "python3=$(python3 --version 2>&1)"
-            echo "docker=$(docker version --format '{{.Server.Version}}')"
-            echo "compose=$(docker compose version --short)"
+            echo "os=${os}"
+            echo "python3=${python3_version}"
+            echo "docker=${docker_version}"
+            echo "compose=${compose_version}"
           } | tee artifacts/versions.txt
 
       - name: Smoke
         run: |
+          set -o pipefail
           status=0
           python3 scripts/smoke --docker docker --evidence artifacts/smoke.jsonl \
             2>artifacts/smoke-stderr.log || status=$?
@@ -221,15 +264,21 @@ jobs:
 
       - name: gitleaks over every commit, with the repository config
         run: |
+          set -o pipefail
           mkdir -p artifacts
           echo "gitleaks_image=${GITLEAKS_IMAGE}" | tee artifacts/versions.txt
           docker pull --quiet "${GITLEAKS_IMAGE}"
-          echo "gitleaks_repo_digests=$(docker image inspect --format '{{json .RepoDigests}}' "${GITLEAKS_IMAGE}")" \
-            | tee -a artifacts/versions.txt
-          echo "commits_scanned=$(git rev-list --all --count)" | tee -a artifacts/versions.txt
-          status=0
+          # Each value is assigned first: a failing command then fails the step.
+          repo_digests="$(docker image inspect --format '{{json .RepoDigests}}' "${GITLEAKS_IMAGE}")"
+          echo "gitleaks_repo_digests=${repo_digests}" | tee -a artifacts/versions.txt
+          commits="$(git rev-list --all --count)"
+          echo "commits_scanned=${commits}" | tee -a artifacts/versions.txt
           # Same uid as the checkout, so git inside the container trusts the repository.
-          docker run --rm --user "$(id -u):$(id -g)" -v "${PWD}:/repo" -w /repo \
+          uid="$(id -u)"
+          gid="$(id -g)"
+          status=0
+          # With pipefail, status is gitleaks' own code (0 clean, 1 leaks found), not tee's.
+          docker run --rm --user "${uid}:${gid}" -v "${PWD}:/repo" -w /repo \
             "${GITLEAKS_IMAGE}" git --config /repo/.gitleaks.toml --redact --verbose \
             --report-format json --report-path /repo/artifacts/gitleaks.json /repo \
             2>&1 | tee artifacts/gitleaks.log || status=$?
