@@ -10,7 +10,7 @@ Updated: 2026-12-10. Source of truth for phase status; task details live in `doc
 | 3 Security hardening | Reconciliation of UNKNOWN and expiry sweeper (T-011); revocation CLI and race tests with pause points (T-012); fault-injection matrix and hand-written scenario fixtures (T-013); read-only tools bypass the executor | Implemented — external audit 2026-12-08 on `82b59b1`: **NO APTO**, remediation open |
 | **Checkpoint: independent external audit** | See below | Held 2026-12-08 on `82b59b1`: **NO APTO** |
 | **3R Audit remediation** | Gates C1–C8 of the audit (see "Phase 3R gates"), including private CI (T-002, gate C8, moved here from Phase 4), reproducibility and a real two-process smoke | **Closed (2026-12-10).** All gates C1–C8 PASS on `b3bef37` (C1 TASK-014; C2 TASK-016; C3 TASK-015; C4 TASK-017; C5 TASK-018; C6 TASK-019; C7 TASK-020; C8 TASK-021 + owner actions). Second external review 2026-12-09 on `071c378`: **NO APTO** (C4, C7 FAIL); remediation: "Second-review conditions" D1–D4 all PASS (TASK-022 to TASK-026; D4 on `2aa4350`, CI run `48510176430`). Closing review 2026-12-10 on `b3aa879`: **APTO CON RESERVAS** (see "Closing review (2026-12-10)") |
-| 4 Real agent + v0.1 | Real Claude agent example in `examples/` (including adversarial prompts), README quickstart, v0.1 release | **Authorized (2026-12-10)**, in progress — authorized by the Product Owner on `b3aa879`, with the closing review's reservations as acceptance criteria (see "Phase 4 acceptance criteria (from the closing review)"); first task TASK-027 |
+| 4 Real agent + v0.1 | Real Claude agent example in `examples/` (including adversarial prompts), README quickstart, v0.1 release | **Authorized (2026-12-10)**, in progress — authorized by the Product Owner on `b3aa879`, with the closing review's reservations as acceptance criteria (see "Phase 4 acceptance criteria (from the closing review)"); TASK-027 done (`590476b`); design: [ADR-003](adr/ADR-003-demo-agent.md) (TASK-028); planned TASK-029 to TASK-032 (see "Phase 4 plan (ADR-003)") |
 | v0.2 | Policy lab (publish/simulate/diff), minimal reviewer UI, audit hash chain | Later |
 
 ## Mandatory checkpoint between Phase 3 and Phase 4
@@ -100,18 +100,18 @@ acceptance criteria, not a redesign. A criterion is done only with its task and 
 
 | Id | Criterion | Status | Source |
 |---|---|---|---|
-| P4-A1 | F01 fixed: the intent client parses a 2xx strictly (no duplicate keys at any depth, no `NaN`/`Infinity`/`-Infinity`), an undecodable body is unconfirmed (`INVALID_RESPONSE`, same key and body bytes, `NotConfirmed`), unknown exceptions propagate; the wording says exactly what is validated | **Done** — TASK-027 (commit: pending, the owner commits) | §5 F01; §6 item 1 |
-| P4-A2 | The orchestrator persists the intent, key and body outside the LLM before sending. It never creates a new intent after an uncertain result or an exception | Open | §5 F01 (last paragraph); §6 item 1 |
-| P4-A3 | The agent has only the allowed tools: no shell, no arbitrary HTTP, no operator, reviewer, DB or executor credentials, no Docker. Shown by tests and adversarial scenarios | Open | §6 item 1 |
+| P4-A1 | F01 fixed: the intent client parses a 2xx strictly (no duplicate keys at any depth, no `NaN`/`Infinity`/`-Infinity`), an undecodable body is unconfirmed (`INVALID_RESPONSE`, same key and body bytes, `NotConfirmed`), unknown exceptions propagate; the wording says exactly what is validated | **Done** — TASK-027, commit `590476b` (CI #14 green; F01 proof: 6 FAIL@`b3aa879`, PASS@HEAD, exit 0) | §5 F01; §6 item 1 |
+| P4-A2 | The orchestrator persists the intent, key and body outside the LLM before sending. It never creates a new intent after an uncertain result or an exception | Open — designed in ADR-003 D4 (TASK-028); planned TASK-029 | §5 F01 (last paragraph); §6 item 1 |
+| P4-A3 | The agent has only the allowed tools: no shell, no arbitrary HTTP, no operator, reviewer, DB or executor credentials, no Docker. Shown by tests and adversarial scenarios | Open — designed in ADR-003 D3, D5, D7 (TASK-028); planned TASK-030 | §6 item 1 |
 
 **B. Before running the integrated demo**
 
 | Id | Criterion | Status | Source |
 |---|---|---|---|
-| P4-B1 | Rebuild the sandbox image and repeat the C7 isolation check, with commit and image provenance (F03) | Open | §2 (last paragraph); §5 F03; §6 item 2 |
-| P4-B2 | Decide and document the egress needed to reach the model provider and the gateway, without exposing control of the host | Open | §2 (last paragraph); §6 item 2 |
-| P4-B3 | Generated secrets, synthetic data and synthetic effects only. No exactly-once external claim, no real money | Open | §6 item 2 |
-| P4-B4 | Keep the prefix and expiry contracts. F02 clarified | F02 wording **done** — TASK-027 (commit: pending, the owner commits); keeping the contracts stays open until the integrated demo runs | §5 F02; §6 item 2 |
+| P4-B1 | Rebuild the sandbox image and repeat the C7 isolation check, with commit and image provenance (F03) | Open — probe extension and provenance designed in ADR-003 D6 (TASK-028); planned TASK-031 | §2 (last paragraph); §5 F03; §6 item 2 |
+| P4-B2 | Decide and document the egress needed to reach the model provider and the gateway, without exposing control of the host | **Decided** in ADR-003 D6 (TASK-028, commit: pending, the owner commits): internal `agent-net` (sandbox, gateway, egress proxy), Squid allowlist CONNECT `api.anthropic.com:443` only; implementation and evidence planned TASK-031 | §2 (last paragraph); §6 item 2 |
+| P4-B3 | Generated secrets, synthetic data and synthetic effects only. No exactly-once external claim, no real money | Open — non-claims recorded in ADR-003 D8 (TASK-028); planned TASK-032 | §6 item 2 |
+| P4-B4 | Keep the prefix and expiry contracts. F02 clarified | F02 wording **done** — TASK-027, commit `590476b` (the `persistence/cumulative.py` docstring aligned in TASK-028); keeping the contracts stays open until the integrated demo runs | §5 F02; §6 item 2 |
 
 **C. Before publication**
 
@@ -135,6 +135,24 @@ acceptance criteria, not a redesign. A criterion is done only with its task and 
 | P4-D8 | Showing the cumulative amount to the reviewer (UX improvement) | Accepted | §6 item 4 |
 
 This does not mean acceptance of multi-user production or of general data migrations.
+
+## Phase 4 plan (ADR-003)
+Design: [ADR-003, the demo agent](adr/ADR-003-demo-agent.md) (TASK-028, accepted
+2026-12-10, Tech Lead under the PO's delegation). The agent is an example under
+`examples/agent/`, outside AgentGuard's trusted computing base. It has two typed tools
+(`read_order`, `request_refund`) and an orchestrator-owned intent journal; every test
+and CI run uses a scripted fake model, and the real model (`claude-haiku-5-5`) runs only
+in owner commands. Egress goes through an allowlisting proxy, and the adversarial
+scenarios are S1–S10.
+
+| Task | Scope | Criteria | Status |
+|---|---|---|---|
+| TASK-027 | Closing review recorded, Phase 4 authorization, F01 strict response parsing, F02 wording | P4-A1, P4-B4 (wording) | **Done** — commit `590476b` |
+| TASK-028 | ADR-003 design (docs only), T27, TASK-027 commit recorded | design for P4-A2, P4-A3, P4-B1, P4-B2, P4-B3 | In progress (docs; the owner commits) |
+| TASK-029 | Orchestrator and append-only intent journal, duplicate-intent guard, recovery with the same key and body bytes, `ModelClient` interface and scripted fake model | P4-A2 | Planned |
+| TASK-030 | Real model adapter (Anthropic SDK), the two typed tools and their local validation, out-of-scope seed customer, adversarial scenarios S1–S10 with the fake model (unit and integration) | P4-A3 | Planned |
+| TASK-031 | Egress proxy (pinned Squid), `agent-net` and `egress` networks, journal volume, probe extension (egress refused, proxy refusals and positive control) with commit and image provenance, owner re-run of the C7 check | P4-B1, P4-B2 | Planned |
+| TASK-032 | README quickstart, owner demo script with the real-model run of S1–S10, release hardening, v0.1 | P4-B3, P4-C1, P4-C2, P4-C3 | Planned |
 
 ## Product Owner decisions (2026-12-08)
 - **C2 / H02 (time contract): option A.** A grant or approval is valid if it was valid at the authorization linearization point:

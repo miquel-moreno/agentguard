@@ -46,6 +46,15 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   acceptance criteria P4-A1…P4-D8 in `docs/ROADMAP.md` ("Phase 4 acceptance criteria (from the
   closing review)"). Never edit or reformat `docs/audits/` (owner copies, byte-exact).
   F01 proof (owner): `bash scripts/regression-proof --old b3aa879 --file tests/regressions/test_closing_review_reproductions.py`.
+- Phase 4 design: `docs/adr/ADR-003-demo-agent.md` (TASK-028). The agent is an example in
+  `examples/agent/`, outside the TCB. It has exactly two typed tools (`read_order`,
+  `request_refund`; `reason` is never sent). The orchestrator owns intents: an append-only
+  SQLite journal is written before any send, and recovery uses the same key and body
+  bytes. The model is `claude-haiku-5-5` (`AGENTGUARD_AGENT_MODEL`). Tests and CI only ever
+  use the scripted fake model: no Anthropic key or network in CI, and never a realistic
+  key in the repo (placeholder `<ANTHROPIC_API_KEY>`). Egress: `agent-net` with a pinned
+  Squid allowing CONNECT `api.anthropic.com:443` only. Scenarios S1–S10. Plan:
+  TASK-029 to TASK-032 (`docs/ROADMAP.md`, "Phase 4 plan (ADR-003)").
 
 ## Operator roles (TASK-020; `docs/ARCHITECTURE.md`, "Operator CLI → role")
 Every operator CLI connects with the owner URL and runs `SET LOCAL ROLE` first in each

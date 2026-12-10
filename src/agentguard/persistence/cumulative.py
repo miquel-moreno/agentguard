@@ -26,10 +26,24 @@ after it. A request decided after this one already counted this one in its own T
 counting it here would fail legitimate concurrent fragments (I3).
 
 The contractual cumulative (TASK-022, decision C4 refined, second external review R01
-and R06): for a request, the amount already refunded on the order + the amounts of the
-**earlier** requests still in flight + its own amount, all for the same tenant, order
-and currency. Later requests are not counted: the prefix of reservations, a deliberate
-decision, not the global exposure. T4 re-evaluates the policy at this value.
+and R06; exact formula ADR-002 "T4 re-check", wording made exact in TASK-027, closing
+review F02), for a request, on the same tenant and order:
+
+    refunds already executed by reservations EARLIER in reservation_seq order
+        (orders.refunded_minor minus the refunds of LATER reservations; a refunded
+        amount on the order that belongs to no request also counts)
+  + the amounts of EARLIER reservations still in flight
+        (PENDING_APPROVAL, AUTHORIZED, EXECUTING, UNKNOWN)
+  + its own amount
+
+This is `T4_CUMULATIVE_BEFORE` plus the request's own amount. Later reservations are not
+counted, neither their in-flight amounts nor their executed refunds: the prefix of
+reservations, a deliberate decision, not the global exposure. Example: if a later
+reservation is paid first, its refund does not count in the earlier reservation's
+prefix. It is not an instantaneous global cap; the absolute refundable balance is still
+enforced in T4 (`refunded_minor + amount <= total_minor`). T4 re-evaluates the policy at
+this value. T1, by contrast, counts every existing reservation and refund on the order
+(`T1_CUMULATIVE_BEFORE` + its own amount); under the order lock the two coincide at T1.
 
 "Before" is reservation order, `action_requests.reservation_seq` (0014): a database
 sequence (no cache, no cycle) assigns it at the T1 insert, which runs while T1 holds the
