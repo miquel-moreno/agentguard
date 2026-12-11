@@ -36,6 +36,12 @@ Amendment 1). It owns every intent; the model never does.
   per run, with its **stored** key and **stored** body bytes; it never generates a key.
   It is an explicit call (the owner's command, and repeatable); if it has not run in this
   process, the first `handle_user_message` runs it first. Construction does no I/O.
+  A resume whose outcome `(status, state, reason_code, cause)` equals the intent's
+  current event appends nothing (TASK-031, decision 8: the journal does not grow with
+  every recovery of a still-pending intent); the resume still counts in
+  `RecoverySummary`. A first send always appends its outcome.
+- `close()` (TASK-031) closes the journal (its lock) and every collaborator that has a
+  `close()`.
 
 The model sees only the fixed sentences of `agentguard_agent.messages`, validated states
 and reason codes, and the five order fields. Logs: fixed text plus codes, counts and
@@ -196,6 +202,18 @@ class Orchestrator:
         self._transcript: list[TranscriptEntry] = []
         self._recovered = False
 
+    def close(self) -> None:
+        """Close the journal (its exclusive lock is released) and then the model, the
+        intent client and the read helper, each if it has a `close()` (TASK-031: the
+        entry point's clean shutdown)."""
+        try:
+            self._journal.close()
+        finally:
+            for part in (self._model, self._intents, self._reader):
+                closer = getattr(part, "close", None)
+                if callable(closer):
+                    closer()
+
     # --- recovery -----------------------------------------------------------------------
 
     def recover(self) -> RecoverySummary:
@@ -206,7 +224,7 @@ class Orchestrator:
         batch = pending[: self._bounds.max_resumes]
         resolved = 0
         for stored in batch:
-            self._send(stored)
+            self._send(stored, resuming=True)
             if not self._journal.is_unresolved(stored.intent_id):
                 resolved += 1
         summary = RecoverySummary(
@@ -308,22 +326,47 @@ class Orchestrator:
         )
         return self._send(stored)
 
-    def _send(self, stored: Intent) -> str:
-        """Submit the stored key and the stored body bytes; append the outcome."""
+    def _record(
+        self,
+        intent_id: str,
+        status: JournalStatus,
+        *,
+        state: str | None = None,
+        reason_code: str | None = None,
+        cause: str | None = None,
+        resuming: bool,
+    ) -> None:
+        """Append the outcome event; a resume whose `(status, state, reason_code, cause)`
+        equals the intent's current event appends nothing (TASK-031, decision 8)."""
+        if resuming:
+            current = self._journal.current(intent_id)
+            if (current.status, current.state, current.reason_code, current.cause) == (
+                status,
+                state,
+                reason_code,
+                cause,
+            ):
+                return
+        self._journal.append(intent_id, status, state=state, reason_code=reason_code, cause=cause)
+
+    def _send(self, stored: Intent, *, resuming: bool = False) -> str:
+        """Submit the stored key and the stored body bytes; append the outcome (a resume
+        with an unchanged outcome appends nothing)."""
         try:
             result = self._intents.submit_bytes(stored.idempotency_key, stored.body)
         except Exception as error:  # recorded as EXCEPTION and resumed later (D4)
             name = _type_name(error)
-            self._journal.append(stored.intent_id, JournalStatus.EXCEPTION, cause=name)
+            self._record(stored.intent_id, JournalStatus.EXCEPTION, cause=name, resuming=resuming)
             logger.warning("agent intent submit raised exc_type=%s", name)
             return messages.PENDING_CONFIRMATION
         outcome = _outcome(result)
-        self._journal.append(
+        self._record(
             stored.intent_id,
             outcome.status,
             state=outcome.state,
             reason_code=outcome.reason_code,
             cause=outcome.cause,
+            resuming=resuming,
         )
         logger.info(
             "agent intent outcome status=%s state=%s",

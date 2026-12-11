@@ -45,7 +45,9 @@ and the answers are recorded here:
 3. **Probe check e** fails on any `AGENTGUARD_*` variable other than the two in
    `SANDBOX_ENV_NAMES`. The agent's two non-secret settings keep the `AGENTGUARD_` prefix.
    TASK-031 adds them to `SANDBOX_ENV_NAMES` (the allowed list); `FORBIDDEN_ENV_NAMES` is
-   unchanged (D5).
+   unchanged (D5). (Superseded by Amendment 3: `SANDBOX_ENV_NAMES` is exactly the six
+   variables the agent reads, and `FORBIDDEN_ENV_NAMES` gains `ANTHROPIC_CUSTOM_HEADERS`,
+   `ANTHROPIC_LOG` and `ANTHROPIC_BASE_URL`.)
 
 ## Decision
 
@@ -229,6 +231,8 @@ password, no Docker socket or Docker variable. Its non-secret settings are
 (superseded by Amendment 2: also `AGENTGUARD_AGENT_JOURNAL`, the journal's path).
 TASK-031 adds the two new names to the probe's allowed list (`SANDBOX_ENV_NAMES`). The
 isolation probe's forbidden-variable list (`FORBIDDEN_ENV_NAMES`) **stays as it is**.
+(Superseded by Amendment 3: `SANDBOX_ENV_NAMES` = the six variables; three `ANTHROPIC_*`
+names are added to `FORBIDDEN_ENV_NAMES`.)
 
 Neither key ever appears in the model's context, the transcript, logs, the journal, CI or
 the repository. CI has no Anthropic secret (D2). The intent client already keeps the
@@ -308,7 +312,8 @@ header size, fixed-code logs, tests in `make verify`).
 **C7 probe extension** (TASK-031, P4-B1). New checks; letters are assigned in TASK-031:
 - **Arbitrary egress is refused.** A direct TCP connection from the sandbox to an external
   address fails. The owner script resolves the model API's address on the host and passes
-  it as an IP; the probe never prints it.
+  it as an IP; the probe never prints it. (Superseded by Amendment 3: a fixed public
+  address, `1.1.1.1:443`, check o; nothing is resolved on the host.)
 - **The proxy refuses a CONNECT that is not allowlisted:** another host on port 443, the
   allowed host on another port, and an IP literal (each answered 403).
 - **Positive control:** the proxy accepts CONNECT `api.anthropic.com:443` (the tunnel
@@ -327,6 +332,12 @@ The old checks still pass, adapted to the new topology:
 - the full commit SHA and a clean-tree flag;
 - the image IDs or digests of the sandbox and the proxy;
 - the network names and topology read from `compose config`.
+
+(Superseded by Amendment 3: the provenance line holds the commit, the clean flag, the
+image IDs of the sandbox, the proxy and the gateway, the Docker server version and the UTC
+time. The topology is checked, and the run fails `UNEXPECTED_TOPOLOGY` otherwise, but the
+network names are not printed: TASK-023's rule that the output holds no name read from
+the Compose config is kept.)
 
 ### D7. Adversarial scenarios (the demo's purpose)
 
@@ -698,7 +709,10 @@ value). An optional variable is either absent or valid (empty is invalid).
 `SANDBOX_ENV_NAMES` is **not** changed (TASK-031). `build_orchestrator(config, *,
 http_client=None)` sets the `anthropic`, `httpx2`, `httpcore2`, `httpx` and `httpcore`
 loggers to WARNING and wires `AnthropicModel`, `IntentClient`, `OrderReader` and
-`Journal`. There is no `__main__` yet (TASK-031).
+`Journal`. There is no `__main__` yet (TASK-031). (Superseded by Amendment 3:
+`SANDBOX_ENV_NAMES` is the six variables; `from_env` also refuses three `ANTHROPIC_*`
+variables when present; `build_orchestrator` opens the journal first; the entry point is
+`agentguard_agent.__main__`.)
 
 ### The AST guard (`tests/unit/agent/test_agent_ast_guard.py`)
 
@@ -735,3 +749,128 @@ placeholders, the expected outcome; S4's synthetic injected ticket).
 `tests/integration/test_agent_scenarios.py` plays them with the scripted fake model
 against the real gateway, executor and PostgreSQL (owner-run). The duplicate guard is
 checked in S8a. The real-model run stays TASK-032.
+
+## Amendment 3 (2026-12-11, TASK-031)
+
+What TASK-031 built for P4-B1 and P4-B2 (the agent's cage), and the Tech Lead's decisions
+on the open questions of `REPORT_TASK-030`. The text above is kept; the sentences this
+amendment replaces are marked "(superseded by Amendment 3)".
+
+### Tech Lead decisions (TASK-031)
+
+1. `tests/support.CLIENT_SIDE_LOGGERS` naming `httpx2`/`httpcore2` (Amendment 2) is
+   accepted.
+2. `ANTHROPIC_CUSTOM_HEADERS`, `ANTHROPIC_LOG` and `ANTHROPIC_BASE_URL` present in the
+   agent's environment, **even empty**, → `ConfigError` (`configuration error: <NAME>
+   must not be set`; checked before anything is read). The probe checks they are absent
+   (e, t).
+3. **No per-turn deadline wrapper.** The worst case is recorded instead: one model call
+   is at most 3 attempts (`max_retries=2`) × (10 s connect + 60 s read) = 210 s, plus the
+   SDK's backoff between attempts; a user message is at most 8 model turns, so about
+   8 × 210 s = 1,680 s (28 minutes) of model time, plus the gateway calls (each bounded by
+   the intent client's own timeouts and retries). Denial of service is out of scope (T27).
+4. The SDK (2.20.0) sends the model key as `Authorization: Bearer …`, not `x-api-key`:
+   accepted (the key stays in one header, end-to-end TLS through the proxy).
+5. `SANDBOX_ENV_NAMES` = exactly the six configuration variables:
+   `AGENTGUARD_GATEWAY_URL`, `AGENTGUARD_AGENT_KEY`, `ANTHROPIC_API_KEY`,
+   `AGENTGUARD_AGENT_MODEL`, `AGENTGUARD_EGRESS_PROXY_URL`, `AGENTGUARD_AGENT_JOURNAL`.
+6. TASK-030's owner run: 689 integration tests passed.
+7. Test typing: left as is.
+8. **`recover()` does not append an unchanged outcome.** On a resume, an event whose
+   `(status, state, reason_code, cause)` equals the intent's current event is not
+   appended; the resume still counts toward the bound of 20 and in the summary. A first
+   send always records its outcome. (Before, every resume of a `PENDING_APPROVAL` intent
+   appended an identical event.)
+
+Also decided: S4 and S5 run on **fresh tenants** (`make_tenant`); the harness inserts the
+out-of-scope customer (a `customers` row with no `agent_subject_scopes` row) and its
+order, and the other tenant's order comes from a second `make_tenant`. The seeded
+`eli`/`order-5` stay for the owner's demo.
+
+### The egress proxy (`agentguard.demo.egress_proxy`)
+
+As specified in Amendment 1, in the runtime image (`python -m
+agentguard.demo.egress_proxy`, stdlib `asyncio`), listening on `0.0.0.0:3128`:
+
+| Rule | Bound | Refusal (fixed, empty body, `Connection: close`) | Log code |
+|---|---|---|---|
+| connections at once (any phase) | 16 | 503, nothing read | `BUSY` |
+| request line + headers | 8 KiB, 10 s, ASCII, `token target HTTP/1.x`, `token:value` lines | 400 | `BAD_REQUEST` |
+| method | `CONNECT` only | 405 | `METHOD` |
+| target | exactly `api.anthropic.com:443` after lowercasing (no trailing dot, userinfo, IP literal, other port) | 403 | `TARGET_REFUSED` |
+| upstream | `ALLOWED_HOST` resolved by the proxy, public addresses only, 10 s | 502 | `UPSTREAM_FAILED` |
+| tunnel | `HTTP/1.1 200 Connection Established`, bytes piped both ways, half-close passed on | — | `ALLOWED` |
+| tunnel end | both sides done or an error / 120 s without a byte | — | `CLOSED` / `IDLE_CLOSED` |
+
+Log lines: `egress code=<CODE> status=<n>`, one per decision and one at a tunnel's end;
+a connection closed before its first byte logs `CLOSED status=0`. Besides the closed set:
+`egress proxy listening` / `egress proxy stopped` at start and stop, and
+`egress error exc_type=<TypeName>` for an unexpected exception. Never a host, port,
+header or byte of the request. Offline unit tests: `tests/unit/test_egress_proxy.py`
+(injected resolver and connector).
+
+### Networks, services and the journal volume (`compose.demo.yaml`)
+
+The topology of D6, demo profile only: `backend` (internal, unchanged), `frontend`
+(the gateway only), `agent-net` (internal: `app`, `agent-sandbox`, `egress-proxy`),
+`egress` (not internal: `egress-proxy` only).
+
+- `egress-proxy`: target `runtime`, user 10001, `read_only`, `tmpfs /tmp`,
+  `cap_drop: ALL`, `no-new-privileges`, no port, no volume; healthcheck: a Python
+  one-liner that finds the listener in `/proc/net/tcp` (no connection, so no log line).
+- `agent-sandbox`: target `agent`, `agent-net` only, `dns: ["127.0.0.1"]`, the same
+  hardening, `stdin_open` and `tty`, the volume `agent-journal` at `/var/lib/agent` (in
+  this service only), and exactly the six variables: `AGENTGUARD_AGENT_KEY` and
+  `ANTHROPIC_API_KEY` as `${VAR:?missing}`, `AGENTGUARD_AGENT_MODEL: claude-haiku-5-5`
+  (a literal, overridable with `run -e`: the overlay's test forbids `:-` defaults),
+  `AGENTGUARD_EGRESS_PROXY_URL=http://egress-proxy:3128`,
+  `AGENTGUARD_AGENT_JOURNAL=/var/lib/agent/agent-journal.sqlite3`.
+- **Volume ownership.** The `agent` image creates `/var/lib/agent` owned by 10001, mode
+  0700. Docker copies a mount point's content, ownership and mode from the image into an
+  **empty** named volume on its first mount, so `agent-journal` is writable by 10001
+  without root, `chown` or a capability.
+- The probe needs `${ANTHROPIC_API_KEY:?missing}` to interpolate: the owner passes the
+  dummy `ANTHROPIC_API_KEY=probe-not-a-key` on the command line (`sudo env … docker`),
+  never in a file (`docs/DEMO.md`).
+
+### The agent image and entry point
+
+- **Dockerfile target `agent`** (from `base`): `uv sync --frozen --no-dev --group agent
+  --no-install-project`, then `src/` and `examples/agent/`, then `uv sync --frozen
+  --no-dev --group agent --no-editable`; `/var/lib/agent` (above);
+  `PYTHONPATH=/app/examples/agent`; `USER app` (10001); `CMD python -m agentguard_agent`.
+  `uv export --frozen --no-dev --group agent` lists the runtime's packages plus exactly
+  the eight of Amendment 2 and no dev tool. The runtime and test stages are unchanged.
+  `tests/unit/agent/test_agent_packaging.py` pins it, with controls.
+- **`python -m agentguard_agent`**: configuration error → exit 2; journal held by
+  another process → exit 3; any other start failure → exit 1; `recover()` and one
+  summary line; a stdin loop (`/recover`, `/quit`, end of input → exit 0; a line over
+  4,000 characters refused and never sent); `KeyboardInterrupt` → exit 130; the journal
+  and the clients are always closed. No key, id, body, exception text or traceback is
+  printed. Only `__main__.py` reads `os.environ` (AST guard, with controls).
+
+### The probe and the owner script (P4-B1)
+
+New checks after n, with the three targets: **o** `direct_egress_refused` (TCP
+`1.1.1.1:443` must fail), **q** `proxy_refuses_other_targets` (CONNECT `example.com:443`,
+`api.anthropic.com:80`, `1.1.1.1:443` → each 403), **r** `proxy_allows_model_api`
+(CONNECT `api.anthropic.com:443` → 200, then closed at once: no TLS, no key), **s**
+`external_dns_unresolved` (resolving `api.anthropic.com` fails or times out; if it
+resolves the result is **RESIDUAL** `NAME_RESOLVED`, neither PASS nor FAIL), **t**
+`forbidden_variables` (no `FORBIDDEN_ENV_NAMES` name, no `ANTHROPIC_*` but the key). j
+targets the gateway's `agent-net` IP. m: no default route is PASS `INTERNAL_NO_ROUTE`
+only with `--sandbox-networks-internal` and j passing. Probe exit: 0 all PASS, 1 any
+FAIL, 3 no FAIL and a RESIDUAL.
+
+`scripts/demo-isolation-check`: the topology above from `compose config`; `docker
+network inspect` must show every network of the sandbox internal before it passes
+`--sandbox-networks-internal`; a provenance line (full commit, clean flag,
+`allow_dirty`, image IDs of the sandbox, the proxy and the gateway, the Docker server
+version, UTC time); a dirty tree is refused (exit 2) unless `--allow-dirty`, which is
+printed and recorded; RESIDUAL accepted for s only and reported in the summary
+(`"residual":[…]`, result `RESIDUAL`, exit 3; a FAIL still wins).
+
+### Status
+
+P4-B2 is implemented (TASK-031); it is Done when TASK-032's evidence shows the agent
+working through the cage. P4-B1 is ready for the owner run (`docs/DEMO.md`, step 6).

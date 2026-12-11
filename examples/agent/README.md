@@ -2,7 +2,7 @@
 
 A customer-support agent for the synthetic shop. It reads orders and asks for refunds
 through AgentGuard, with an agent key like any other client. The design is
-[ADR-003](../../docs/adr/ADR-003-demo-agent.md), with its Amendments 1 and 2.
+[ADR-003](../../docs/adr/ADR-003-demo-agent.md), with its Amendments 1, 2 and 3.
 
 **It is an example, not part of AgentGuard's trusted computing base.** AgentGuard's
 guarantees hold even if this agent is malicious or fully prompt-injected. Policy,
@@ -10,7 +10,7 @@ approvals, scope and the executor's re-checks bound what the agent can do; nothi
 does. The orchestrator is written carefully because it is the reference for
 acceptance criteria P4-A2 and P4-A3, but no AgentGuard guarantee depends on it.
 
-## What is here (TASK-029, TASK-030)
+## What is here (TASK-029, TASK-030, TASK-031)
 
 The package `agentguard_agent/`:
 
@@ -20,7 +20,8 @@ The package `agentguard_agent/`:
 | `fake_model.py` | `ScriptedModel`, which replays a fixed script of turns. Every test and CI run uses it: no API key, no network. |
 | `anthropic_model.py` | `AnthropicModel`, the real adapter: the official `anthropic` SDK and the Messages API. The only module that imports the SDK or its HTTP library (`httpx2`). |
 | `prompts.py` | The fixed system prompt the real adapter sends. |
-| `config.py` | `AgentConfig.from_env` (six variables, strict) and `build_orchestrator`. |
+| `__main__.py` | The entry point, `python -m agentguard_agent`: configuration, recovery, a line loop on stdin. The only module that reads `os.environ`. |
+| `config.py` | `AgentConfig.from_env` (six variables, strict; three `ANTHROPIC_*` variables refused when present) and `build_orchestrator`. |
 | `tools.py` | The two tools, `read_order` and `request_refund`, and their strict local validation. |
 | `messages.py` | Every fixed sentence the model can be shown. |
 | `journal.py` | The append-only SQLite intent journal (`intents`, `intent_events`). |
@@ -67,11 +68,55 @@ Configuration (environment, read only by `AgentConfig.from_env`):
 | `AGENTGUARD_AGENT_JOURNAL` | no | `/var/lib/agent/agent-journal.sqlite3` |
 
 A missing or invalid value fails with a message that names the variable, never its value.
+`ANTHROPIC_CUSTOM_HEADERS`, `ANTHROPIC_LOG` and `ANTHROPIC_BASE_URL` must not be set at
+all (even empty): each would change what the SDK sends or logs, or where.
+
+## Running it: the entry point
+
+```sh
+python -m agentguard_agent
+```
+
+1. Reads the configuration. An error prints `configuration error: <NAME> …` and exits 2.
+2. Opens the journal. If another process holds it: `journal is in use by another
+   process`, exit 3.
+3. Resumes every pending intent of the journal with its stored key and bytes, then prints
+   `recovery attempted=<n> resolved=<n> unresolved=<n> deferred=<n>`.
+4. Reads one message per line from stdin and prints the assistant's answer. `/recover`
+   runs recovery again; `/quit` or end of input (Ctrl-D) exits 0. A line longer than 4000
+   characters is refused and never sent. Ctrl-C exits 130.
+
+It never prints a key, an id, a request body, an exception's text or a traceback.
+
+## Running it in the cage (owner only)
+
+The agent runs only in the demo profile's cage, never on the host with a real key. The
+cage is the `agent-sandbox` service of `compose.demo.yaml` (`docs/DEMO.md`):
+
+- the image is the Dockerfile target `agent`: the runtime's dependencies plus the uv
+  group `agent` (the SDK), never the dev tools; user 10001, read-only root filesystem,
+  no capabilities;
+- its only network is the internal `agent-net`, shared with the gateway (`http://app:8000`)
+  and the egress proxy (`http://egress-proxy:3128`), which opens tunnels to
+  `api.anthropic.com:443` only; external names do not resolve;
+- the journal lives on the named volume `agent-journal` at `/var/lib/agent`, owned by
+  10001 (the image's mount point), and survives `run --rm` until `down -v`;
+- the environment holds exactly the six variables above.
+
+The owner sequence (`docs/DEMO.md`, "Owner commands"): generate `.env.demo`, `down -v`,
+build every image (the agent's included), bring up `app` and `egress-proxy`, issue the
+agent key into `.env.demo`, run the isolation check
+(`python3 scripts/demo-isolation-check --docker "sudo env ANTHROPIC_API_KEY=probe-not-a-key docker" …`,
+a dummy key on the command line, never in a file), then, in TASK-032, with the owner's
+own key as `ANTHROPIC_API_KEY=<ANTHROPIC_API_KEY>` in `.env.demo`:
+
+```sh
+sudo docker compose -f compose.yaml -f compose.demo.yaml --env-file .env.demo --profile demo run --rm agent-sandbox
+```
 
 ## Not yet here
 
-- The entry point, the container, its network and the egress proxy: TASK-031.
-- The owner demo with the real model: TASK-032.
+- The owner demo with the real model (S1–S10 against the real model): TASK-032.
 
 ## Tests
 

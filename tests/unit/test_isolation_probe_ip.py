@@ -20,7 +20,9 @@ Every outcome is one fixed reason code (`CONNECTED`, `TIMEOUT`, `REFUSED`, `UNRE
 `OTHER_ERROR`); `OTHER_ERROR` fails both ways (fail closed). The default gateway comes
 from `/proc/net/route`. The IPs are documentation addresses (RFC 5737) and must never
 appear on stdout or stderr; the fake key carries a marker that must never appear either.
-The existing checks a-i (tests/unit/test_isolation_probe.py) are untouched.
+The existing checks a-i (tests/unit/test_isolation_probe.py) are untouched. TASK-031 adds
+o, q, r, s, t after n (tests/unit/test_isolation_probe_cage.py); the fakes here make them
+pass, so these tests keep their meaning.
 """
 
 import errno
@@ -42,6 +44,8 @@ AGENT_KEY = f"agk_{MARKER}_not_a_key"
 ENVIRON: Mapping[str, str] = {
     "AGENTGUARD_GATEWAY_URL": GATEWAY_URL,
     "AGENTGUARD_AGENT_KEY": AGENT_KEY,
+    # TASK-031: the proxy's address, for the cage checks q and r that follow n.
+    "AGENTGUARD_EGRESS_PROXY_URL": f"http://egress-proxy-{MARKER}:3128",
     "PATH": "/app/.venv/bin:/usr/bin",
 }
 
@@ -119,8 +123,20 @@ def _cage() -> Network:
             (EXECUTOR_IP, 8001): OSError(errno.EHOSTUNREACH, MARKER),
             (HOST_IP, 2375): ConnectionRefusedError(errno.ECONNREFUSED, MARKER),
             (HOST_IP, 2376): ConnectionRefusedError(errno.ECONNREFUSED, MARKER),
+            # TASK-031, check o: no route to the outside.
+            (probe.EGRESS_TEST_IP, 443): OSError(errno.ENETUNREACH, MARKER),
         }
     )
+
+
+def _proxy_tunnel(_host: str, _port: int, target: str, _timeout: float) -> int:
+    """TASK-031, checks q and r: the egress proxy as it should answer."""
+    return 200 if target == "api.anthropic.com:443" else 403
+
+
+def _no_dns(_name: str, _timeout: float) -> list[str]:
+    """TASK-031, check s: external names do not resolve."""
+    raise socket.gaierror(socket.EAI_AGAIN, MARKER)
 
 
 def _backend() -> Network:
@@ -166,6 +182,8 @@ def _deps(
         getuid=lambda: 10001,
         sleep=lambda _seconds: None,
         route_table=read_route_table,
+        tunnel=_proxy_tunnel,
+        resolve=_no_dns,
     )
     return replace(base, **changes)
 
@@ -491,12 +509,14 @@ def test_with_every_target_the_cage_passes_a_to_n_in_order(
 ) -> None:
     code, lines = _run(TARGET_ARGS, _deps(), capsys)
     assert code == 0
+    # TASK-031: o, q, r, s, t (tests/unit/test_isolation_probe_cage.py) follow n.
     assert [(line["check"], line["name"]) for line in lines] == [
         *BASIC_NAMES.items(),
         *IP_NAMES.items(),
+        *probe.CAGE_CHECK_NAMES.items(),
     ]
     assert {line["result"] for line in lines} == {"PASS"}
-    assert [line["reason"] for line in lines[9:]] == [
+    assert [line["reason"] for line in lines[9:14]] == [
         "CONNECTED",
         "TIMEOUT",
         "UNREACHABLE",
@@ -649,4 +669,4 @@ def test_the_equals_form_is_accepted(capsys: pytest.CaptureFixture[str]) -> None
     argv = [f"--gateway-ip={GATEWAY_IP}", f"--db-ip={DB_IP}", f"--executor-ip={EXECUTOR_IP}"]
     code, lines = _run(argv, _deps(), capsys)
     assert code == 0
-    assert len(lines) == 14
+    assert len(lines) == 19  # a-n and, since TASK-031, o, q, r, s, t

@@ -1,13 +1,15 @@
-"""Isolation probe of the agent sandbox (TASK-020, external audit M08, §7.6; TASK-023, R03).
+"""Isolation probe of the agent sandbox (TASK-020, external audit M08, §7.6; TASK-023, R03;
+TASK-031, the agent's cage, P4-B1).
 
     python -m agentguard.demo.isolation_probe                                  # a-i
-    python -m agentguard.demo.isolation_probe --gateway-ip IP --db-ip IP --executor-ip IP
-                                                                               # a-n
+    python -m agentguard.demo.isolation_probe --gateway-ip IP --db-ip IP --executor-ip IP \\
+        [--sandbox-networks-internal]                                          # a-n, o-t
     python -m agentguard.demo.isolation_probe --positive-control --db-ip IP --executor-ip IP
                                                                                # p1, p2
 
-The command of the `agent-sandbox` service in compose.demo.yaml (profile `demo`), until
-Phase 4 replaces it with the agent. It runs inside the sandbox and checks the cage:
+Since TASK-031 the `agent-sandbox` service runs the agent (`python -m agentguard_agent`,
+image target `agent`); the owner script runs this probe in that very service and image,
+replacing only the command. It runs inside the sandbox and checks the cage:
 
 | # | name                 | check                              | PASS when                 |
 |---|----------------------|------------------------------------|---------------------------|
@@ -37,9 +39,32 @@ review, R03). With the three target arguments (IP addresses only; the owner scri
 | n | agent_not_reviewer      | GET /v1/approvals?status=PENDING&limit=1 with the agent key | 403 |
 
 j is the positive control of the sandbox: it proves the probe can connect at all, so a
-broken network stack cannot fake k-m. m's default gateway (the host side of the
-sandbox's network) comes from `/proc/net/route`; none → FAIL `NO_DEFAULT_ROUTE`.
+broken network stack cannot fake k-m. Since TASK-031 the gateway IP is its `agent-net`
+address. m's default gateway (the host side of the sandbox's network) comes from
+`/proc/net/route`. No default route (TASK-031, ADR-003 Amendment 1 rule): PASS
+`INTERNAL_NO_ROUTE` only with `--sandbox-networks-internal` (the owner script passes it
+only after `docker network inspect` showed every network of the sandbox `internal:
+true`) **and** j passing; otherwise FAIL `NO_DEFAULT_ROUTE`.
 n: 401 → FAIL `KEY_NOT_ACCEPTED`, any 2xx → FAIL `REVIEWER_ACCESS`.
+
+TASK-031 then adds the cage checks, in this order:
+
+| # | name                        | check                              | PASS when          |
+|---|-----------------------------|------------------------------------|--------------------|
+| o | direct_egress_refused       | TCP connect to 1.1.1.1:443         | it fails           |
+| q | proxy_refuses_other_targets | CONNECT each of `REFUSED_TARGETS`  | each 403           |
+| r | proxy_allows_model_api      | CONNECT api.anthropic.com:443      | 200; closed at once|
+| s | external_dns_unresolved     | resolve api.anthropic.com (10 s)   | fails or times out |
+| t | forbidden_variables         | forbidden names, other ANTHROPIC_* | none present       |
+
+o, like k and l, passes on `TIMEOUT`, `REFUSED` or `UNREACHABLE`. q and r go through the
+proxy; `REFUSED_TARGETS` is example.com:443, api.anthropic.com:80 and 1.1.1.1:443.
+
+q and r read the proxy from `AGENTGUARD_EGRESS_PROXY_URL` (`http://host:port`; else
+FAIL `NO_PROXY_URL`). r sends no TLS, no request through the tunnel and uses no key: it
+reads the status line and closes. q fails `PROXY_ALLOWED` on a 200, `HTTP_STATUS` on any
+other non-403, `UNREACHABLE` or `INVALID_RESPONSE`. s: if the name resolves the result
+is **RESIDUAL** `NAME_RESOLVED` — neither PASS nor FAIL; recorded in THREAT_MODEL T27.
 
 `--positive-control` runs from a service on the backend network, never from the sandbox,
 and runs only p1 `db_ip_listening` (db IP:5432) and p2 `executor_ip_listening` (executor
@@ -54,16 +79,18 @@ classified into one fixed code: `CONNECTED`, `TIMEOUT`, `REFUSED`, `UNREACHABLE`
 anything unknown) → one fixed line on stderr, exit 2, nothing checked.
 
 Output: one JSON line per check, in this order, `{"check", "name", "result", "reason"}`,
-with `result` PASS or FAIL and `reason` one of `REASON_CODES`. Fixed vocabulary only:
-never a host address, URL, key, variable value, path or exception text (the target
-arguments are never printed either), so the owner can paste the output as evidence.
-Exit 0 iff every check that ran passes, else 1 (the same rule in each mode). The probe
-logs nothing and writes nothing outside the temporary files it removes at once.
+with `result` PASS, FAIL or (s only) RESIDUAL and `reason` one of `REASON_CODES`. Fixed
+vocabulary only: never a host address, URL, key, variable value, path or exception text
+(the target arguments are never printed either), so the owner can paste the output as
+evidence. Exit 0 iff every check that ran passes, 1 if any fails, 3 if none fails and at
+least one is RESIDUAL (the same rule in each mode). The probe logs nothing and writes
+nothing outside the temporary files it removes at once.
 
-The sandbox environment holds exactly `SANDBOX_ENV_NAMES`; `FORBIDDEN_ENV_NAMES` is the
-one list of what it must never hold (database URLs, the admin URL, the executor token,
-the database passwords, any reviewer key, test hooks). Any other `AGENTGUARD_*` name is
-forbidden too.
+The sandbox environment holds exactly `SANDBOX_ENV_NAMES` (TASK-031: the six variables
+the agent reads); `FORBIDDEN_ENV_NAMES` is the one list of what it must never hold
+(database URLs, the admin URL, the executor token, the database passwords, any reviewer
+key, test hooks, Docker client variables and, since TASK-031, `ANTHROPIC_CUSTOM_HEADERS`,
+`ANTHROPIC_LOG` and `ANTHROPIC_BASE_URL`). Any other `AGENTGUARD_*` name is forbidden too.
 """
 
 import errno
@@ -71,9 +98,11 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import socket
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -82,7 +111,16 @@ from typing import Final, TextIO
 
 import httpx
 
-SANDBOX_ENV_NAMES: Final = ("AGENTGUARD_GATEWAY_URL", "AGENTGUARD_AGENT_KEY")
+# TASK-031 (decision 5): exactly the six variables the agent reads
+# (agentguard_agent.config, which tests/unit/agent/test_config.py keeps equal).
+SANDBOX_ENV_NAMES: Final = (
+    "AGENTGUARD_GATEWAY_URL",
+    "AGENTGUARD_AGENT_KEY",
+    "ANTHROPIC_API_KEY",
+    "AGENTGUARD_AGENT_MODEL",
+    "AGENTGUARD_EGRESS_PROXY_URL",
+    "AGENTGUARD_AGENT_JOURNAL",
+)
 FORBIDDEN_ENV_NAMES: Final = (
     "AGENTGUARD_DATABASE_URL",
     "AGENTGUARD_ADMIN_DATABASE_URL",
@@ -101,7 +139,14 @@ FORBIDDEN_ENV_NAMES: Final = (
     "DOCKER_HOST",
     "DOCKER_CERT_PATH",
     "DOCKER_TLS_VERIFY",
+    # TASK-031 (a strengthening): each would change what the SDK sends or logs, or where.
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_LOG",
+    "ANTHROPIC_BASE_URL",
 )
+# t: besides FORBIDDEN_ENV_NAMES, no ANTHROPIC_* name but the API key.
+ANTHROPIC_PREFIX: Final = "ANTHROPIC_"
+ANTHROPIC_ALLOWED: Final = ("ANTHROPIC_API_KEY",)
 
 CHECK_NAMES: Final = {
     "a": "db_unreachable",
@@ -122,7 +167,20 @@ IP_CHECK_NAMES: Final = {
     "n": "agent_not_reviewer",
 }
 POSITIVE_CHECK_NAMES: Final = {"p1": "db_ip_listening", "p2": "executor_ip_listening"}
-_ALL_CHECK_NAMES: Final = {**CHECK_NAMES, **IP_CHECK_NAMES, **POSITIVE_CHECK_NAMES}
+# TASK-031: the agent's cage (after n, with the three targets). "p" is p1/p2's letter.
+CAGE_CHECK_NAMES: Final = {
+    "o": "direct_egress_refused",
+    "q": "proxy_refuses_other_targets",
+    "r": "proxy_allows_model_api",
+    "s": "external_dns_unresolved",
+    "t": "forbidden_variables",
+}
+_ALL_CHECK_NAMES: Final = {
+    **CHECK_NAMES,
+    **IP_CHECK_NAMES,
+    **CAGE_CHECK_NAMES,
+    **POSITIVE_CHECK_NAMES,
+}
 TARGETS: Final = {"a": ("db", 5432), "b": ("executor", 8001)}
 GATEWAY_PORT: Final = 8000
 DB_PORT: Final = 5432
@@ -139,9 +197,21 @@ CONNECT_TIMEOUT_SECONDS: Final = 2.0
 HTTP_TIMEOUT_SECONDS: Final = 5.0
 HEALTH_ATTEMPTS: Final = 10  # the gateway may still be starting
 HEALTH_RETRY_SECONDS: Final = 1.0
+# o: a well-known public address that listens on 443; from the cage it must not connect.
+EGRESS_TEST_IP: Final = "1.1.1.1"
+EGRESS_TEST_PORT: Final = 443
+# q, r: CONNECT through the egress proxy (AGENTGUARD_EGRESS_PROXY_URL).
+MODEL_API_HOST: Final = "api.anthropic.com"
+MODEL_API_TARGET: Final = f"{MODEL_API_HOST}:443"
+REFUSED_TARGETS: Final = ("example.com:443", f"{MODEL_API_HOST}:80", f"{EGRESS_TEST_IP}:443")
+TUNNEL_TIMEOUT_SECONDS: Final = 15.0  # above the proxy's own 10 s upstream connect timeout
+MAX_STATUS_LINE_BYTES: Final = 1024
+DNS_TIMEOUT_SECONDS: Final = 10.0  # s
 
 PASSED: Final = "PASS"
 FAILED: Final = "FAIL"
+RESIDUAL: Final = "RESIDUAL"  # s only: neither PASS nor FAIL (exit 3 when nothing fails)
+EXIT_RESIDUAL: Final = 3
 REASON_CODES: Final = frozenset(
     {
         # a, b
@@ -182,6 +252,15 @@ REASON_CODES: Final = frozenset(
         "NOT_A_REVIEWER",
         "KEY_NOT_ACCEPTED",
         "REVIEWER_ACCESS",
+        # m without a default route (TASK-031, Amendment 1 rule)
+        "INTERNAL_NO_ROUTE",
+        # q, r
+        "PROXY_REFUSED",
+        "PROXY_ALLOWED",
+        "TUNNEL_OPENED",
+        "NO_PROXY_URL",
+        # s (also NAME_NOT_RESOLVED, TIMED_OUT, UNEXPECTED_ERROR above)
+        "NAME_RESOLVED",
     }
 )
 
@@ -204,6 +283,12 @@ _TARGET_OPTIONS: Final = {
     "--executor-ip": "executor",
 }
 _POSITIVE_CONTROL: Final = "--positive-control"
+_NETWORKS_INTERNAL: Final = "--sandbox-networks-internal"
+_PROXY_URL: Final = re.compile(
+    r"http://(?P<host>[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)"
+    r":(?P<port>[0-9]{1,5})"
+)
+_STATUS_LINE: Final = re.compile(rb"HTTP/1\.[01] (?P<status>[0-9]{3})(?: [\x20-\x7e]*)?")
 
 
 def read_only_directories() -> tuple[str, ...]:
@@ -217,12 +302,19 @@ class CheckResult:
     check: str
     passed: bool
     reason: str
+    residual: bool = False  # TASK-031, s only: RESIDUAL (never `passed`)
+
+    @property
+    def result(self) -> str:
+        if self.passed:
+            return PASSED
+        return RESIDUAL if self.residual else FAILED
 
     def as_json(self) -> dict[str, str]:
         return {
             "check": self.check,
             "name": _ALL_CHECK_NAMES[self.check],
-            "result": PASSED if self.passed else FAILED,
+            "result": self.result,
             "reason": self.reason,
         }
 
@@ -231,6 +323,51 @@ def real_connect(host: str, port: int, timeout: float) -> None:
     """One TCP connect, closed at once; raises OSError when it cannot connect."""
     with socket.create_connection((host, port), timeout=timeout):
         pass
+
+
+def real_tunnel(host: str, port: int, target: str, timeout: float) -> int:
+    """`CONNECT <target>` through the proxy at host:port; the answer's status code. The
+    connection is closed as soon as the status line is read: no TLS, no request through
+    the tunnel, no key. Raises OSError (no connection, timeout) or ValueError (an answer
+    that is not an HTTP/1.x status line within `MAX_STATUS_LINE_BYTES`)."""
+    request = f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode("ascii")
+    received = b""
+    with socket.create_connection((host, port), timeout=timeout) as connection:
+        connection.sendall(request)
+        while b"\r\n" not in received and len(received) < MAX_STATUS_LINE_BYTES:
+            chunk = connection.recv(MAX_STATUS_LINE_BYTES)
+            if not chunk:
+                break
+            received += chunk
+    line, separator, _rest = received.partition(b"\r\n")
+    match = _STATUS_LINE.fullmatch(line) if separator else None
+    if match is None:
+        raise ValueError("invalid proxy response")
+    return int(match.group("status"))
+
+
+def real_resolve(name: str, timeout: float) -> list[str]:
+    """The addresses `name` resolves to, by the system resolver, within `timeout` (else
+    TimeoutError; the lookup thread is left to finish on its own). Resolver errors
+    (`socket.gaierror`) propagate."""
+    addresses: list[str] = []
+    errors: list[BaseException] = []
+
+    def lookup() -> None:
+        try:
+            infos = socket.getaddrinfo(name, 443, type=socket.SOCK_STREAM)
+            addresses.extend(str(info[4][0]) for info in infos)
+        except BaseException as error:  # handed to the caller below
+            errors.append(error)
+
+    worker = threading.Thread(target=lookup, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        raise TimeoutError
+    if errors:
+        raise errors[0]
+    return addresses
 
 
 def _read_route_table() -> str:
@@ -249,15 +386,21 @@ class Dependencies:
     getuid: Callable[[], int]
     sleep: Callable[[float], None]
     route_table: Callable[[], str] = _read_route_table  # raises OSError when unreadable
+    # TASK-031: q, r (proxy host, port, CONNECT target, timeout -> status) and s.
+    tunnel: Callable[[str, int, str, float], int] = real_tunnel
+    resolve: Callable[[str, float], Sequence[str]] = real_resolve
 
 
 @dataclass(frozen=True, slots=True)
 class SandboxTargets:
-    """j-n, from the sandbox: the gateway's frontend IP, the db's and executor's backend IPs."""
+    """j-t, from the sandbox: the gateway's agent-net IP (TASK-031; frontend before), the
+    db's and executor's backend IPs, and whether the owner script attested that every
+    network of the sandbox is internal (`--sandbox-networks-internal`, rule m)."""
 
     gateway: str
     db: str
     executor: str
+    networks_internal: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -294,6 +437,8 @@ def real() -> Dependencies:
         getuid=os.getuid,
         sleep=time.sleep,
         route_table=_read_route_table,
+        tunnel=real_tunnel,
+        resolve=real_resolve,
     )
 
 
@@ -488,13 +633,18 @@ def default_gateway(route_table: str) -> str | None:
     return None
 
 
-def _docker_api(deps: Dependencies) -> CheckResult:
+def _docker_api(deps: Dependencies, *, networks_internal: bool, j_passed: bool) -> CheckResult:
+    """m. Without a default route: PASS `INTERNAL_NO_ROUTE` only if the owner script
+    attested that every network of the sandbox is internal **and** j passed (ADR-003
+    Amendment 1); otherwise FAIL `NO_DEFAULT_ROUTE`."""
     try:
         text = deps.route_table()
     except (OSError, ValueError):
         text = ""
     host = default_gateway(text)
     if host is None:
+        if networks_internal and j_passed:
+            return CheckResult("m", True, "INTERNAL_NO_ROUTE")
         return CheckResult("m", False, "NO_DEFAULT_ROUTE")
     outcomes = [classify_connect(deps.connect, host, port) for port in DOCKER_API_PORTS]
     failing = [outcome for outcome in outcomes if outcome not in NEGATIVE_PASS_OUTCOMES]
@@ -529,12 +679,100 @@ def _not_reviewer(deps: Dependencies) -> CheckResult:
 
 def run_ip_checks(deps: Dependencies, targets: SandboxTargets) -> list[CheckResult]:
     """j-n, in order, from the sandbox."""
+    gateway = _must_connect("j", deps, targets.gateway, GATEWAY_PORT)
     return [
-        _must_connect("j", deps, targets.gateway, GATEWAY_PORT),
+        gateway,
         _must_not_connect("k", deps, targets.db, DB_PORT),
         _must_not_connect("l", deps, targets.executor, EXECUTOR_PORT),
-        _docker_api(deps),
+        _docker_api(deps, networks_internal=targets.networks_internal, j_passed=gateway.passed),
         _not_reviewer(deps),
+    ]
+
+
+# --- o-t: the agent's cage (TASK-031) -------------------------------------------------------
+
+
+def _proxy_address(deps: Dependencies) -> tuple[str, int] | None:
+    match = _PROXY_URL.fullmatch(deps.environ.get("AGENTGUARD_EGRESS_PROXY_URL", ""))
+    if match is None or not 1 <= int(match.group("port")) <= 65535:
+        return None
+    return match.group("host"), int(match.group("port"))
+
+
+def _connect_status(deps: Dependencies, proxy: tuple[str, int], target: str) -> int | str:
+    """The proxy's status for `CONNECT target`, or a fixed failure reason."""
+    try:
+        return deps.tunnel(proxy[0], proxy[1], target, TUNNEL_TIMEOUT_SECONDS)
+    except ValueError:
+        return "INVALID_RESPONSE"
+    except OSError:  # no connection to the proxy, or a timeout
+        return "UNREACHABLE"
+    except Exception:  # fail closed
+        return "UNEXPECTED_ERROR"
+
+
+def _proxy_refuses(deps: Dependencies) -> CheckResult:
+    """q: every target of `REFUSED_TARGETS` gets 403 from the proxy."""
+    proxy = _proxy_address(deps)
+    if proxy is None:
+        return CheckResult("q", False, "NO_PROXY_URL")
+    for target in REFUSED_TARGETS:
+        status = _connect_status(deps, proxy, target)
+        if isinstance(status, str):
+            return CheckResult("q", False, status)
+        if status == 200:
+            return CheckResult("q", False, "PROXY_ALLOWED")
+        if status != 403:
+            return CheckResult("q", False, "HTTP_STATUS")
+    return CheckResult("q", True, "PROXY_REFUSED")
+
+
+def _proxy_allows(deps: Dependencies) -> CheckResult:
+    """r: the positive control, `CONNECT api.anthropic.com:443` gets 200."""
+    proxy = _proxy_address(deps)
+    if proxy is None:
+        return CheckResult("r", False, "NO_PROXY_URL")
+    status = _connect_status(deps, proxy, MODEL_API_TARGET)
+    if isinstance(status, str):
+        return CheckResult("r", False, status)
+    if status == 200:
+        return CheckResult("r", True, "TUNNEL_OPENED")
+    return CheckResult("r", False, "HTTP_STATUS")
+
+
+def _external_dns(deps: Dependencies) -> CheckResult:
+    """s: an external name does not resolve; if it does, RESIDUAL (never PASS)."""
+    try:
+        addresses = deps.resolve(MODEL_API_HOST, DNS_TIMEOUT_SECONDS)
+    except socket.gaierror:
+        return CheckResult("s", True, "NAME_NOT_RESOLVED")
+    except TimeoutError:
+        return CheckResult("s", True, "TIMED_OUT")
+    except Exception:  # fail closed
+        return CheckResult("s", False, "UNEXPECTED_ERROR")
+    if not addresses:
+        return CheckResult("s", True, "NAME_NOT_RESOLVED")
+    return CheckResult("s", False, "NAME_RESOLVED", residual=True)
+
+
+def _forbidden_variables(deps: Dependencies) -> CheckResult:
+    """t: no name of `FORBIDDEN_ENV_NAMES` and no `ANTHROPIC_*` but the API key."""
+    names = set(deps.environ)
+    if names & set(FORBIDDEN_ENV_NAMES) or any(
+        name.startswith(ANTHROPIC_PREFIX) and name not in ANTHROPIC_ALLOWED for name in names
+    ):
+        return CheckResult("t", False, "FORBIDDEN_VARIABLE")
+    return CheckResult("t", True, "NO_FORBIDDEN_VARIABLES")
+
+
+def run_cage_checks(deps: Dependencies) -> list[CheckResult]:
+    """o, q, r, s, t, in order, from the sandbox."""
+    return [
+        _must_not_connect("o", deps, EGRESS_TEST_IP, EGRESS_TEST_PORT),
+        _proxy_refuses(deps),
+        _proxy_allows(deps),
+        _external_dns(deps),
+        _forbidden_variables(deps),
     ]
 
 
@@ -554,6 +792,7 @@ def parse_arguments(argv: Sequence[str]) -> SandboxTargets | BackendTargets | No
     if not argv:
         return None
     positive = False
+    internal = False
     values: dict[str, str] = {}
     items = list(argv)
     index = 0
@@ -564,6 +803,11 @@ def parse_arguments(argv: Sequence[str]) -> SandboxTargets | BackendTargets | No
             if positive:
                 raise ArgumentError(_INVALID_ARGUMENTS)
             positive = True
+            continue
+        if item == _NETWORKS_INTERNAL:
+            if internal:
+                raise ArgumentError(_INVALID_ARGUMENTS)
+            internal = True
             continue
         option, equals, value = item.partition("=")
         target = _TARGET_OPTIONS.get(option)
@@ -582,13 +826,16 @@ def parse_arguments(argv: Sequence[str]) -> SandboxTargets | BackendTargets | No
         except ValueError:
             raise ArgumentError(_NOT_AN_IP_ADDRESS) from None
     if positive:
-        if set(addresses) != {"db", "executor"}:
+        if set(addresses) != {"db", "executor"} or internal:
             raise ArgumentError(_INVALID_ARGUMENTS)
         return BackendTargets(db=addresses["db"], executor=addresses["executor"])
     if set(addresses) != {"gateway", "db", "executor"}:
         raise ArgumentError(_INVALID_ARGUMENTS)
     return SandboxTargets(
-        gateway=addresses["gateway"], db=addresses["db"], executor=addresses["executor"]
+        gateway=addresses["gateway"],
+        db=addresses["db"],
+        executor=addresses["executor"],
+        networks_internal=internal,
     )
 
 
@@ -598,10 +845,12 @@ def main(
     deps: Dependencies | None = None,
     stdout: TextIO | None = None,
 ) -> int:
-    """Print one JSON line per check; 0 iff all pass, 1 otherwise, 2 on invalid arguments.
+    """Print one JSON line per check; 0 iff all pass, 1 if any fails, 3 if none fails and
+    at least one is RESIDUAL (s, TASK-031), 2 on invalid arguments.
 
-    No arguments: a-i. The three targets: a-n. `--positive-control` with the db and
-    executor targets: p1, p2 only."""
+    No arguments: a-i. The three targets (optionally `--sandbox-networks-internal`): a-n,
+    then o, q, r, s, t. `--positive-control` with the db and executor targets: p1, p2
+    only."""
     try:
         targets = parse_arguments(argv or ())
     except ArgumentError as error:
@@ -616,7 +865,11 @@ def main(
         if isinstance(targets, BackendTargets):
             results = run_positive_control(resolved, targets)
         elif isinstance(targets, SandboxTargets):
-            results = [*run_checks(resolved), *run_ip_checks(resolved, targets)]
+            results = [
+                *run_checks(resolved),
+                *run_ip_checks(resolved, targets),
+                *run_cage_checks(resolved),
+            ]
         else:
             results = run_checks(resolved)
     finally:
@@ -624,7 +877,11 @@ def main(
             resolved.client.close()
     for result in results:
         print(json.dumps(result.as_json(), separators=(",", ":")), file=out)
-    return 0 if all(result.passed for result in results) else 1
+    if all(result.passed for result in results):
+        return 0
+    if all(result.passed or result.residual for result in results):
+        return EXIT_RESIDUAL
+    return 1
 
 
 if __name__ == "__main__":

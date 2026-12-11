@@ -1,6 +1,7 @@
 # Logging and error bodies
 
-Updated: 2026-12-09 (TASK-018, external audit finding **M02**, gate C5).
+Updated: 2026-12-11 (TASK-018, external audit finding **M02**, gate C5; TASK-031, the
+demo's egress proxy).
 
 Both services (gateway and executor) log through one configuration and answer every
 error with a fixed `application/problem+json` body. This page says what is logged, what
@@ -30,6 +31,18 @@ never their values and never a traceback.
 | `uvicorn.access` | sink | NullHandler, no propagation; Uvicorn's access log is off anyway |
 | `httpx`, `httpcore`, `sqlalchemy` | WARNING | they would print URLs (with query) or SQL at INFO |
 | `httpx2`, `httpcore2` | WARNING | TASK-030: the demo agent's SDK installs them in dev (never in the runtime image) and Starlette's TestClient then uses `httpx2`, which logs URLs at INFO |
+
+### The demo's egress proxy (TASK-031)
+
+`python -m agentguard.demo.egress_proxy` (demo profile only, `docs/DEMO.md`) uses the same
+`logging_config()`, on the logger `agentguard.demo.egress_proxy`. It logs fixed lines
+only: `egress code=<CODE> status=<n>` (`<CODE>` one of `ALLOWED`, `BAD_REQUEST`,
+`METHOD`, `TARGET_REFUSED`, `UPSTREAM_FAILED`, `BUSY`, `IDLE_CLOSED`, `CLOSED`), one per
+decision and one at a tunnel's end; `egress proxy listening` / `egress proxy stopped`;
+and `egress error exc_type=<TypeName>` for an unexpected exception. Never a host, port,
+header or byte of a request (TLS runs end to end, so it never sees the model API key).
+The agent itself (`examples/agent/`, outside the TCB) keeps Python's default logging and
+sets the SDK's and the HTTP libraries' loggers to WARNING.
 
 ## The access line
 

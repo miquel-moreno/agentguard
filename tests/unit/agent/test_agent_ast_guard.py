@@ -15,7 +15,10 @@ It fails on:
 - `sqlite3` anywhere but `journal.py`;
 - `open` with a write mode (or a mode that is not a literal), and the pathlib writing
   methods (`write_text`, `write_bytes`, `touch`, `mkdir`, `rmdir`, `unlink`,
-  `symlink_to`, `hardlink_to`). The journal's SQLite connection is the only writer.
+  `symlink_to`, `hardlink_to`). The journal's SQLite connection is the only writer;
+- (TASK-031) the environment: `os.environ` (and `os.environb`) anywhere but the entry
+  point `__main__.py`, which hands it to `AgentConfig.from_env`; `os.getenv`,
+  `os.getenvb`, `os.putenv` and `os.unsetenv` nowhere.
 
 A positive control feeds each forbidden construct to the checker and expects it caught.
 The tool list the orchestrator passes to the model, and the one the adapter sends, are
@@ -77,6 +80,10 @@ OS_FORBIDDEN = frozenset(
     }
 )
 OS_FORBIDDEN_PREFIXES = ("exec", "spawn", "posix_spawn")
+# TASK-031: the environment is read in the entry point only.
+OS_ENVIRONMENT = frozenset({"environ", "environb"})
+OS_ENVIRONMENT_FORBIDDEN = frozenset({"getenv", "getenvb", "putenv", "unsetenv"})
+ENTRY_POINT = "agentguard_agent/__main__.py"
 FORBIDDEN_CALLS = frozenset({"eval", "exec", "compile", "__import__"})
 PATH_WRITERS = frozenset(
     {"write_text", "write_bytes", "touch", "mkdir", "rmdir", "unlink", "symlink_to", "hardlink_to"}
@@ -99,13 +106,17 @@ def _imported(node: ast.Import | ast.ImportFrom) -> list[str]:
     return names if node.module in ("agentguard", "http", "os") else [node.module, *names]
 
 
-def _os_name_forbidden(name: str) -> bool:
+def _os_name_forbidden(name: str, relative: str) -> bool:
+    if name in OS_ENVIRONMENT_FORBIDDEN:
+        return True
+    if name in OS_ENVIRONMENT:
+        return relative != ENTRY_POINT
     return name in OS_FORBIDDEN or name.startswith(OS_FORBIDDEN_PREFIXES)
 
 
 def _import_violations(name: str, relative: str) -> list[str]:
     found = [f"forbidden module {name}" for m in FORBIDDEN_MODULES if _under(name, m)]
-    if name.startswith("os.") and _os_name_forbidden(name.removeprefix("os.")):
+    if name.startswith("os.") and _os_name_forbidden(name.removeprefix("os."), relative):
         found.append(f"forbidden os name {name}")
     if _under(name, "httpx") or _under(name, "httpcore") or _under(name, "httpcore2"):
         found.append(f"forbidden HTTP library {name}")
@@ -156,7 +167,7 @@ def violations(source: str, relative: str) -> list[str]:
         elif isinstance(node, ast.Attribute):
             target = node.value
             named = target.id if isinstance(target, ast.Name) else None
-            if named in os_aliases and _os_name_forbidden(node.attr):
+            if named in os_aliases and _os_name_forbidden(node.attr, relative):
                 found.append(f"forbidden os name os.{node.attr}")
             if node.attr in PATH_WRITERS:
                 found.append(f"file-writing method {node.attr}")
@@ -179,6 +190,7 @@ def test_the_guard_sees_every_agent_module() -> None:
     names = {p.relative_to(AGENT_ROOT).as_posix() for p in _agent_files()}
     assert {
         "agentguard_agent/__init__.py",
+        ENTRY_POINT,
         ADAPTER,
         "agentguard_agent/config.py",
         "agentguard_agent/fake_model.py",
@@ -252,6 +264,23 @@ _CAUGHT: list[tuple[str, str]] = [
     ("p.touch()", ORCHESTRATOR),
     ("p.mkdir()", JOURNAL),
     ("p.unlink()", ORCHESTRATOR),
+    # TASK-031: the environment is read in the entry point only.
+    ("import os\nos.environ", CONFIG),
+    ("import os\nos.environ.get('ANTHROPIC_API_KEY')", ADAPTER),
+    ("import os\nos.environb", ORCHESTRATOR),
+    ("from os import environ", CONFIG),
+    ("import os as o\no.environ['X']", JOURNAL),
+    ("import os\nos.getenv('X')", ORCHESTRATOR),
+    ("import os\nos.getenv('X')", ENTRY_POINT),  # never, the entry point included
+    ("from os import getenv", ENTRY_POINT),
+    ("import os\nos.putenv('X', 'y')", ENTRY_POINT),
+    ("import os\nos.unsetenv('X')", ENTRY_POINT),
+    ("import subprocess", ENTRY_POINT),
+    ("import os\nos.system('id')", ENTRY_POINT),
+    ("import httpx", ENTRY_POINT),
+    ("import anthropic", ENTRY_POINT),
+    ("import sqlite3", ENTRY_POINT),
+    ("open('f', 'w')", ENTRY_POINT),
 ]
 
 
@@ -276,6 +305,10 @@ _ALLOWED: list[tuple[str, str]] = [
     ("text.replace('a', 'b')", ORCHESTRATOR),
     ("import re\nre.compile('x')", ORCHESTRATOR),
     ("from pathlib import Path\nPath('x').is_absolute()", CONFIG),
+    # TASK-031: the entry point reads the environment and hands it to the configuration.
+    ("import os\nAgentConfig.from_env(os.environ)", ENTRY_POINT),
+    ("from os import environ", ENTRY_POINT),
+    ("import sys\nsys.stdin.readline(10)", ENTRY_POINT),
 ]
 
 

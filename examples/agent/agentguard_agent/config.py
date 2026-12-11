@@ -11,15 +11,22 @@
 | `AGENTGUARD_EGRESS_PROXY_URL` | no, none | `http://host:port` only: no credentials, path, query |
 | `AGENTGUARD_AGENT_JOURNAL` | no, `/var/lib/agent/agent-journal.sqlite3` | an absolute file path |
 
-The first two are the names the demo sandbox already uses
-(`agentguard.demo.isolation_probe.SANDBOX_ENV_NAMES`). A missing or invalid value raises
-`ConfigError` with a fixed message naming the variable, never its value. An empty value
-is invalid (an optional variable is either absent or valid).
+These six are exactly the demo sandbox's environment
+(`agentguard.demo.isolation_probe.SANDBOX_ENV_NAMES`, TASK-031). A missing or invalid
+value raises `ConfigError` with a fixed message naming the variable, never its value. An
+empty value is invalid (an optional variable is either absent or valid).
+
+Three more names are only checked for **presence**, first (TASK-031, decision 2: fail
+closed): `ANTHROPIC_CUSTOM_HEADERS`, `ANTHROPIC_LOG` and `ANTHROPIC_BASE_URL`
+(`ABSENT_VARIABLES`). The adapter never reads the environment, but the SDK would; if
+one is present, even empty, `from_env` raises `ConfigError` (`configuration error:
+<NAME> must not be set`). Their values are never read.
 
 `build_orchestrator(config)` quiets the SDK's and the HTTP libraries' loggers
 (`quiet_sdk_loggers`: WARNING; `ANTHROPIC_LOG` is never set) and wires `AnthropicModel`,
 `IntentClient`, `OrderReader` and `Journal` into an `Orchestrator`. It opens the journal
-(the exclusive lock). There is no interactive entry point yet (TASK-031).
+(the exclusive lock). The interactive entry point is `agentguard_agent.__main__`
+(TASK-031).
 """
 
 import logging
@@ -44,6 +51,10 @@ MODEL: Final = "AGENTGUARD_AGENT_MODEL"
 EGRESS_PROXY_URL: Final = "AGENTGUARD_EGRESS_PROXY_URL"
 JOURNAL: Final = "AGENTGUARD_AGENT_JOURNAL"
 
+# Checked for presence only, never read (TASK-031, decision 2): each would change what
+# the SDK sends or logs, or where.
+ABSENT_VARIABLES: Final = ("ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_LOG", "ANTHROPIC_BASE_URL")
+
 DEFAULT_MODEL: Final = "claude-haiku-5-5"
 DEFAULT_JOURNAL: Final = Path("/var/lib/agent/agent-journal.sqlite3")
 
@@ -58,11 +69,19 @@ _MODEL: Final = re.compile(r"[a-z0-9.-]{1,64}")
 
 
 class ConfigError(Exception):
-    """A missing or invalid variable. The message names the variable, never the value."""
+    """A missing, invalid or forbidden variable. The message names the variable, never
+    the value."""
 
-    def __init__(self, variable: str) -> None:
-        super().__init__(f"configuration error: {variable} is missing or invalid")
+    def __init__(self, variable: str, problem: str = "is missing or invalid") -> None:
+        super().__init__(f"configuration error: {variable} {problem}")
         self.variable = variable
+
+
+def _absent(environ: Mapping[str, str]) -> None:
+    """Fail closed if an SDK variable is present, even empty (membership only)."""
+    for name in ABSENT_VARIABLES:
+        if name in environ:
+            raise ConfigError(name, "must not be set")
 
 
 def _port_ok(match: re.Match[str] | None) -> bool:
@@ -132,6 +151,7 @@ class AgentConfig:
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str]) -> "AgentConfig":
+        _absent(environ)
         return cls(
             gateway_url=_gateway_url(environ),
             agent_key=_credential(environ, AGENT_KEY),
@@ -155,13 +175,19 @@ def build_orchestrator(
     """The orchestrator wired from `config`. `http_client` replaces the adapter's own
     explicitly built client (offline tests only)."""
     quiet_sdk_loggers()
-    model = AnthropicModel(
-        config.anthropic_api_key,
-        config.model,
-        proxy_url=config.egress_proxy_url,
-        http_client=http_client,
-    )
-    intents = IntentClient(config.gateway_url, config.agent_key)
-    reader = OrderReader(config.gateway_url, config.agent_key)
+    # The journal first (TASK-031): if it is locked or cannot be opened, nothing else
+    # has been built.
     journal = Journal(config.journal_path)
+    try:
+        model = AnthropicModel(
+            config.anthropic_api_key,
+            config.model,
+            proxy_url=config.egress_proxy_url,
+            http_client=http_client,
+        )
+        intents = IntentClient(config.gateway_url, config.agent_key)
+        reader = OrderReader(config.gateway_url, config.agent_key)
+    except BaseException:
+        journal.close()
+        raise
     return Orchestrator(model, intents, reader, journal)

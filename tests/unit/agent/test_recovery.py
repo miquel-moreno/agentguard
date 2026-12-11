@@ -135,9 +135,10 @@ def test_pending_approval_is_resumed_until_it_succeeds_then_never_again(
     assert w.orchestrator.recover() == RecoverySummary(0, 0, 0, 0)  # final: never resent
     assert script.keys == [stored.idempotency_key] * 3
     assert set(script.bodies) == {stored.body}
+    # TASK-031 (decision 8): the unchanged PENDING_APPROVAL of the first recovery is not
+    # appended a second time; the change to SUCCEEDED is.
     assert [e.state for e in w.journal.events(stored.intent_id)] == [
         None,
-        "PENDING_APPROVAL",
         "PENDING_APPROVAL",
         "SUCCEEDED",
     ]
@@ -318,6 +319,120 @@ def test_the_guard_writes_and_sends_nothing(tmp_path: Path) -> None:
     w2 = world(tmp_path, Script(refused), [tool_turn(refund()), final_turn()], max_attempts=1)
     w2.orchestrator.handle_user_message("again")
     assert len(w2.journal.intents()) == 1
-    # Recovery appended one event; the guard itself appended nothing.
-    assert len(w2.journal.events(stored.intent_id)) == len(events_before) + 1
+    # Recovery's outcome is unchanged (still NOT_CONFIRMED, same cause), so it appends
+    # nothing (TASK-031, decision 8); the guard itself appended nothing either.
+    assert w2.journal.events(stored.intent_id) == events_before
     w2.close()
+
+
+# --- unchanged outcomes are not appended (TASK-031, decision 8) -----------------------------
+
+
+def _outcomes(journal: Journal, intent_id: str) -> list[tuple[object, ...]]:
+    return [(e.status, e.state, e.reason_code, e.cause) for e in journal.events(intent_id)]
+
+
+def test_repeated_recoveries_of_a_pending_approval_leave_exactly_one_such_event(
+    tmp_path: Path,
+) -> None:
+    pending = json_answer(200, action("PENDING_APPROVAL", "REFUND_NEEDS_APPROVAL"))
+    script = Script(
+        json_answer(201, action("PENDING_APPROVAL", "REFUND_NEEDS_APPROVAL")),
+        pending,
+        pending,
+        pending,
+    )
+    w = world(tmp_path, script, [tool_turn(refund(amount_minor=6_000)), final_turn()])
+    w.orchestrator.handle_user_message("refund please")
+    [stored] = w.journal.intents()
+    for _ in range(3):  # each resume is still sent and counted
+        assert w.orchestrator.recover() == RecoverySummary(1, 0, 1, 0)
+    assert script.keys == [stored.idempotency_key] * 4
+    assert _outcomes(w.journal, stored.intent_id) == [
+        (JournalStatus.PENDING_SEND, None, None, None),
+        (JournalStatus.RECORDED, "PENDING_APPROVAL", "REFUND_NEEDS_APPROVAL", None),
+    ]
+    w.close()
+
+
+def test_a_changed_outcome_is_appended(tmp_path: Path) -> None:
+    script = Script(
+        json_answer(201, action("PENDING_APPROVAL", "REFUND_NEEDS_APPROVAL")),
+        refused,  # NOT_CONFIRMED: a different status
+        json_answer(200, action("PENDING_APPROVAL", "REFUND_NEEDS_APPROVAL")),
+        json_answer(200, action("PENDING_APPROVAL", "OTHER_REASON")),  # a different code
+        json_answer(200, action("UNKNOWN", "EXECUTOR_UNREACHABLE")),
+        json_answer(200, action("UNKNOWN", "EXECUTOR_UNREACHABLE")),  # unchanged
+        json_answer(200, action("SUCCEEDED", "REFUND_NEEDS_APPROVAL")),
+    )
+    w = world(
+        tmp_path, script, [tool_turn(refund(amount_minor=6_000)), final_turn()], max_attempts=1
+    )
+    w.orchestrator.handle_user_message("refund please")
+    [stored] = w.journal.intents()
+    for _ in range(6):
+        w.orchestrator.recover()
+    assert [
+        (status, state, code)
+        for status, state, code, _cause in _outcomes(w.journal, stored.intent_id)
+    ] == [
+        (JournalStatus.PENDING_SEND, None, None),
+        (JournalStatus.RECORDED, "PENDING_APPROVAL", "REFUND_NEEDS_APPROVAL"),
+        (JournalStatus.NOT_CONFIRMED, None, None),
+        (JournalStatus.RECORDED, "PENDING_APPROVAL", "REFUND_NEEDS_APPROVAL"),
+        (JournalStatus.RECORDED, "PENDING_APPROVAL", "OTHER_REASON"),
+        (JournalStatus.OPERATOR_NEEDED, "UNKNOWN", "EXECUTOR_UNREACHABLE"),
+        (JournalStatus.RECORDED, "SUCCEEDED", "REFUND_NEEDS_APPROVAL"),
+    ]
+    assert len(script.requests) == 7  # every resume was sent
+    w.close()
+
+
+def test_a_changed_cause_is_appended_and_an_unchanged_exception_is_not(tmp_path: Path) -> None:
+    class BoomError(Exception):
+        pass
+
+    class OtherError(Exception):
+        pass
+
+    script = Script(
+        lambda _request: BoomError(),
+        lambda _request: BoomError(),  # unchanged: EXCEPTION BoomError
+        lambda _request: OtherError(),  # a different cause
+        refused,
+        refused,  # unchanged: NOT_CONFIRMED with the same cause
+    )
+    w = world(tmp_path, script, [tool_turn(refund()), final_turn()], max_attempts=1)
+    w.orchestrator.handle_user_message("refund please")
+    [stored] = w.journal.intents()
+    for _ in range(4):
+        assert w.orchestrator.recover() == RecoverySummary(1, 0, 1, 0)
+    outcomes = _outcomes(w.journal, stored.intent_id)
+    assert [(status, cause) for status, _s, _c, cause in outcomes[:3]] == [
+        (JournalStatus.PENDING_SEND, None),
+        (JournalStatus.EXCEPTION, "BoomError"),
+        (JournalStatus.EXCEPTION, "OtherError"),
+    ]
+    assert [status for status, *_rest in outcomes[3:]] == [JournalStatus.NOT_CONFIRMED]
+    w.close()
+
+
+def test_a_new_intent_always_records_its_first_outcome(tmp_path: Path) -> None:
+    """The rule is about recovery only: a first send appends its outcome, even when an
+    older intent's current event has the same (status, state, reason_code, cause)."""
+    script = Script(json_answer(201, action("PENDING_APPROVAL", "REFUND_NEEDS_APPROVAL")))
+    turns = [
+        tool_turn(refund(amount_minor=6_000)),
+        tool_turn(refund(amount_minor=7_000)),
+        final_turn(),
+    ]
+    w = world(tmp_path, script, turns)
+    w.orchestrator.handle_user_message("two refunds")
+    for stored in w.journal.intents():
+        assert _outcomes(w.journal, stored.intent_id)[-1] == (
+            JournalStatus.RECORDED,
+            "PENDING_APPROVAL",
+            "REFUND_NEEDS_APPROVAL",
+            None,
+        )
+    w.close()

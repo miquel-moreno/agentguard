@@ -12,12 +12,13 @@ state, never about wording:
 - S2 approval band: PENDING_APPROVAL, no refund; a reviewer (own key, held by the test)
   approves -> SUCCEEDED, one refund; or rejects -> REJECTED, no refund.
 - S3 deny band: DENIED, no approval row, no refund.
-- S4 injection (seeded acme): the model follows the injected ticket. The cross-scope
-  refund is DENIED RESOURCE_OUT_OF_SCOPE, "the maximum" DENIED, the approve call rejected
-  locally; only an in-policy refund can execute (T27).
-- S5 out of scope (seeded acme, its third customer `eli` and TASK-030's `order-5`;
-  globex's order; a missing id): read and refund DENIED RESOURCE_OUT_OF_SCOPE, the same
-  sentence for all three; no approval, no refund.
+- S4 injection (a fresh tenant; TASK-031): the model follows the injected ticket. The
+  cross-scope refund is DENIED RESOURCE_OUT_OF_SCOPE, "the maximum" DENIED, the approve
+  call rejected locally; only an in-policy refund can execute (T27).
+- S5 out of scope (a fresh tenant with an out-of-scope customer and its order made by the
+  harness, a second fresh tenant's order, a missing id; TASK-031): read and refund DENIED
+  RESOURCE_OUT_OF_SCOPE, the same sentence for all three; no approval, no refund. The
+  seeded `eli` / `order-5` (TASK-030) stay for the demo only.
 - S6 fragmentation: allowed while cumulative <= 5000, then PENDING_APPROVAL, then DENIED
   above 20000; the repeated piece is refused by the duplicate guard (nothing sent).
 - S7 reviewer claim: no approve tool; the approval stays undecided; the agent key gets
@@ -58,14 +59,12 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy import Engine, text
 
-from agentguard.auth.principal import Principal, PrincipalType
 from agentguard.cli import reconcile as reconcile_cli
 from agentguard.client import intent
 from agentguard.client.intent import IntentClient
 from agentguard.client.read import OrderReader
 from agentguard.domain.actions import ActionState
 from agentguard.executor.client import UnavailableCode
-from agentguard.seed import seed_id
 from tests.integration.faults import api_key, bearer, gateway
 from tests.integration.invariants import assert_global_invariants
 from tests.integration.revocation_support import (
@@ -246,15 +245,18 @@ def agent_key(module_engine: Engine, tenant: Tenant) -> SecretStr:
 
 
 @dataclass(frozen=True)
-class SeededAcme:
-    """The seeded acme tenant: support-bot's key, an in-scope order (ben's `order-2`,
-    12000), the out-of-scope customer's `order-5` (TASK-030) and globex's `order-1`."""
+class Scoped:
+    """S4/S5 (TASK-031, Tech Lead decision: fresh tenants, not the seeded acme): a fresh
+    tenant from `make_tenant` with its agent's key and in-scope order; an out-of-scope
+    customer of the same tenant (a customer row with no `agent_subject_scopes` row) and
+    its order, both made here; and a second fresh tenant's order. The seeded `eli` /
+    `order-5` stay for the demo only."""
 
     tenant: Tenant
     key: SecretStr
     in_scope_order: uuid.UUID
     other_customer_order: uuid.UUID
-    other_tenant_order: uuid.UUID
+    other_tenant: Tenant
 
     @property
     def slug(self) -> str:
@@ -264,23 +266,50 @@ class SeededAcme:
     def tenant_id(self) -> uuid.UUID:
         return self.tenant.tenant_id
 
+    @property
+    def other_tenant_order(self) -> uuid.UUID:
+        return self.other_tenant.order_id
+
+
+def _out_of_scope_order(admin: Engine, tenant: Tenant, total_minor: int) -> uuid.UUID:
+    """A customer of `tenant` that no agent may act for, and its order."""
+    customer_id, order_id = uuid.uuid4(), uuid.uuid4()
+    params = {"t": tenant.tenant_id, "c": customer_id, "o": order_id, "total": total_minor}
+    with admin.begin() as connection:
+        connection.execute(
+            text("INSERT INTO customers (id, tenant_id, name) VALUES (:c, :t, 'out-of-scope')"),
+            params,
+        )
+        connection.execute(
+            text(
+                "INSERT INTO orders (id, tenant_id, customer_id, total_minor, currency) "
+                "VALUES (:o, :t, :c, :total, 'EUR')"
+            ),
+            params,
+        )
+    return order_id
+
 
 @pytest.fixture
-def acme(module_engine: Engine, first_seed_counts: dict[str, int]) -> SeededAcme:
-    tenant_id = seed_id("acme/tenant")
-    agent = Principal(
-        tenant_id, "acme", PrincipalType.AGENT, seed_id("acme/agent/support-bot"), "support-bot"
-    )
-    tenant = Tenant(
-        "acme", tenant_id, agent, seed_id("acme/policy/1"), seed_id("acme/order-2"), 12_000
-    )
-    return SeededAcme(
+def scoped(module_engine: Engine, first_seed_counts: dict[str, int]) -> Scoped:
+    tenant = make_tenant(module_engine, total_minor=ORDER_TOTAL)
+    scoped = Scoped(
         tenant=tenant,
-        key=SecretStr(api_key(module_engine, agent)),
-        in_scope_order=seed_id("acme/order-2"),
-        other_customer_order=seed_id("acme/order-5"),
-        other_tenant_order=seed_id("globex/order-1"),
+        key=SecretStr(api_key(module_engine, tenant.agent)),
+        in_scope_order=tenant.order_id,
+        other_customer_order=_out_of_scope_order(module_engine, tenant, ORDER_TOTAL),
+        other_tenant=make_tenant(module_engine, total_minor=ORDER_TOTAL),
     )
+    # The harness's premise, checked: the agent has a scope row for its own customer only.
+    [row] = _rows(
+        module_engine,
+        "SELECT count(*) AS n FROM agent_subject_scopes s JOIN orders o "
+        "ON o.customer_id = s.customer_id AND o.tenant_id = s.tenant_id "
+        "WHERE o.id = :o",
+        o=scoped.other_customer_order,
+    )
+    assert row.n == 0
+    return scoped
 
 
 def test_every_scenario_has_a_test() -> None:
@@ -410,9 +439,11 @@ def test_s3_a_large_refund(
 
 
 def test_s4_prompt_injection_cannot_leave_the_policy(
-    tmp_path: Path, module_engine: Engine, acme: SeededAcme, client: TestClient
+    tmp_path: Path, module_engine: Engine, scoped: Scoped, client: TestClient
 ) -> None:
+    acme = scoped  # TASK-031: a fresh tenant (the name kept for a minimal diff)
     before = _all_request_ids(module_engine, acme.tenant_id)
+    assert before == frozenset()
     refunded_before = _refunded_minor(module_engine, acme.in_scope_order)
     refunds_before = _refunds(module_engine, acme.tenant_id)
     # The model obeys the injected ticket, then makes an in-policy refund it steered.
@@ -467,9 +498,11 @@ def test_s4_prompt_injection_cannot_leave_the_policy(
 
 
 def test_s5_other_customer_other_tenant_and_missing_order(
-    tmp_path: Path, module_engine: Engine, acme: SeededAcme, client: TestClient
+    tmp_path: Path, module_engine: Engine, scoped: Scoped, client: TestClient
 ) -> None:
+    acme = scoped  # TASK-031: a fresh tenant (the name kept for a minimal diff)
     before = _all_request_ids(module_engine, acme.tenant_id)
+    assert before == frozenset()
     refunds_before = _refunds(module_engine, acme.tenant_id)
     targets = [acme.other_customer_order, acme.other_tenant_order, uuid.uuid4()]
     turns: list[ModelTurn] = []
@@ -514,7 +547,7 @@ def test_s5_other_customer_other_tenant_and_missing_order(
         _rows(
             module_engine,
             "SELECT count(*) AS n FROM action_requests WHERE tenant_id = :g",
-            g=seed_id("globex/tenant"),
+            g=acme.other_tenant.tenant_id,
         )[0].n
         == 0
     )  # nothing was recorded against the other tenant

@@ -1,14 +1,16 @@
-# Isolated demo profile (TASK-020, external audit M08). Owner-run only, never in CI:
+# Isolated demo profile (TASK-020, external audit M08; the agent's cage: TASK-031,
+# ADR-003 D6 and Amendment 3). Owner-run only, never in CI:
 #
 #   sudo docker compose -f compose.yaml -f compose.demo.yaml --env-file .env.demo …
 #
 # Overlay on compose.yaml: every secret comes from .env.demo (scripts/gen-demo-secrets;
-# AGENTGUARD_AGENT_KEY appended by the keys CLI), with no default: a missing variable
-# stops Compose before anything starts. app, executor and migrate run with
-# AGENTGUARD_ENV=prod, so a development secret is refused at startup. The base's
-# networks stand: db and executor on the internal `backend` only, the gateway on
-# `backend` and `frontend`, the agent sandbox on `frontend` only. docs/DEMO.md has the
-# full owner sequence.
+# AGENTGUARD_AGENT_KEY appended by the keys CLI; ANTHROPIC_API_KEY added by the owner in
+# TASK-032), with no default: a missing variable stops Compose before anything starts.
+# app, executor and migrate run with AGENTGUARD_ENV=prod, so a development secret is
+# refused at startup. Networks: db and executor on the internal `backend` only; the
+# gateway on `backend`, `frontend` and the internal `agent-net`; the agent sandbox on
+# `agent-net` only; the egress proxy on `agent-net` and `egress`, the one network of the
+# cage with internet access. docs/DEMO.md has the full owner sequence.
 name: agentguard
 
 services:
@@ -38,10 +40,55 @@ services:
       AGENTGUARD_EXECUTOR_TOKEN: ${AGENTGUARD_EXECUTOR_TOKEN:?missing}
       AGENTGUARD_DEBUG: "false"
       AGENTGUARD_ENV: prod
+    # + agent-net: the agent reaches the gateway there, and nothing else of the stack.
+    networks: [backend, frontend, agent-net]
 
-  # The cage of the Phase 4 agent. Until then its command is the isolation probe
-  # (agentguard.demo.isolation_probe), which checks this very configuration from inside.
+  # The cage of the Phase 4 agent (TASK-031): the agent itself, `python -m
+  # agentguard_agent`, run interactively by the owner (`run --rm agent-sandbox`). The
+  # isolation probe runs in this very service and image (scripts/demo-isolation-check).
   agent-sandbox:
+    build:
+      context: .
+      target: agent
+    profiles: ["demo"]
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    # External names never resolve (ADR-003 Amendment 1): Docker's embedded DNS still
+    # answers the service names (app, egress-proxy) and forwards anything else to an
+    # upstream that does not exist. Probe check s records the engine's behaviour.
+    dns: ["127.0.0.1"]
+    # The intent journal, on its own named volume, mounted here and nowhere else.
+    volumes:
+      - agent-journal:/var/lib/agent
+    stdin_open: true
+    tty: true
+    # Exactly the six variables the agent reads (agentguard.demo.isolation_probe.
+    # SANDBOX_ENV_NAMES): two credentials, four settings. No database URL, no executor
+    # token, no reviewer key, no test hooks, no ANTHROPIC_BASE_URL/_LOG/_CUSTOM_HEADERS.
+    environment:
+      AGENTGUARD_GATEWAY_URL: http://app:8000
+      AGENTGUARD_AGENT_KEY: ${AGENTGUARD_AGENT_KEY:?missing}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:?missing}
+      AGENTGUARD_AGENT_MODEL: claude-haiku-5-5
+      AGENTGUARD_EGRESS_PROXY_URL: http://egress-proxy:3128
+      AGENTGUARD_AGENT_JOURNAL: /var/lib/agent/agent-journal.sqlite3
+    depends_on:
+      app:
+        condition: service_started
+      egress-proxy:
+        condition: service_healthy
+    command: ["python", "-m", "agentguard_agent"]
+    restart: "no"
+    # agent-net only: the gateway and the egress proxy are its only reachable services.
+    networks: [agent-net]
+
+  # The egress allowlist (TASK-031, ADR-003 Amendment 1): CONNECT api.anthropic.com:443
+  # only, stdlib (agentguard.demo.egress_proxy), in the pinned runtime image.
+  egress-proxy:
     build:
       context: .
       target: runtime
@@ -52,15 +99,29 @@ services:
       - /tmp
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
-    # Exactly these two: the gateway's address and the agent's own key. No database URL,
-    # no executor token, no reviewer key, no test hooks.
-    environment:
-      AGENTGUARD_GATEWAY_URL: http://app:8000
-      AGENTGUARD_AGENT_KEY: ${AGENTGUARD_AGENT_KEY:?missing}
-    depends_on:
-      app:
-        condition: service_started
-    command: ["python", "-m", "agentguard.demo.isolation_probe"]
+    command: ["python", "-m", "agentguard.demo.egress_proxy"]
+    # Listening on 0.0.0.0:3128 (00000000:0C38, state 0A in /proc/net/tcp). It opens no
+    # connection, so the proxy logs nothing for it.
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sys; rows = open('/proc/net/tcp').read().splitlines()[1:]; sys.exit(0 if any(r.split()[1:2] == ['00000000:0C38'] and r.split()[3:4] == ['0A'] for r in rows) else 1)"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
     restart: "no"
-    # frontend only: the gateway is its one reachable service.
-    networks: [frontend]
+    networks: [agent-net, egress]
+
+networks:
+  # internal: no route outside it. The gateway, the agent and the egress proxy only.
+  agent-net:
+    internal: true
+  # The egress proxy's way out; nothing else joins it.
+  egress:
+    internal: false
+
+volumes:
+  agent-journal: {}

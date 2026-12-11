@@ -136,7 +136,15 @@ def test_the_cage_passes_every_check() -> None:
 def test_the_constants() -> None:
     assert probe.CHECK_NAMES == NAMES
     assert probe.TARGETS == {"a": ("db", 5432), "b": ("executor", 8001)}
-    assert probe.SANDBOX_ENV_NAMES == ("AGENTGUARD_GATEWAY_URL", "AGENTGUARD_AGENT_KEY")
+    # TASK-031 (decision 5): the six variables the agent reads.
+    assert probe.SANDBOX_ENV_NAMES == (
+        "AGENTGUARD_GATEWAY_URL",
+        "AGENTGUARD_AGENT_KEY",
+        "ANTHROPIC_API_KEY",
+        "AGENTGUARD_AGENT_MODEL",
+        "AGENTGUARD_EGRESS_PROXY_URL",
+        "AGENTGUARD_AGENT_JOURNAL",
+    )
     assert probe.WRITABLE_DIRECTORY == "/tmp"  # noqa: S108 - the tmpfs mount under test
     assert "/app" in probe.read_only_directories()
     assert set(probe.DOCKER_SOCKETS) == {"/var/run/docker.sock", "/run/docker.sock"}

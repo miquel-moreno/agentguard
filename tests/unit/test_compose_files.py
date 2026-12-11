@@ -1,12 +1,23 @@
 """U6 (TASK-020, external audit M08, §7.6): compose.yaml and the demo overlay
 compose.demo.yaml, parsed as YAML (PyYAML's `yaml.safe_load`; TASK-021 replaced the
-TASK-020 subset reader, with the same expectations).
+TASK-020 subset reader, with the same expectations). TASK-031 (ADR-003 D6, Amendment 3):
+the agent's cage.
 
 - networks: db, migrate and executor on `backend` only; the gateway on `backend` and
-  `frontend`; the agent sandbox on `frontend` only; nobody else on `frontend`;
-- the sandbox: same runtime image, non-root, read-only root, tmpfs /tmp, every
-  capability dropped, no-new-privileges, no volume, no Docker socket, no port, profile
-  `demo`, environment exactly the gateway URL and its agent key, the probe as command;
+  `frontend` (and, in the demo, `agent-net`); nobody else on `frontend`. In the demo:
+  `agent-net` (internal) holds exactly the gateway, the sandbox and the egress proxy;
+  `egress` (not internal) holds the egress proxy only; the sandbox is on `agent-net`
+  only;
+- the sandbox (TASK-031: the agent itself): the `agent` image target, non-root,
+  read-only root, tmpfs /tmp, every capability dropped, no-new-privileges, `dns:
+  [127.0.0.1]`, the named volume `agent-journal` at /var/lib/agent and nothing else, no
+  Docker socket, no port, profile `demo`, interactive (`stdin_open`, `tty`), the
+  environment exactly `SANDBOX_ENV_NAMES` (the six agent variables), the agent as
+  command;
+- the egress proxy: the runtime image, `python -m agentguard.demo.egress_proxy`, the
+  same hardening, no port, no volume, no environment, a healthcheck that opens no
+  connection;
+- the journal volume is mounted in the sandbox only;
 - the overlay: every secret from `${VAR:?missing}`, no default anywhere, every secret
   the base defaults overridden, AGENTGUARD_ENV=prod on app, executor and migrate,
   debug off, no AGENTGUARD_TEST_HOOKS;
@@ -25,6 +36,28 @@ from agentguard.demo.isolation_probe import FORBIDDEN_ENV_NAMES, SANDBOX_ENV_NAM
 
 ROOT = Path(__file__).resolve().parents[2]
 SANDBOX = "agent-sandbox"
+PROXY = "egress-proxy"
+JOURNAL_VOLUME = "agent-journal"
+# The cage (TASK-031): network -> (internal, members in the merged demo configuration).
+DEMO_NETWORKS: dict[str, tuple[bool, set[str]]] = {
+    "backend": (True, {"db", "migrate", "executor", "app", "tests"}),
+    "frontend": (False, {"app"}),
+    "agent-net": (True, {"app", SANDBOX, PROXY}),
+    "egress": (False, {PROXY}),
+}
+HARDENING_ABSENT = (
+    "ports",
+    "privileged",
+    "cap_add",
+    "devices",
+    "network_mode",
+    "pid",
+    "ipc",
+    "env_file",
+    "extra_hosts",
+    "secrets",
+    "expose",
+)
 
 
 # The compose files are read when a test runs, never at import: the tests image carries
@@ -100,19 +133,41 @@ def test_base_networks() -> None:
     assert on_frontend == {"app"}
 
 
-def test_the_overlay_changes_no_network_but_the_sandboxs() -> None:
+def test_the_overlay_changes_only_the_cages_networks() -> None:
     services = _services(_demo())
-    assert {n for n, s in services.items() if "networks" in s} == {SANDBOX}
-    assert services[SANDBOX]["networks"] == ["frontend"]
-    assert "networks" not in _demo()  # the base's network definitions stand
+    assert {n for n, s in services.items() if "networks" in s} == {"app", SANDBOX, PROXY}
+    assert services["app"]["networks"] == ["backend", "frontend", "agent-net"]
+    assert services[SANDBOX]["networks"] == ["agent-net"]
+    assert services[PROXY]["networks"] == ["agent-net", "egress"]
+    # The base's definitions stand; the overlay adds exactly the two cage networks.
+    assert _demo()["networks"] == {"agent-net": {"internal": True}, "egress": {"internal": False}}
 
 
-def test_only_the_gateway_and_the_sandbox_are_on_frontend_in_the_demo() -> None:
+def test_the_demo_network_membership_is_exactly_the_cage_table() -> None:
+    names = set(_services(_base())) | set(_services(_demo()))
+    networks = {**_base()["networks"], **_demo()["networks"]}
+    assert set(networks) == set(DEMO_NETWORKS)
+    for network, (internal, members) in DEMO_NETWORKS.items():
+        assert (networks[network] or {}).get("internal", False) is internal, network
+        on_it = {n for n in names if network in _merged(n).get("networks", [])}
+        assert on_it == members, network
+    for name in ("db", "executor", "migrate"):
+        assert _merged(name)["networks"] == ["backend"]
+
+
+def test_only_the_gateway_is_on_frontend_in_the_demo() -> None:
     names = set(_services(_base())) | set(_services(_demo()))
     on_frontend = {n for n in names if "frontend" in _merged(n).get("networks", [])}
-    assert on_frontend == {"app", SANDBOX}
-    for name in ("db", "executor"):
-        assert _merged(name)["networks"] == ["backend"]
+    assert on_frontend == {"app"}
+
+
+def test_only_the_proxy_reaches_a_non_internal_network_besides_the_gateway() -> None:
+    """The sandbox has no network with internet access; only the proxy is on `egress`."""
+    networks = {**_base()["networks"], **_demo()["networks"]}
+    open_networks = {n for n, d in networks.items() if not (d or {}).get("internal", False)}
+    assert open_networks == {"frontend", "egress"}
+    assert set(_merged(SANDBOX)["networks"]) & open_networks == set()
+    assert set(_merged(PROXY)["networks"]) & open_networks == {"egress"}
 
 
 def test_nothing_publishes_a_port_but_the_gateway_on_loopback() -> None:
@@ -124,47 +179,90 @@ def test_nothing_publishes_a_port_but_the_gateway_on_loopback() -> None:
 # --- the sandbox --------------------------------------------------------------------------
 
 
+def _assert_caged(service: dict[str, Any]) -> None:
+    assert service["user"] == "10001:10001"
+    assert service["read_only"] is True
+    assert service["tmpfs"] == ["/tmp"]  # noqa: S108 - the tmpfs mount under test
+    assert service["cap_drop"] == ["ALL"]
+    assert service["security_opt"] == ["no-new-privileges:true"]
+    assert service["profiles"] == ["demo"]
+    assert service["restart"] == "no"
+    for absent in HARDENING_ABSENT:
+        assert absent not in service, absent
+
+
 def test_the_sandbox_hardening() -> None:
     sandbox = _services(_demo())[SANDBOX]
-    assert (
-        sandbox["build"]
-        == _services(_base())["app"]["build"]
-        == {
-            "context": ".",
-            "target": "runtime",
-        }
-    )
-    assert sandbox["user"] == "10001:10001"
-    assert sandbox["read_only"] is True
-    assert sandbox["tmpfs"] == ["/tmp"]  # noqa: S108 - the tmpfs mount under test
-    assert sandbox["cap_drop"] == ["ALL"]
-    assert sandbox["security_opt"] == ["no-new-privileges:true"]
-    assert sandbox["profiles"] == ["demo"]
-    assert sandbox["command"] == ["python", "-m", "agentguard.demo.isolation_probe"]
-    for absent in (
-        "volumes",
-        "ports",
-        "privileged",
-        "cap_add",
-        "devices",
-        "network_mode",
-        "pid",
-        "ipc",
-        "env_file",
-        "extra_hosts",
-        "secrets",
-    ):
-        assert absent not in sandbox, absent
+    # TASK-031: the agent image; the probe runs in exactly this configuration.
+    assert sandbox["build"] == {"context": ".", "target": "agent"}
+    assert _services(_base())["app"]["build"] == {"context": ".", "target": "runtime"}
+    _assert_caged(sandbox)
+    assert sandbox["command"] == ["python", "-m", "agentguard_agent"]
+    assert sandbox["dns"] == ["127.0.0.1"]  # external names fail (ADR-003 Amendment 1)
+    assert sandbox["stdin_open"] is True and sandbox["tty"] is True
+    assert sandbox["volumes"] == [f"{JOURNAL_VOLUME}:/var/lib/agent"]
+    assert sandbox["depends_on"] == {
+        "app": {"condition": "service_started"},
+        PROXY: {"condition": "service_healthy"},
+    }
 
 
-def test_the_sandbox_environment_is_exactly_the_gateway_url_and_its_agent_key() -> None:
+def test_the_sandbox_environment_is_exactly_the_six_agent_variables() -> None:
     environment = _services(_demo())[SANDBOX]["environment"]
     assert tuple(environment) == SANDBOX_ENV_NAMES
     assert environment == {
         "AGENTGUARD_GATEWAY_URL": "http://app:8000",
         "AGENTGUARD_AGENT_KEY": "${AGENTGUARD_AGENT_KEY:?missing}",
+        "ANTHROPIC_API_KEY": "${ANTHROPIC_API_KEY:?missing}",
+        "AGENTGUARD_AGENT_MODEL": "claude-haiku-5-5",
+        "AGENTGUARD_EGRESS_PROXY_URL": "http://egress-proxy:3128",
+        "AGENTGUARD_AGENT_JOURNAL": "/var/lib/agent/agent-journal.sqlite3",
     }
     assert not set(environment) & set(FORBIDDEN_ENV_NAMES)
+
+
+def test_the_egress_proxy_hardening() -> None:
+    proxy = _services(_demo())[PROXY]
+    assert proxy["build"] == {"context": ".", "target": "runtime"}
+    _assert_caged(proxy)
+    assert proxy["command"] == ["python", "-m", "agentguard.demo.egress_proxy"]
+    for absent in ("volumes", "environment", "dns", "stdin_open", "tty", "depends_on"):
+        assert absent not in proxy, absent
+
+
+def test_the_egress_proxy_healthcheck_opens_no_connection() -> None:
+    """It reads the listening socket from /proc/net/tcp (0.0.0.0:3128 = 00000000:0C38,
+    state 0A): a connect would be logged as a request on every interval."""
+    test = _services(_demo())[PROXY]["healthcheck"]["test"]
+    assert test[:3] == ["CMD", "python", "-c"]
+    [code] = test[3:]
+    assert "/proc/net/tcp" in code and "00000000:0C38" in code and "'0A'" in code
+    assert "socket" not in code and "connect" not in code
+
+
+def test_the_journal_volume_is_mounted_in_the_sandbox_only() -> None:
+    assert _demo()["volumes"] == {JOURNAL_VOLUME: {}}
+    assert "volumes" not in _base() or JOURNAL_VOLUME not in _base()["volumes"]
+    names = set(_services(_base())) | set(_services(_demo()))
+    mounting = {
+        n
+        for n in names
+        if any(str(v).split(":")[0] == JOURNAL_VOLUME for v in _merged(n).get("volumes", []))
+    }
+    assert mounting == {SANDBOX}
+    assert JOURNAL_VOLUME not in _base_text()
+
+
+def test_the_volume_is_writable_by_the_agent_through_the_image() -> None:
+    """The mechanism (no root, no capability at run time): the agent image creates
+    /var/lib/agent owned by 10001, and Docker copies a mount point's ownership and mode
+    into a new, empty named volume on its first mount."""
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    agent_stage = dockerfile.split("FROM base AS agent", 1)[1].split("\nFROM ", 1)[0]
+    assert "RUN install -d -o app -g app -m 0700 /var/lib/agent" in agent_stage
+    assert agent_stage.index("install -d") < agent_stage.index("USER app")
+    sandbox = _services(_demo())[SANDBOX]
+    assert not any(":ro" in str(v) or "nocopy" in str(v) for v in sandbox["volumes"])
 
 
 def test_no_service_mounts_the_docker_socket_or_runs_privileged() -> None:
@@ -195,6 +293,7 @@ def test_every_reference_in_the_overlay_is_required() -> None:
         "AGENTGUARD_EXECUTOR_DB_PASSWORD",
         "AGENTGUARD_EXECUTOR_TOKEN",
         "AGENTGUARD_AGENT_KEY",
+        "ANTHROPIC_API_KEY",
     ],
 )
 def test_every_secret_comes_from_the_env_file(variable: str) -> None:

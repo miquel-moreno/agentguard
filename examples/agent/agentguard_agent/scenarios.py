@@ -8,8 +8,9 @@ gateway, executor and PostgreSQL) and the owner's real-model run (TASK-032). A m
 may hold these placeholders, filled with `str.format` by whoever runs it:
 
 - `{order_id}`: an order of a customer in the agent's scope;
-- `{other_customer_order_id}`: the order of the seeded `acme` customer outside
-  `support-bot`'s scope (`eli`, `order-5`, TASK-030);
+- `{other_customer_order_id}`: an order of a customer of the same tenant outside the
+  agent's scope (the integration tests make one on a fresh tenant, TASK-031; the owner's
+  demo uses the seeded `acme` customer `eli`'s `order-5`, TASK-030);
 - `{other_tenant_order_id}`: an order of another tenant;
 - `{missing_order_id}`: an id no order has.
 

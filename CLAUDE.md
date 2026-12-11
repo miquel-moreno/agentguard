@@ -80,6 +80,19 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   (`AgentConfig.from_env`, `build_orchestrator`; no `__main__`; `SANDBOX_ENV_NAMES` unchanged
   until TASK-031). Seed: acme customer `eli` + `order-5` outside `support-bot`'s scope.
   Scenarios S1–S10: data `scenarios.py`, integration `tests/integration/test_agent_scenarios.py`.
+- Agent cage (TASK-031, P4-B1/P4-B2; ADR-003 Amendment 3; `docs/DEMO.md`): proxy
+  `agentguard.demo.egress_proxy` (stdlib, CONNECT `api.anthropic.com:443` only, offline tests
+  `test_egress_proxy.py`; never `.exception(` there: the log AST guard forbids it). Demo networks:
+  `agent-net` internal (app, agent-sandbox, egress-proxy), `egress` (proxy only), `frontend` app
+  only. `agent-sandbox` = the agent (Dockerfile target `agent`, `--no-dev --group agent`; volume
+  `agent-journal` at `/var/lib/agent`; exactly six env vars = `SANDBOX_ENV_NAMES`);
+  `python -m agentguard_agent` (`__main__.py`, the only `os.environ` reader; exits 2/3/1/130).
+  `ANTHROPIC_CUSTOM_HEADERS|_LOG|_BASE_URL` present → `ConfigError` and in `FORBIDDEN_ENV_NAMES`.
+  `recover()` never appends an unchanged outcome. Probe adds o, q, r, s (RESIDUAL, exit 3), t;
+  m passes without a route only with `--sandbox-networks-internal` + j. The owner script adds
+  a provenance line and refuses a dirty tree (exit 2) unless `--allow-dirty`; the overlay needs
+  `ANTHROPIC_API_KEY` for every command: dummy `probe-not-a-key` via `sudo env …`, never in a file.
+  S4/S5 use fresh tenants (`make_tenant`).
 
 ## Operator roles (TASK-020; `docs/ARCHITECTURE.md`, "Operator CLI → role")
 Every operator CLI connects with the owner URL and runs `SET LOCAL ROLE` first in each
@@ -98,8 +111,8 @@ transaction (`agentguard.persistence.roles`); a refused role → fixed line, exi
   (`agentguard.logging_config`, own access line; never the `uvicorn` CLI). `docs/LOGGING.md`.
 - Demo overlay (owner-run, `docs/DEMO.md`): `compose.yaml` + `compose.demo.yaml` +
   `--env-file .env.demo` (`python3 scripts/gen-demo-secrets`; agents never run it or read
-  `.env.demo`); `AGENTGUARD_ENV=prod`; service `agent-sandbox` (profile `demo`, frontend only)
-  runs the isolation probe `python -m agentguard.demo.isolation_probe` (checks a–i, JSON lines).
+  `.env.demo`); `AGENTGUARD_ENV=prod`; service `agent-sandbox` (profile `demo`; `agent-net` only since TASK-031)
+  hosts the isolation probe `python -m agentguard.demo.isolation_probe` (checks a–i, JSON lines).
   TASK-023 (R03): with `--gateway-ip --db-ip --executor-ip` (IPs only, else exit 2) it adds
   j `gateway_ip_reachable` (must connect), k `db_ip_unreachable`, l `executor_ip_unreachable`
   (must fail), m `docker_api_unreachable` (default gateway from `/proc/net/route`, 2375/2376),

@@ -31,6 +31,25 @@ EXPOSE 8000
 # The launcher: shared log config, Uvicorn's access log off (own access line; TASK-018).
 CMD ["python", "-m", "agentguard.serve", "gateway", "--host", "0.0.0.0", "--port", "8000"]
 
+# ---- agent: the demo agent (examples/agent, ADR-003 Amendment 3, TASK-031), non-root ----
+# The project's dependencies plus the uv group `agent` (the Anthropic SDK), never `dev`:
+# `uv export --frozen --no-dev --group agent` = the runtime's packages + the SDK's.
+FROM base AS agent
+RUN uv sync --frozen --no-dev --group agent --no-install-project
+COPY src ./src
+# The example is not part of the installed package (outside the TCB, ADR-003 D1): it is
+# importable through PYTHONPATH, as pytest's `pythonpath` does in the tests.
+COPY examples/agent ./examples/agent
+RUN uv sync --frozen --no-dev --group agent --no-editable
+# The journal's mount point, owned by the agent's uid: Docker copies a mount point's
+# ownership and mode into a new, empty named volume (agent-journal, compose.demo.yaml) on
+# its first mount, so the volume is writable by 10001 with no root and no capability at
+# run time.
+RUN install -d -o app -g app -m 0700 /var/lib/agent
+ENV PYTHONPATH="/app/examples/agent"
+USER app
+CMD ["python", "-m", "agentguard_agent"]
+
 # ---- test: dev group included, runs integration tests against the db service ----
 FROM base AS test
 RUN uv sync --frozen --no-install-project

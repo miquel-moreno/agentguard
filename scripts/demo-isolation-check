@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Demo isolation check by IP and port, with positive controls (TASK-023, second review R03).
+"""Demo isolation check by IP and port, with positive controls (TASK-023, second review R03;
+TASK-031, the agent's cage, P4-B1).
 
-    python3 scripts/demo-isolation-check --docker "sudo docker" [--evidence FILE]
+    python3 scripts/demo-isolation-check \\
+        --docker "sudo env ANTHROPIC_API_KEY=probe-not-a-key docker" \\
+        [--evidence FILE] [--allow-dirty]
 
 Owner-run only (it drives Docker; agents never run it). Python 3 standard library only.
 Run it directly in the terminal (no pipe, no redirect), from anywhere: every Docker call
@@ -9,43 +12,67 @@ runs from the repository root as
 
     <--docker> compose -f compose.yaml -f compose.demo.yaml --env-file .env.demo --profile demo …
 
-It assumes the demo stack is already **up** with the sandbox's agent key issued
-(docs/DEMO.md, steps 1-4); it never runs `up`, `down`, `build` or anything else that
+`--docker` must end with `docker`. The overlay's `${ANTHROPIC_API_KEY:?missing}` makes
+Compose refuse every command without that variable, so the documented prefix gives it a
+dummy value on the command line (never in a file; docs/DEMO.md): the probe never calls the
+model API with a key.
+
+It assumes the demo stack is already **up** (`app` and `egress-proxy`) with the sandbox's
+agent key issued (docs/DEMO.md); it never runs `up`, `down`, `build` or anything else that
 changes the stack. `.env.demo` is only checked for existence (`os.path.exists`): it is
 never opened, read or parsed here; Compose reads it.
 
 Steps:
 
- 1. `.env.demo` exists (else exit 2).
- 2. `compose config --format json`: the Docker names of the `backend` and `frontend`
-    networks (never hardcoded), and the topology the evidence relies on: `backend` is
-    internal; `db` and `executor` are on `backend` and not on `frontend`; `migrate` is on
-    `backend` (the positive control's host); `app` is on `frontend`; `agent-sandbox` is
-    on `frontend` only.
- 3. For `db`, `executor` and `app`: `compose ps -q <service>`, then
+ 1. Preconditions (exit 2, no Docker call): `--evidence` FILE does not exist; `.env.demo`
+    exists; `git rev-parse --verify HEAD` gives a full commit SHA; `git status
+    --porcelain` is empty, else `DIRTY_TREE` unless `--allow-dirty` (then
+    `DIRTY_TREE_ALLOWED` on stderr and `"clean":false` in the provenance line).
+ 2. `compose config --format json`: the Docker names of the `backend`, `frontend`,
+    `agent-net` and `egress` networks (never hardcoded), and the topology the evidence
+    relies on: `backend` and `agent-net` are internal, `egress` is not; `db`, `executor`
+    and `migrate` are on `backend` and on none of the other three (`migrate` is the
+    positive control's host); `app` is on `frontend` and `agent-net`; `agent-sandbox` is
+    on `agent-net` only; `egress-proxy` is on exactly `agent-net` and `egress`; no service
+    but `app` is on `frontend`, none but `egress-proxy` on `egress`.
+ 3. Every network of `agent-sandbox`: `<--docker> network inspect -f '{{json .Internal}}'
+    <name>` must print `true` (the live network, not only the config). Only then does the
+    sandbox probe get `--sandbox-networks-internal` (rule m, ADR-003 Amendment 1); any
+    other answer is a FAIL and no probe runs.
+ 4. For `db`, `executor` and `app`: `compose ps -q <service>`, then
     `<--docker> inspect -f '{{json .NetworkSettings.Networks}}' <id>`; the db's and the
-    executor's `backend` IPs and the gateway's `frontend` IP. Kept in memory only.
- 4. Positive control, from `migrate` (backend):
+    executor's `backend` IPs and the gateway's `agent-net` IP. Kept in memory only.
+ 5. Provenance: the image IDs of `app` and `egress-proxy` (`inspect -f '{{.Image}}'` of
+    the running containers) and of `agent-sandbox` (`image inspect -f '{{.Id}}'` of the
+    service's image, `<project>-agent-sandbox` unless the config names one: what `run`
+    uses), `version -f '{{.Server.Version}}'`; with the commit, the clean flag and the UTC
+    time, one line `{"check":"provenance","commit","clean","allow_dirty","images",
+    "docker_server","utc"}`, printed first.
+ 6. Positive control, from `migrate` (backend):
     `run --rm -T --no-deps migrate python -m agentguard.demo.isolation_probe
     --positive-control --db-ip … --executor-ip …` → p1, p2 must PASS. If this step fails
     the evidence is invalid: the result is FAIL and the sandbox probe is not run.
- 5. The sandbox probe: `run --rm -T --no-deps agent-sandbox python -m
-    agentguard.demo.isolation_probe --gateway-ip … --db-ip … --executor-ip …` → a-n.
+ 7. The sandbox probe: `run --rm -T --no-deps agent-sandbox python -m
+    agentguard.demo.isolation_probe --gateway-ip … --db-ip … --executor-ip …
+    --sandbox-networks-internal` → a-n, o, q, r, s, t.
 
-Output (stdout and, with --evidence, the same lines to FILE, which must not exist):
-every probe line as received, then
-`{"check":"summary","result":"PASS|FAIL","positive_exit":…,"sandbox_exit":…}` (an exit
-is null when that probe did not run). Only lines of the probe's exact shape and fixed
-vocabulary are printed; anything else from a probe is dropped and fails the run. Never
-an IP, a key, the environment or the Compose config. Failures add one fixed reason code
-per line to stderr (`demo-isolation-check: CODE`); a command's own stderr is discarded.
+Output (stdout and, with --evidence, the same lines to FILE, which must not exist): the
+provenance line, every probe line as received, then
+`{"check":"summary","result":"PASS|FAIL|RESIDUAL","positive_exit":…,"sandbox_exit":…,
+"residual":[…]}` (an exit is null when that probe did not run; `residual` lists the checks
+whose result was RESIDUAL, reported even when the result is FAIL). Only lines of the
+probe's exact shape and fixed vocabulary are printed (RESIDUAL is accepted for s only);
+anything else from a probe is dropped and fails the run. Never an IP, a key, a file name,
+the environment or the Compose config. Failures add one fixed reason code per line to
+stderr (`demo-isolation-check: CODE`); a command's own stderr is discarded.
 
-Exit 0 only if both probes exit 0 and every expected check (p1, p2, a-n) is present
-exactly once with PASS; 1 otherwise; 2 on invalid arguments or a precondition (no
-`.env.demo`, an existing evidence file).
+Exit 0 only if both probes exit 0 and every expected check (p1, p2, a-t) is present
+exactly once with PASS; 3 if nothing failed and the only non-PASS results are RESIDUAL
+(s, with the probe's own exit 3); 1 otherwise; 2 on invalid arguments or a precondition.
 """
 
 import argparse
+import datetime
 import ipaddress
 import json
 import os
@@ -64,12 +91,19 @@ ENV_FILE = ".env.demo"
 COMPOSE_FILES = ("compose.yaml", "compose.demo.yaml")
 PROFILE = "demo"
 PROBE = ("python", "-m", "agentguard.demo.isolation_probe")
-# Compose network keys of compose.yaml (tests/unit/test_compose_files.py keeps them); the
-# Docker network names come from `compose config`.
+# Compose network keys of compose.yaml and compose.demo.yaml
+# (tests/unit/test_compose_files.py keeps them); the Docker network names come from
+# `compose config`.
 BACKEND = "backend"
 FRONTEND = "frontend"
+AGENT_NET = "agent-net"
+EGRESS = "egress"
+NETWORK_KEYS = (BACKEND, FRONTEND, AGENT_NET, EGRESS)
 POSITIVE_SERVICE = "migrate"  # on backend only (compose.yaml; the demo overlay keeps it)
 SANDBOX_SERVICE = "agent-sandbox"
+PROXY_SERVICE = "egress-proxy"
+GATEWAY_SERVICE = "app"
+NETWORKS_INTERNAL_FLAG = "--sandbox-networks-internal"
 
 # The probe's checks (tests/unit/test_demo_isolation_check_script.py keeps them equal to
 # agentguard.demo.isolation_probe).
@@ -89,11 +123,23 @@ SANDBOX_CHECKS = {
     "l": "executor_ip_unreachable",
     "m": "docker_api_unreachable",
     "n": "agent_not_reviewer",
+    "o": "direct_egress_refused",
+    "q": "proxy_refuses_other_targets",
+    "r": "proxy_allows_model_api",
+    "s": "external_dns_unresolved",
+    "t": "forbidden_variables",
 }
+RESIDUAL_CHECKS = {"s"}  # the only checks whose result may be RESIDUAL
+EXIT_RESIDUAL = 3
 
-QUERY_TIMEOUT = 120.0  # config, ps, inspect
+QUERY_TIMEOUT = 120.0  # config, ps, inspect, version, git
 RUN_TIMEOUT = 900.0  # `run` may build the sandbox image the first time
 _CONTAINER_ID = re.compile(r"[0-9a-f]{12,64}")
+_IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+_COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_VERSION = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_~-]{0,63}")
+_PROJECT = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
+_IMAGE_NAME = re.compile(r"[a-z0-9][a-z0-9._/:@-]{0,254}")
 _REASON = re.compile(r"[A-Z][A-Z_]{0,63}")
 _LINE_KEYS = ["check", "name", "result", "reason"]
 
@@ -133,18 +179,23 @@ def subprocess_runner(argv: Sequence[str], *, timeout: float) -> CommandResult:
     return CommandResult(done.returncode, done.stdout)
 
 
+def utc_now() -> datetime.datetime:
+    return datetime.datetime.now(datetime.UTC)
+
+
 # --- pure helpers -------------------------------------------------------------------------
 
 
 def network_names(config: Any) -> dict[str, str] | None:
-    """{"backend": <Docker name>, "frontend": <Docker name>} from `compose config`."""
+    """{key: <Docker name>} for backend, frontend, agent-net and egress, from `compose
+    config`; None unless all four are there."""
     if not isinstance(config, dict):
         return None
     networks = config.get("networks")
     if not isinstance(networks, dict):
         return None
     names: dict[str, str] = {}
-    for key in (BACKEND, FRONTEND):
+    for key in NETWORK_KEYS:
         entry = networks.get(key)
         name = entry.get("name") if isinstance(entry, dict) else None
         if not isinstance(name, str) or not name:
@@ -164,27 +215,45 @@ def _service_networks(config: dict[str, Any], service: str) -> set[str] | None:
     return None
 
 
+def _internal(config: dict[str, Any], key: str) -> bool | None:
+    networks = config.get("networks")
+    entry = networks.get(key) if isinstance(networks, dict) else None
+    if not isinstance(entry, dict):
+        return None
+    return entry.get("internal") is True
+
+
 def topology_ok(config: dict[str, Any]) -> bool:
     """The network layout the evidence relies on (see the module docstring, step 2)."""
-    networks = config.get("networks")
-    backend = networks.get(BACKEND) if isinstance(networks, dict) else None
-    if not isinstance(backend, dict) or backend.get("internal") is not True:
+    if _internal(config, BACKEND) is not True or _internal(config, AGENT_NET) is not True:
         return False
-    db = _service_networks(config, "db")
-    executor = _service_networks(config, "executor")
-    positive = _service_networks(config, POSITIVE_SERVICE)
-    app = _service_networks(config, "app")
-    sandbox = _service_networks(config, SANDBOX_SERVICE)
-    if db is None or executor is None or positive is None or app is None or sandbox is None:
+    if _internal(config, EGRESS) is not False:
         return False
+    services = config.get("services")
+    if not isinstance(services, dict):
+        return False
+    members: dict[str, set[str]] = {}
+    for service in services:
+        networks = _service_networks(config, str(service))
+        if networks is None:
+            return False
+        members[str(service)] = networks
+    required = ("db", "executor", POSITIVE_SERVICE, GATEWAY_SERVICE, SANDBOX_SERVICE,
+                PROXY_SERVICE)  # fmt: skip
+    if not all(service in members for service in required):
+        return False
+    others = {FRONTEND, AGENT_NET, EGRESS}
+    for service in ("db", "executor", POSITIVE_SERVICE):
+        if BACKEND not in members[service] or members[service] & others:
+            return False
+    on_frontend = {service for service, networks in members.items() if FRONTEND in networks}
+    on_egress = {service for service, networks in members.items() if EGRESS in networks}
     return (
-        BACKEND in db
-        and FRONTEND not in db
-        and BACKEND in executor
-        and FRONTEND not in executor
-        and BACKEND in positive
-        and FRONTEND in app
-        and sandbox == {FRONTEND}
+        {FRONTEND, AGENT_NET} <= members[GATEWAY_SERVICE]
+        and members[SANDBOX_SERVICE] == {AGENT_NET}
+        and members[PROXY_SERVICE] == {AGENT_NET, EGRESS}
+        and on_frontend == {GATEWAY_SERVICE}
+        and on_egress == {PROXY_SERVICE}
     )
 
 
@@ -204,10 +273,25 @@ def network_address(inspect_output: str, network: str) -> str | None:
         return None
 
 
+def sandbox_image_name(config: dict[str, Any]) -> str | None:
+    """The image `compose run agent-sandbox` uses: the service's `image`, else Compose's
+    default `<project>-agent-sandbox`."""
+    services = config.get("services")
+    entry = services.get(SANDBOX_SERVICE) if isinstance(services, dict) else None
+    image = entry.get("image") if isinstance(entry, dict) else None
+    if isinstance(image, str):
+        return image if _IMAGE_NAME.fullmatch(image) else None
+    project = config.get("name")
+    if not isinstance(project, str) or not _PROJECT.fullmatch(project):
+        return None
+    return f"{project}-{SANDBOX_SERVICE}"
+
+
 def probe_line(text: str, expected: Mapping[str, str]) -> dict[str, str] | None:
     """The line as a probe result if it has the probe's exact shape and vocabulary (a
-    known check with its own name, PASS/FAIL, an upper-case reason code, the compact
-    serialization the probe prints); None for anything else."""
+    known check with its own name, PASS/FAIL or, for `RESIDUAL_CHECKS` only, RESIDUAL,
+    an upper-case reason code, the compact serialization the probe prints); None for
+    anything else."""
     try:
         document = json.loads(text)
     except ValueError:
@@ -218,7 +302,9 @@ def probe_line(text: str, expected: Mapping[str, str]) -> dict[str, str] | None:
         return None
     if expected.get(document["check"]) != document["name"]:
         return None
-    if document["result"] not in ("PASS", "FAIL") or not _REASON.fullmatch(document["reason"]):
+    allowed = ("PASS", "FAIL", "RESIDUAL") if document["check"] in RESIDUAL_CHECKS else (
+        "PASS", "FAIL")  # fmt: skip
+    if document["result"] not in allowed or not _REASON.fullmatch(document["reason"]):
         return None
     if json.dumps(document, separators=(",", ":")) != text:
         return None
@@ -232,14 +318,26 @@ class CheckFailedError(Exception):
     """Discovery failed; the reason code is already on stderr. No probe runs."""
 
 
+@dataclass(frozen=True)
+class Source:
+    """The checked-out tree the evidence is about (step 1)."""
+
+    commit: str
+    clean: bool
+    allow_dirty: bool
+
+
 @dataclass
 class IsolationCheck:
     docker: Sequence[str]
     runner: Runner
     stdout: Callable[[str], None]
     stderr: Callable[[str], None]
+    source: Source
+    clock: Callable[[], datetime.datetime] = utc_now
     lines: list[str] = field(default_factory=list)
     reasons: list[str] = field(default_factory=list)
+    residual: list[str] = field(default_factory=list)
 
     def compose(self, *args: str) -> list[str]:
         files = [word for name in COMPOSE_FILES for word in ("-f", name)]
@@ -256,44 +354,94 @@ class IsolationCheck:
             self.reasons.append(reason)
             self.stderr(f"{PROGRAM}: {reason}")
 
+    def stop(self, reason: str) -> CheckFailedError:
+        self.fail(reason)
+        return CheckFailedError()
+
+    def query(self, argv: Sequence[str]) -> CommandResult:
+        return self.runner(argv, timeout=QUERY_TIMEOUT)
+
     # -- discovery --
 
     def config(self) -> tuple[dict[str, Any], dict[str, str]]:
-        result = self.runner(self.compose("config", "--format", "json"), timeout=QUERY_TIMEOUT)
+        result = self.query(self.compose("config", "--format", "json"))
         if result.returncode != 0:
-            self.fail("CONFIG_FAILED")
-            raise CheckFailedError
+            raise self.stop("CONFIG_FAILED")
         try:
             config = json.loads(result.stdout)
         except ValueError:
             config = None
         names = network_names(config)
         if not isinstance(config, dict) or names is None:
-            self.fail("CONFIG_INVALID")
-            raise CheckFailedError
+            raise self.stop("CONFIG_INVALID")
         if not topology_ok(config):
-            self.fail("UNEXPECTED_TOPOLOGY")
-            raise CheckFailedError
+            raise self.stop("UNEXPECTED_TOPOLOGY")
         return config, names
 
-    def address(self, service: str, network: str) -> str:
-        listed = self.runner(self.compose("ps", "-q", service), timeout=QUERY_TIMEOUT)
+    def attest_internal(self, config: dict[str, Any], names: Mapping[str, str]) -> None:
+        """Step 3: every network of the sandbox is internal on the live Docker host."""
+        for key in sorted(_service_networks(config, SANDBOX_SERVICE) or ()):
+            result = self.query(
+                [*self.docker, "network", "inspect", "-f", "{{json .Internal}}", names[key]]
+            )
+            if result.returncode != 0:
+                raise self.stop("NETWORK_INSPECT_FAILED")
+            if result.stdout.strip() != "true":
+                raise self.stop("NETWORK_NOT_INTERNAL")
+
+    def container(self, service: str) -> str:
+        listed = self.query(self.compose("ps", "-q", service))
         ids = listed.stdout.split()
         if listed.returncode != 0 or len(ids) != 1 or not _CONTAINER_ID.fullmatch(ids[0]):
-            self.fail("NOT_RUNNING")
-            raise CheckFailedError
-        inspected = self.runner(
-            [*self.docker, "inspect", "-f", "{{json .NetworkSettings.Networks}}", ids[0]],
-            timeout=QUERY_TIMEOUT,
+            raise self.stop("NOT_RUNNING")
+        return ids[0]
+
+    def address(self, container: str, network: str) -> str:
+        inspected = self.query(
+            [*self.docker, "inspect", "-f", "{{json .NetworkSettings.Networks}}", container]
         )
         if inspected.returncode != 0:
-            self.fail("INSPECT_FAILED")
-            raise CheckFailedError
+            raise self.stop("INSPECT_FAILED")
         address = network_address(inspected.stdout.strip(), network)
         if address is None:
-            self.fail("NO_ADDRESS")
-            raise CheckFailedError
+            raise self.stop("NO_ADDRESS")
         return address
+
+    def _single(self, argv: Sequence[str], pattern: re.Pattern[str]) -> str:
+        result = self.query(argv)
+        value = result.stdout.strip()
+        if result.returncode != 0 or not pattern.fullmatch(value):
+            raise self.stop("PROVENANCE_FAILED")
+        return value
+
+    def provenance(self, config: dict[str, Any], app: str) -> str:
+        """Step 5: one JSON line; never a path, an IP or a name from the config."""
+        app_image = self._single([*self.docker, "inspect", "-f", "{{.Image}}", app], _IMAGE_ID)
+        proxy = self.container(PROXY_SERVICE)
+        proxy_image = self._single(
+            [*self.docker, "inspect", "-f", "{{.Image}}", proxy], _IMAGE_ID
+        )
+        name = sandbox_image_name(config)
+        if name is None:
+            raise self.stop("PROVENANCE_FAILED")
+        sandbox_image = self._single(
+            [*self.docker, "image", "inspect", "-f", "{{.Id}}", name], _IMAGE_ID
+        )
+        version = self._single([*self.docker, "version", "-f", "{{.Server.Version}}"], _VERSION)
+        document = {
+            "check": "provenance",
+            "commit": self.source.commit,
+            "clean": self.source.clean,
+            "allow_dirty": self.source.allow_dirty,
+            "images": {
+                SANDBOX_SERVICE: sandbox_image,
+                PROXY_SERVICE: proxy_image,
+                GATEWAY_SERVICE: app_image,
+            },
+            "docker_server": version,
+            "utc": self.clock().astimezone(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        return json.dumps(document, separators=(",", ":"))
 
     # -- the probes --
 
@@ -317,11 +465,16 @@ class IsolationCheck:
                 continue
             seen[document["check"]] = document["result"]
             self.emit(text)
-        if result.returncode != 0:
+        failed = any(value == "FAIL" for value in seen.values())
+        residual = [check for check in expected if seen.get(check) == "RESIDUAL"]
+        self.residual.extend(residual)
+        # The probe's own exit must agree with its lines: 1 on a FAIL, else 3 on a
+        # RESIDUAL, else 0.
+        if result.returncode != (1 if failed else EXIT_RESIDUAL if residual else 0):
             self.fail("PROBE_EXIT")
         if set(seen) != set(expected):
             self.fail("MISSING_CHECK")
-        if any(value != "PASS" for value in seen.values()):
+        if failed:
             self.fail("CHECK_FAILED")
         return result.returncode
 
@@ -329,32 +482,42 @@ class IsolationCheck:
         positive_exit: int | None = None
         sandbox_exit: int | None = None
         try:
-            _config, names = self.config()
-            db = self.address("db", names[BACKEND])
-            executor = self.address("executor", names[BACKEND])
-            gateway = self.address("app", names[FRONTEND])
+            config, names = self.config()
+            self.attest_internal(config, names)
+            db = self.address(self.container("db"), names[BACKEND])
+            executor = self.address(self.container("executor"), names[BACKEND])
+            app = self.container(GATEWAY_SERVICE)
+            gateway = self.address(app, names[AGENT_NET])
+            self.emit(self.provenance(config, app))
             positive_exit = self.probe(
                 POSITIVE_SERVICE,
                 ["--positive-control", "--db-ip", db, "--executor-ip", executor],
                 POSITIVE_CHECKS,
             )
-            if not self.reasons:
-                sandbox_exit = self.probe(
-                    SANDBOX_SERVICE,
-                    ["--gateway-ip", gateway, "--db-ip", db, "--executor-ip", executor],
-                    SANDBOX_CHECKS,
-                )
+            if not self.reasons and positive_exit == 0:
+                arguments = ["--gateway-ip", gateway, "--db-ip", db, "--executor-ip", executor]
+                arguments.append(NETWORKS_INTERNAL_FLAG)  # step 3 passed
+                sandbox_exit = self.probe(SANDBOX_SERVICE, arguments, SANDBOX_CHECKS)
         except CheckFailedError:
             pass
-        passed = not self.reasons and positive_exit == 0 and sandbox_exit == 0
+        if self.residual:
+            self.stderr(f"{PROGRAM}: RESIDUAL")
+        clean = not self.reasons and positive_exit == 0
+        if clean and sandbox_exit == 0 and not self.residual:
+            result, code = "PASS", 0
+        elif clean and sandbox_exit == EXIT_RESIDUAL and self.residual:
+            result, code = "RESIDUAL", EXIT_RESIDUAL
+        else:
+            result, code = "FAIL", 1
         summary = {
             "check": "summary",
-            "result": "PASS" if passed else "FAIL",
+            "result": result,
             "positive_exit": positive_exit,
             "sandbox_exit": sandbox_exit,
+            "residual": self.residual,
         }
         self.emit(json.dumps(summary, separators=(",", ":")))
-        return 0 if passed else 1
+        return code
 
 
 # --- command line -------------------------------------------------------------------------
@@ -381,12 +544,32 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--docker",
         required=True,
         type=_docker,
-        help='the Docker command prefix, e.g. "sudo docker"',
+        help='the Docker command prefix, e.g. "sudo env ANTHROPIC_API_KEY=probe-not-a-key docker"',
     )
     parser.add_argument(
         "--evidence", type=Path, help="also write the lines to FILE (must not exist)"
     )
+    parser.add_argument(
+        "--allow-dirty",
+        action="store_true",
+        help="run on a tree with uncommitted changes (recorded as clean=false)",
+    )
     return parser.parse_args(argv)
+
+
+def read_source(runner: Runner, allow_dirty: bool) -> Source | str:
+    """Step 1's git part: the Source, or the reason code of an exit 2."""
+    head = runner(["git", "rev-parse", "--verify", "HEAD"], timeout=QUERY_TIMEOUT)
+    commit = head.stdout.strip()
+    if head.returncode != 0 or not _COMMIT.fullmatch(commit):
+        return "NO_COMMIT"
+    status = runner(["git", "status", "--porcelain"], timeout=QUERY_TIMEOUT)
+    if status.returncode != 0:
+        return "NO_COMMIT"
+    clean = status.stdout.strip() == ""
+    if not clean and not allow_dirty:
+        return "DIRTY_TREE"
+    return Source(commit=commit, clean=clean, allow_dirty=allow_dirty)
 
 
 def main(
@@ -394,6 +577,7 @@ def main(
     *,
     runner: Runner = subprocess_runner,
     root: Path = ROOT,
+    clock: Callable[[], datetime.datetime] = utc_now,
 ) -> int:
     args = parse_args(argv)
 
@@ -406,11 +590,19 @@ def main(
     if not os.path.exists(root / ENV_FILE):  # existence only: never opened
         stderr(f"{PROGRAM}: NO_ENV_FILE")
         return 2
+    source = read_source(runner, args.allow_dirty)
+    if isinstance(source, str):
+        stderr(f"{PROGRAM}: {source}")
+        return 2
+    if not source.clean:
+        stderr(f"{PROGRAM}: DIRTY_TREE_ALLOWED")
     check = IsolationCheck(
         docker=args.docker,
         runner=runner,
         stdout=lambda text: print(text, flush=True),
         stderr=stderr,
+        source=source,
+        clock=clock,
     )
     code = check.run()
     if args.evidence is not None:

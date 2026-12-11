@@ -1,8 +1,10 @@
 """TASK-030 §3.3: the agent's configuration and its factory (`agentguard_agent.config`).
 
-- `AgentConfig.from_env(environ)` reads exactly six variables, strictly. The gateway
-  URL and the agent key keep the names the demo sandbox already uses
-  (`SANDBOX_ENV_NAMES`, unchanged in this task); `ANTHROPIC_API_KEY`;
+- `AgentConfig.from_env(environ)` reads exactly six variables, strictly (since
+  TASK-031 they are exactly the sandbox's `SANDBOX_ENV_NAMES`), and checks three more
+  only for absence (TASK-031, decision 2: `ANTHROPIC_CUSTOM_HEADERS`, `ANTHROPIC_LOG`,
+  `ANTHROPIC_BASE_URL`; present, even empty → `ConfigError`). The gateway
+  URL and the agent key keep the names the demo sandbox already used; `ANTHROPIC_API_KEY`;
   `AGENTGUARD_AGENT_MODEL` (default `claude-haiku-5-5`); `AGENTGUARD_EGRESS_PROXY_URL`
   (optional, `http://host:port` only); `AGENTGUARD_AGENT_JOURNAL` (default
   `/var/lib/agent/agent-journal.sqlite3`).
@@ -22,6 +24,7 @@ import httpx2
 import pytest
 from agentguard_agent.anthropic_model import build_http_client
 from agentguard_agent.config import (
+    ABSENT_VARIABLES,
     AGENT_KEY,
     ANTHROPIC_API_KEY,
     DEFAULT_JOURNAL,
@@ -37,7 +40,7 @@ from agentguard_agent.config import (
     quiet_sdk_loggers,
 )
 
-from agentguard.demo.isolation_probe import SANDBOX_ENV_NAMES
+from agentguard.demo.isolation_probe import FORBIDDEN_ENV_NAMES, SANDBOX_ENV_NAMES
 
 MARKER = "value-marker-5a3c"
 AGENT_CREDENTIAL = "ag_" + "a" * 40
@@ -55,8 +58,23 @@ def env(**overrides: str | None) -> dict[str, str]:
 
 
 def test_the_variable_names() -> None:
-    assert (GATEWAY_URL, AGENT_KEY) == SANDBOX_ENV_NAMES  # the sandbox's own names
-    assert SANDBOX_ENV_NAMES == ("AGENTGUARD_GATEWAY_URL", "AGENTGUARD_AGENT_KEY")  # unchanged
+    # TASK-031 (decision 5): the sandbox's environment is exactly the six variables the
+    # configuration reads.
+    assert SANDBOX_ENV_NAMES == (
+        GATEWAY_URL,
+        AGENT_KEY,
+        ANTHROPIC_API_KEY,
+        MODEL,
+        EGRESS_PROXY_URL,
+        JOURNAL,
+    )
+    assert ABSENT_VARIABLES == (
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "ANTHROPIC_LOG",
+        "ANTHROPIC_BASE_URL",
+    )
+    assert set(ABSENT_VARIABLES) <= set(FORBIDDEN_ENV_NAMES)  # the probe checks them too
+    assert (GATEWAY_URL, AGENT_KEY) == ("AGENTGUARD_GATEWAY_URL", "AGENTGUARD_AGENT_KEY")
     assert (ANTHROPIC_API_KEY, MODEL, EGRESS_PROXY_URL, JOURNAL) == (
         "ANTHROPIC_API_KEY",
         "AGENTGUARD_AGENT_MODEL",
@@ -101,21 +119,29 @@ def test_the_config_never_shows_a_key() -> None:
 
 
 class Recording(Mapping[str, str]):
+    """Records every name whose value is read (`read`) and every name only tested for
+    membership (`checked`)."""
+
     def __init__(self, data: dict[str, str]) -> None:
         self._data = data
-        self.asked: set[str] = set()
+        self.read: set[str] = set()
+        self.checked: set[str] = set()
+
+    @property
+    def asked(self) -> set[str]:
+        return self.read | self.checked
 
     def __getitem__(self, key: str) -> str:
-        self.asked.add(key)
+        self.read.add(key)
         return self._data[key]
 
     def get(self, key: str, default: Any = None) -> Any:
-        self.asked.add(key)
+        self.read.add(key)
         return self._data.get(key, default)
 
     def __contains__(self, key: object) -> bool:
         if isinstance(key, str):
-            self.asked.add(key)
+            self.checked.add(key)
         return key in self._data
 
     def __iter__(self) -> Iterator[str]:
@@ -125,10 +151,11 @@ class Recording(Mapping[str, str]):
         return len(self._data)
 
 
-def test_only_the_six_variables_are_read() -> None:
-    recording = Recording({**env(), "ANTHROPIC_BASE_URL": "http://x.invalid", "HTTPS_PROXY": "x"})
+def test_six_variables_are_read_three_checked_for_absence_nothing_else() -> None:
+    # TASK-031 (decision 2): the three SDK variables are only checked for presence.
+    recording = Recording({**env(), "HTTPS_PROXY": "x", "ANTHROPIC_OTHER": "y"})
     AgentConfig.from_env(recording)
-    assert recording.asked == {
+    assert recording.read == {
         GATEWAY_URL,
         AGENT_KEY,
         ANTHROPIC_API_KEY,
@@ -136,6 +163,27 @@ def test_only_the_six_variables_are_read() -> None:
         EGRESS_PROXY_URL,
         JOURNAL,
     }
+    assert recording.checked == set(ABSENT_VARIABLES)
+    assert recording.asked == recording.read | recording.checked
+
+
+@pytest.mark.parametrize("name", ABSENT_VARIABLES)
+@pytest.mark.parametrize("value", ["", "x", MARKER])
+def test_a_present_sdk_variable_is_refused_even_empty(name: str, value: str) -> None:
+    with pytest.raises(ConfigError) as caught:
+        AgentConfig.from_env(env(**{name: value}))
+    error = caught.value
+    assert str(error) == f"configuration error: {name} must not be set"
+    assert error.variable == name
+    assert MARKER not in repr(error) + str(error)
+    assert error.__cause__ is None and error.__context__ is None
+
+
+def test_a_present_sdk_variable_wins_over_a_missing_one() -> None:
+    """Fail closed first: the presence check runs before the required variables."""
+    with pytest.raises(ConfigError) as caught:
+        AgentConfig.from_env({"ANTHROPIC_LOG": "debug"})
+    assert caught.value.variable == "ANTHROPIC_LOG"
 
 
 @pytest.mark.parametrize("name", [GATEWAY_URL, AGENT_KEY, ANTHROPIC_API_KEY])
