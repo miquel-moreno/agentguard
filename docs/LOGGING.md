@@ -29,6 +29,7 @@ never their values and never a traceback.
 | `uvicorn`, `uvicorn.error` | WARNING | Uvicorn's messages at this level are fixed texts |
 | `uvicorn.access` | sink | NullHandler, no propagation; Uvicorn's access log is off anyway |
 | `httpx`, `httpcore`, `sqlalchemy` | WARNING | they would print URLs (with query) or SQL at INFO |
+| `httpx2`, `httpcore2` | WARNING | TASK-030: the demo agent's SDK installs them in dev (never in the runtime image) and Starlette's TestClient then uses `httpx2`, which logs URLs at INFO |
 
 ## The access line
 

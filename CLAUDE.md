@@ -6,7 +6,8 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
 
 ## Verified commands (sandbox-safe)
 - `uv sync --frozen` — install exactly what `uv.lock` pins.
-- `make verify` — ruff check, ruff format --check, mypy --strict src, pytest -m "not integration".
+- `make verify` — ruff check, ruff format --check, mypy --strict src, mypy --strict examples/agent,
+  pytest -m "not integration".
 
 ## Owner-run only (Docker via sudo; agents never run these)
 - `make verify-integration`, `make up`, `make down` (all `sudo docker compose …`).
@@ -67,7 +68,18 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   `reason_code` (validated `^[A-Z][A-Z0-9_]{0,63}$`, read after classification,
   `compare=False`); `agentguard.client.read.OrderReader` (new key per read, strict
   `OrderView` or `ReadUnavailable`). Tests `tests/unit/agent/`, integration
-  `tests/integration/test_agent_orchestrator.py` (I1–I4). No `anthropic` dependency yet.
+  `tests/integration/test_agent_orchestrator.py` (I1–I4).
+- Real model adapter (TASK-030, P4-A3; ADR-003 Amendment 2): `anthropic==2.20.0` in the uv
+  group `agent`, included by `dev` (runtime stage `--no-dev` never installs it;
+  `test_agent_packaging.py`); its HTTP library is `httpx2` (Starlette's TestClient then uses
+  it too: `logging_config` and `tests/support.CLIENT_SIDE_LOGGERS` quiet `httpx2`/`httpcore2`).
+  `anthropic_model.py` is the only importer of `anthropic`/`httpx2` (AST guard
+  `test_agent_ast_guard.py`); offline tests only (`httpx2.MockTransport`, credential literal
+  `offline-test-not-a-key`). `ToolCall(call_id, …)`/`ToolResult(call_id, …)`; stop `other`;
+  `ModelUnavailableError` → `the assistant is unavailable right now`. `config.py`
+  (`AgentConfig.from_env`, `build_orchestrator`; no `__main__`; `SANDBOX_ENV_NAMES` unchanged
+  until TASK-031). Seed: acme customer `eli` + `order-5` outside `support-bot`'s scope.
+  Scenarios S1–S10: data `scenarios.py`, integration `tests/integration/test_agent_scenarios.py`.
 
 ## Operator roles (TASK-020; `docs/ARCHITECTURE.md`, "Operator CLI → role")
 Every operator CLI connects with the owner URL and runs `SET LOCAL ROLE` first in each

@@ -14,7 +14,9 @@ and the executor alike:
 - `uvicorn.access` is a sink (NullHandler, no propagation) and the launcher also turns
   Uvicorn's access log off: Uvicorn's access line prints the raw path and query, so it
   is replaced, not filtered;
-- `httpx`, `httpcore` (they log URLs at INFO) and `sqlalchemy` (SQL) at WARNING.
+- `httpx`, `httpcore` (they log URLs at INFO) and `sqlalchemy` (SQL) at WARNING; also
+  `httpx2`, `httpcore2` (TASK-030: installed in dev by the demo agent's SDK, never in the
+  runtime image; Starlette's TestClient then uses `httpx2`, which logs URLs at INFO).
 """
 
 from typing import Any
@@ -45,6 +47,8 @@ def logging_config() -> dict[str, Any]:
             "uvicorn.access": {"level": "WARNING", "handlers": ["null"], "propagate": False},
             "httpx": {"level": "WARNING"},
             "httpcore": {"level": "WARNING"},
+            "httpx2": {"level": "WARNING"},
+            "httpcore2": {"level": "WARNING"},
             "sqlalchemy": {"level": "WARNING"},
         },
         "root": {"level": "WARNING", "handlers": ["stderr"]},

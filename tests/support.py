@@ -10,8 +10,10 @@ from agentguard.executor.client import ExecutionResult
 
 # The test client's own request log: httpx logs every URL it sends (query included) at
 # INFO. That is the client side of the test, not the server under test; the production
-# log configuration pins both loggers to WARNING (tests/unit/test_log_hygiene.py).
-CLIENT_SIDE_LOGGERS = ("httpx", "httpcore")
+# log configuration pins these loggers to WARNING (tests/unit/test_runtime_logging.py).
+# httpx2/httpcore2 (TASK-030): with the demo agent's SDK installed in dev, Starlette's
+# TestClient uses httpx2 instead of httpx; same client side, same rule.
+CLIENT_SIDE_LOGGERS = ("httpx", "httpcore", "httpx2", "httpcore2")
 
 
 class UnusedExecutor:

@@ -4,7 +4,9 @@ Updated: 2026-12-09 (TASK-020; external audit 2026-12-08, findings M07 and M08, 
 TASK-023: second external review R03, condition D3, isolation by IP and port;
 TASK-024: the sandbox image build step).
 
-> The integrated agent demo follows [ADR-003](adr/ADR-003-demo-agent.md) (with its Amendment 1) and replaces parts of this procedure in TASK-031.
+> The integrated agent demo follows [ADR-003](adr/ADR-003-demo-agent.md) (with its Amendments 1 and 2) and replaces parts of this procedure in TASK-031.
+
+> TASK-030 seeds a third `acme` customer, `eli`, with `order-5`, outside `support-bot`'s scope (ADR-003 scenario S5). Start the demo from a fresh volume, `sudo docker compose down -v` (step 2 below): the seed only inserts missing rows, so an older volume gets the new rows on its next `migrate` run, next to whatever earlier runs left in it.
 
 The development stack (`compose.yaml`) runs with obviously fake, shipped secrets and
 `AGENTGUARD_ENV=dev`. The **demo profile** is the stack the Phase 4 agent will be shown

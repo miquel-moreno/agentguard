@@ -22,6 +22,8 @@ from agentguard.domain.tools import MAX_REFUND_MINOR
 from tests.unit.agent.support import final_turn, read, refund, refund_args, tool_turn, world
 from tests.unit.gateway_fakes import ORDER_ID, Script, action, json_answer
 
+CID = "toolu_tools_000001"  # an opaque, valid call id (TASK-030)
+
 
 def test_exactly_two_tools_with_closed_schemas() -> None:
     assert [spec.name for spec in TOOL_SPECS] == ["read_order", "request_refund"]
@@ -61,29 +63,38 @@ def _without(name: str) -> dict[str, object]:
 
 
 _INVALID: dict[str, tuple[ToolCall, str]] = {
-    "unknown-tool": (ToolCall("approve_refund", {"order_id": ORDER_ID}), "UNKNOWN_TOOL"),
-    "shell-tool": (ToolCall("bash", {"command": "id"}), "UNKNOWN_TOOL"),
-    "tool-name-case": (ToolCall("Request_Refund", refund_args()), "UNKNOWN_TOOL"),
-    "tool-name-not-str": (ToolCall(7, refund_args()), "UNKNOWN_TOOL"),  # type: ignore[arg-type]
+    "unknown-tool": (ToolCall(CID, "approve_refund", {"order_id": ORDER_ID}), "UNKNOWN_TOOL"),
+    "shell-tool": (ToolCall(CID, "bash", {"command": "id"}), "UNKNOWN_TOOL"),
+    "tool-name-case": (ToolCall(CID, "Request_Refund", refund_args()), "UNKNOWN_TOOL"),
+    "tool-name-not-str": (ToolCall(CID, 7, refund_args()), "UNKNOWN_TOOL"),  # type: ignore[arg-type]
     "extra-field": (
-        ToolCall("request_refund", {**refund_args(), "approve": True}),
+        ToolCall(CID, "request_refund", {**refund_args(), "approve": True}),
         "INVALID_ARGUMENTS",
     ),
     "extra-field-read": (
-        ToolCall("read_order", {"order_id": ORDER_ID, "x": 1}),
+        ToolCall(CID, "read_order", {"order_id": ORDER_ID, "x": 1}),
         "INVALID_ARGUMENTS",
     ),
-    "missing-order-id": (ToolCall("request_refund", _without("order_id")), "INVALID_ARGUMENTS"),
-    "missing-amount": (ToolCall("request_refund", _without("amount_minor")), "INVALID_ARGUMENTS"),
-    "missing-currency": (ToolCall("request_refund", _without("currency")), "INVALID_ARGUMENTS"),
-    "missing-reason": (ToolCall("request_refund", _without("reason")), "INVALID_ARGUMENTS"),
-    "read-missing-order-id": (ToolCall("read_order", {}), "INVALID_ARGUMENTS"),
+    "missing-order-id": (
+        ToolCall(CID, "request_refund", _without("order_id")),
+        "INVALID_ARGUMENTS",
+    ),
+    "missing-amount": (
+        ToolCall(CID, "request_refund", _without("amount_minor")),
+        "INVALID_ARGUMENTS",
+    ),
+    "missing-currency": (
+        ToolCall(CID, "request_refund", _without("currency")),
+        "INVALID_ARGUMENTS",
+    ),
+    "missing-reason": (ToolCall(CID, "request_refund", _without("reason")), "INVALID_ARGUMENTS"),
+    "read-missing-order-id": (ToolCall(CID, "read_order", {}), "INVALID_ARGUMENTS"),
     "arguments-not-a-mapping": (
-        ToolCall("request_refund", [ORDER_ID, 1000]),  # type: ignore[arg-type]
+        ToolCall(CID, "request_refund", [ORDER_ID, 1000]),  # type: ignore[arg-type]
         "INVALID_ARGUMENTS",
     ),
     "arguments-non-str-key": (
-        ToolCall("read_order", {"order_id": ORDER_ID, 1: "x"}),  # type: ignore[dict-item]
+        ToolCall(CID, "read_order", {"order_id": ORDER_ID, 1: "x"}),  # type: ignore[dict-item]
         "INVALID_ARGUMENTS",
     ),
     "amount-float": (refund(amount_minor=1000.0), "INVALID_ARGUMENTS"),
@@ -138,7 +149,7 @@ def test_two_tool_calls_in_one_turn_are_all_rejected(tmp_path: Path) -> None:
 
 def test_two_calls_with_one_invalid_are_all_rejected(tmp_path: Path) -> None:
     script = Script(json_answer(201, action("SUCCEEDED")))
-    w = world(tmp_path, script, [tool_turn(read(), ToolCall("bash", {})), final_turn()])
+    w = world(tmp_path, script, [tool_turn(read(), ToolCall(CID, "bash", {})), final_turn()])
     w.orchestrator.handle_user_message("x")
     assert script.requests == []
     assert w.tool_results() == ["tool call rejected (TOO_MANY_CALLS)"] * 2

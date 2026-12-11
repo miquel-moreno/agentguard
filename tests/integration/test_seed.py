@@ -10,16 +10,18 @@ from agentguard.domain.canonical import sha256_hex
 
 pytestmark = pytest.mark.integration
 
+# TASK-030: customers 4 → 5 and orders 8 → 9 (acme's out-of-scope customer `eli` and
+# `order-5`); agent_subject_scopes stays 4.
 EXPECTED_FIRST_RUN = {
     "tenants": 2,
-    "customers": 4,
+    "customers": 5,
     "agent_principals": 2,
     "reviewer_principals": 4,
     "agent_subject_scopes": 4,
     "tool_definitions": 2,
     "reviewer_tool_permissions": 4,
     "policy_versions": 2,
-    "orders": 8,
+    "orders": 9,
 }
 
 
@@ -84,3 +86,37 @@ def test_agents_are_scoped_only_to_customers_of_their_tenant(db: Connection) -> 
         )
     ).all()
     assert [(r[0], r[1]) for r in rows] == [("acme", 2), ("globex", 2)]
+
+
+def test_the_out_of_scope_customer_is_seeded_without_a_scope(db: Connection) -> None:
+    """TASK-030: acme's third customer exists with one order, and support-bot's scope is
+    still exactly ada and ben."""
+    acme = seed.seed_id("acme/tenant")
+    outside = seed.seed_id("acme/customer/eli")
+    agent = seed.seed_id("acme/agent/support-bot")
+    assert (
+        db.execute(
+            text("SELECT name FROM customers WHERE tenant_id = :t AND id = :c"),
+            {"t": acme, "c": outside},
+        ).scalar_one()
+        == "Eli Example"
+    )
+    orders = db.execute(
+        text(
+            "SELECT id, total_minor, currency FROM orders WHERE tenant_id = :t AND customer_id = :c"
+        ),
+        {"t": acme, "c": outside},
+    ).all()
+    assert [tuple(r) for r in orders] == [(seed.seed_id("acme/order-5"), 12_000, "EUR")]
+    scoped = (
+        db.execute(
+            text(
+                "SELECT customer_id FROM agent_subject_scopes "
+                "WHERE tenant_id = :t AND agent_id = :a ORDER BY customer_id"
+            ),
+            {"t": acme, "a": agent},
+        )
+        .scalars()
+        .all()
+    )
+    assert scoped == sorted([seed.seed_id("acme/customer/ada"), seed.seed_id("acme/customer/ben")])

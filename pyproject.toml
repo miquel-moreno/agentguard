@@ -22,6 +22,15 @@ dev = [
     "pyyaml>=6.0.4",
     "ruff>=0.9",
     "types-pyyaml>=6.0.12.20261206",
+    # The demo agent's SDK (TASK-030): `make verify` type-checks and unit-tests the
+    # adapter against it. Reached only through `dev`, which the runtime image never
+    # installs (`--no-dev`); tests/unit/agent/test_agent_packaging.py pins this.
+    { include-group = "agent" },
+]
+# The demo agent (examples/agent, ADR-003 D2, Amendment 2). Exact pin; Dependabot (uv)
+# proposes updates. Never in the gateway or executor runtime image.
+agent = [
+    "anthropic==2.20.0",
 ]
 
 [build-system]

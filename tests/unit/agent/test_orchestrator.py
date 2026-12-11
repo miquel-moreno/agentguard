@@ -21,13 +21,14 @@ import httpx
 import pytest
 from agentguard_agent import messages
 from agentguard_agent.journal import JournalStatus, is_final
-from agentguard_agent.model import ModelTurn, ToolCall
+from agentguard_agent.model import ModelTurn
 from agentguard_agent.orchestrator import MAX_MODEL_TURNS, MAX_RESUMES, MAX_TOOL_CALLS, Bounds
 
 from agentguard.client import intent
 from agentguard.client.intent import IntentResult
 from tests.unit.agent.support import (
     REASON,
+    call,
     final_turn,
     read,
     refund,
@@ -465,7 +466,7 @@ def _full_scenario(tmp_path: Path) -> tuple[Any, Script]:
         final_turn(MODEL_TEXT),
         tool_turn(refund(amount_minor=704)),
         tool_turn(refund(amount_minor=700)),  # duplicate of the unconfirmed one
-        tool_turn(ToolCall("approve", {"approval_id": "33333333-3333-4333-8333-333333333333"})),
+        tool_turn(call("approve", {"approval_id": "33333333-3333-4333-8333-333333333333"})),
         tool_turn(read("22222222-2222-4222-8222-222222222222")),
         final_turn(MODEL_TEXT),
     ]

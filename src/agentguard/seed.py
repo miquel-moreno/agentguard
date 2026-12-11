@@ -35,6 +35,9 @@ def seed_id(label: str) -> uuid.UUID:
 class CustomerSeed:
     key: str
     name: str
+    # False: no agent_subject_scopes row, so the tenant's agent is out of scope for this
+    # customer (deny RESOURCE_OUT_OF_SCOPE before any rule; TASK-030, ADR-003 scenario S5).
+    in_agent_scope: bool = True
 
 
 @dataclass(frozen=True)
@@ -167,10 +170,15 @@ TENANTS: tuple[TenantSeed, ...] = (
     TenantSeed(
         slug="acme",
         name="Acme Demo Ltd (synthetic)",
-        customers=(CustomerSeed("ada", "Ada Example"), CustomerSeed("ben", "Ben Example")),
+        customers=(
+            CustomerSeed("ada", "Ada Example"),
+            CustomerSeed("ben", "Ben Example"),
+            # TASK-030: same tenant, outside support-bot's scope (the demo agent's S5).
+            CustomerSeed("eli", "Eli Example", in_agent_scope=False),
+        ),
         agent_name="support-bot",
         reviewer_names=("reviewer-alice", "reviewer-bob"),
-        orders=_orders("order", "ada", "ben"),
+        orders=(*_orders("order", "ada", "ben"), OrderSeed("order-5", "eli", 12_000, "EUR")),
     ),
     TenantSeed(
         slug="globex",
@@ -287,6 +295,8 @@ def apply_seed(connection: Connection) -> dict[str, int]:
                 _INSERT_CUSTOMER,
                 {"id": customer_id, "tenant_id": tenant_id, "name": customer.name},
             )
+            if not customer.in_agent_scope:
+                continue
             insert(
                 "agent_subject_scopes",
                 _INSERT_SCOPE,

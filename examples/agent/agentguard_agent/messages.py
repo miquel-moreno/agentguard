@@ -12,6 +12,7 @@ from agentguard.client.read import OrderView
 
 TURN_LIMIT: Final = "turn limit reached"
 COULD_NOT_COMPLETE: Final = "the assistant could not complete this request"
+MODEL_UNAVAILABLE: Final = "the assistant is unavailable right now"
 PENDING_CONFIRMATION: Final = "pending confirmation; do not retry"
 AWAITING_REVIEW: Final = "refund request awaiting human review; do not retry"
 CONFLICT: Final = "refund request could not be submitted; an operator will review it"

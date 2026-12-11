@@ -5,6 +5,7 @@ and turn builders. No network, no file outside `tmp_path`.
 """
 
 import datetime
+import itertools
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,14 +45,29 @@ def refund_args(
     return {"order_id": order_id, "amount_minor": amount, "currency": currency, "reason": reason}
 
 
-def refund(**overrides: object) -> ToolCall:
+_CALL_IDS = itertools.count(1)
+
+
+def next_call_id() -> str:
+    """A fresh opaque call id in the provider's shape (TASK-030: pairing is by id)."""
+    return f"toolu_test_{next(_CALL_IDS):06d}"
+
+
+def refund(*, call_id: str | None = None, **overrides: object) -> ToolCall:
     arguments = refund_args()
     arguments.update(overrides)
-    return ToolCall("request_refund", arguments)
+    return ToolCall(next_call_id() if call_id is None else call_id, "request_refund", arguments)
 
 
-def read(order_id: str = ORDER_ID) -> ToolCall:
-    return ToolCall("read_order", {"order_id": order_id})
+def read(order_id: str = ORDER_ID, *, call_id: str | None = None) -> ToolCall:
+    return ToolCall(
+        next_call_id() if call_id is None else call_id, "read_order", {"order_id": order_id}
+    )
+
+
+def call(name: str, arguments: Mapping[str, object]) -> ToolCall:
+    """Any tool call (an unknown tool too) with a fresh valid call id."""
+    return ToolCall(next_call_id(), name, arguments)
 
 
 def tool_turn(*calls: ToolCall, text: str = "") -> ModelTurn:

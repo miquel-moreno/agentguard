@@ -28,11 +28,12 @@ def test_turns_come_back_in_order_then_the_script_fails_loudly() -> None:
 
 def test_it_records_deep_copies_of_what_it_saw() -> None:
     arguments: dict[str, object] = {"order_id": "x"}
-    transcript: list[object] = [UserText("hi"), tool_turn(ToolCall("read_order", arguments))]
+    call = ToolCall("toolu_fake_000001", "read_order", arguments)
+    transcript: list[object] = [UserText("hi"), tool_turn(call)]
     model = ScriptedModel([final_turn()])
     model.next_turn(transcript, TOOL_SPECS)  # type: ignore[arg-type]
     arguments["order_id"] = "changed"
-    transcript.append(ToolResult(0, "later"))
+    transcript.append(ToolResult("toolu_fake_000001", "later"))
     [seen] = model.transcripts
     assert len(seen) == 2
     turn = seen[1]

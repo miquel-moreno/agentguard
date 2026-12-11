@@ -4,12 +4,20 @@ Amendment 1). It owns every intent; the model never does.
 `Orchestrator(model, intent_client, reader, journal, bounds)`:
 
 - `handle_user_message(text)` runs at most `max_model_turns` (8) model turns. A turn that
-  ends `max_tokens`, `refusal` or with any stop reason other than `end_turn` /
+  ends `max_tokens`, `refusal`, `other` or with any stop reason other than `end_turn` /
   `tool_use` executes nothing and answers `the assistant could not complete this
   request` (the turn is not kept in the transcript: its tool calls are never answered).
   `end_turn` returns the model's text; tool calls in it are never executed. `tool_use`
   with more than `max_tool_calls` (1) calls answers every call `tool call rejected
   (TOO_MANY_CALLS)` and executes none. Past the turn bound: `turn limit reached`.
+- Call ids (TASK-030): every result carries its call's opaque `call_id`, copied
+  unchanged (pairing by id, never by position; never shown in a sentence or logged). A
+  call that is not a `ToolCall` with a `str` id matching `CALL_ID`, or two calls of one
+  turn sharing an id, end the turn like a bad stop reason: nothing runs, the turn is not
+  kept, `the assistant could not complete this request`.
+- `ModelUnavailableError` out of the model (TASK-030): a fixed log line with its code,
+  the answer `the assistant is unavailable right now`; nothing runs and the failed call
+  adds nothing to the transcript. Any other exception from the model propagates.
 - `read_order` → the strict read helper (a new key per read); the model gets the five
   fields or `read not available: <STATE> <REASON_CODE>`.
 - `request_refund` → validate (nothing written or sent if invalid); the journal-wide
@@ -36,6 +44,7 @@ or order data.
 """
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import Final, Protocol
 
@@ -56,6 +65,9 @@ from agentguard_agent.journal import Intent, Journal, JournalStatus, is_final
 from agentguard_agent.model import (
     ModelClient,
     ModelTurn,
+    ModelUnavailableCode,
+    ModelUnavailableError,
+    ToolCall,
     ToolResult,
     TranscriptEntry,
     UserText,
@@ -76,6 +88,8 @@ MAX_MODEL_TURNS: Final = 8
 MAX_RESUMES: Final = 20
 REFUND_TOOL: Final = "refund.create"
 REFUND_TOOL_VERSION: Final = 1
+# A model's tool-call id (untrusted, TASK-030): copied into the result, never shown.
+CALL_ID: Final = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _IDENTIFIER_MAX: Final = 64
 
 
@@ -220,7 +234,11 @@ class Orchestrator:
             self.recover()
         self._transcript.append(UserText(text))
         for _ in range(self._bounds.max_model_turns):
-            turn = self._model.next_turn(tuple(self._transcript), TOOL_SPECS)
+            try:
+                turn = self._model.next_turn(tuple(self._transcript), TOOL_SPECS)
+            except ModelUnavailableError as error:  # nothing runs, nothing is added
+                logger.warning("agent model unavailable code=%s", _unavailable_code(error))
+                return messages.MODEL_UNAVAILABLE
             stop = turn.stop
             if stop == "end_turn":
                 if not isinstance(turn.text, str):
@@ -234,16 +252,20 @@ class Orchestrator:
                 if stop == "tool_use" and isinstance(raw_calls, list | tuple)
                 else ()
             )
-            if not calls:  # max_tokens, refusal, an unknown stop, or tool_use without a call
+            if not calls:  # max_tokens, refusal, other, or tool_use without a call
                 logger.warning("agent turn not completed stop=%s", _stop_code(stop))
+                return messages.COULD_NOT_COMPLETE
+            call_ids = _call_ids(calls)
+            if call_ids is None:  # an untrusted id we cannot pair a result with
+                logger.warning("agent turn not completed: invalid call ids")
                 return messages.COULD_NOT_COMPLETE
             self._transcript.append(turn)
             if len(calls) > self._bounds.max_tool_calls:
                 logger.warning("agent tool call rejected code=%s", RejectCode.TOO_MANY_CALLS)
                 rejected = messages.tool_rejected(RejectCode.TOO_MANY_CALLS)
-                self._transcript.extend(ToolResult(i, rejected) for i in range(len(calls)))
+                self._transcript.extend(ToolResult(call_id, rejected) for call_id in call_ids)
                 continue
-            self._transcript.append(ToolResult(0, self._run(calls[0])))
+            self._transcript.append(ToolResult(call_ids[0], self._run(calls[0])))
         logger.warning("agent turn limit reached")
         return messages.TURN_LIMIT
 
@@ -311,8 +333,25 @@ class Orchestrator:
         return outcome.sentence
 
 
-_STOP_CODES: Final = frozenset({"end_turn", "tool_use", "max_tokens", "refusal"})
+_STOP_CODES: Final = frozenset({"end_turn", "tool_use", "max_tokens", "refusal", "other"})
 
 
 def _stop_code(stop: object) -> str:
     return stop if isinstance(stop, str) and stop in _STOP_CODES else "OTHER"
+
+
+def _call_ids(calls: tuple[object, ...]) -> tuple[str, ...] | None:
+    """Every call's id, or None if one is not a `ToolCall` with a `str` id matching
+    `CALL_ID`, or two calls share an id. The ids are copied, never shown or logged."""
+    ids: list[str] = []
+    for call in calls:
+        call_id = call.call_id if isinstance(call, ToolCall) else None
+        if not isinstance(call_id, str) or not CALL_ID.fullmatch(call_id):
+            return None
+        ids.append(call_id)
+    return tuple(ids) if len(set(ids)) == len(ids) else None
+
+
+def _unavailable_code(error: ModelUnavailableError) -> str:
+    code: object = error.code
+    return code.value if isinstance(code, ModelUnavailableCode) else "OTHER"

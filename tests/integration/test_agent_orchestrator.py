@@ -127,6 +127,7 @@ def agent_key(module_engine: Engine, tenant: Tenant) -> SecretStr:
 
 def _refund_turns(tenant: Tenant, amount: int) -> list[ModelTurn]:
     call = ToolCall(
+        "toolu_i_000001",
         "request_refund",
         {
             "order_id": str(tenant.order_id),

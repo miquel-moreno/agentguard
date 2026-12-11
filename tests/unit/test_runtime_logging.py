@@ -55,7 +55,9 @@ def test_logging_config_is_one_stderr_handler_with_fixed_levels() -> None:
     assert loggers["uvicorn.access"]["propagate"] is False
     assert config["handlers"]["null"]["class"] == "logging.NullHandler"
     # Third-party loggers that could print URLs or SQL stay at WARNING.
-    for name in ("httpx", "httpcore", "sqlalchemy"):
+    # httpx2/httpcore2 (TASK-030): the demo agent's SDK installs them in dev, and
+    # Starlette's TestClient then uses httpx2, which logs the URL with its query at INFO.
+    for name in ("httpx", "httpcore", "httpx2", "httpcore2", "sqlalchemy"):
         assert loggers[name]["level"] == "WARNING"
     assert ACCESS_LOGGER == "agentguard.access"
     # A fresh copy every time: logging.config may mutate what it is given.

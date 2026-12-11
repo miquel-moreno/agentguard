@@ -1,7 +1,7 @@
 import dataclasses
 import re
 
-from agentguard.domain.canonical import JsonValue
+from agentguard.domain.canonical import JsonValue, sha256_hex
 from agentguard.domain.policy import parse_policy
 from agentguard.domain.tools import MAX_REFUND_MINOR
 from agentguard.seed import (
@@ -40,18 +40,52 @@ def test_float_detector_finds_floats() -> None:
 
 def test_tenants_customers_agents_reviewers_shape() -> None:
     assert [t.slug for t in TENANTS] == ["acme", "globex"]
+    # TASK-030: acme gains a third customer, outside support-bot's scope (2 → 3).
+    assert [len(t.customers) for t in TENANTS] == [3, 2]
     for tenant in TENANTS:
-        assert len(tenant.customers) == 2
+        assert [c for c in tenant.customers if c.in_agent_scope] == list(tenant.customers[:2])
         assert tenant.agent_name == "support-bot"
         assert len(tenant.reviewer_names) == 2
         assert len(set(tenant.reviewer_names)) == 2
 
 
+def test_the_in_scope_customers_are_unchanged() -> None:
+    in_scope = {t.slug: [(c.key, c.name) for c in t.customers if c.in_agent_scope] for t in TENANTS}
+    assert in_scope == {
+        "acme": [("ada", "Ada Example"), ("ben", "Ben Example")],
+        "globex": [("cora", "Cora Example"), ("dan", "Dan Example")],
+    }
+    assert [(o.key, o.customer_key, o.total_minor) for o in TENANTS[0].orders[:4]] == [
+        ("order-1", "ada", 3_000),
+        ("order-2", "ben", 12_000),
+        ("order-3", "ada", 25_000),
+        ("order-4", "ben", 50_000),
+    ]
+
+
+def test_the_out_of_scope_customer_has_one_order() -> None:
+    [acme] = [t for t in TENANTS if t.slug == "acme"]
+    [outside] = [c for c in acme.customers if not c.in_agent_scope]
+    assert (outside.key, outside.name) == ("eli", "Eli Example")
+    assert [(o.key, o.total_minor, o.currency) for o in acme.orders if o.customer_key == "eli"] == [
+        ("order-5", 12_000, "EUR")
+    ]
+    [globex] = [t for t in TENANTS if t.slug == "globex"]
+    assert all(c.in_agent_scope for c in globex.customers)
+
+
+def test_the_demo_policy_hash_is_unchanged() -> None:
+    assert sha256_hex(DEMO_POLICY_DOCUMENT) == (
+        "06c1c14c4f367cb57b0570190a4a93f5aa303357ce0761dab90871e20983213b"
+    )
+
+
 def test_orders_are_eur_integer_minor_units_within_range() -> None:
+    # TASK-030: acme 4 → 5 orders (order-5, the out-of-scope customer's), globex 4.
+    assert [len(t.orders) for t in TENANTS] == [5, 4]
     for tenant in TENANTS:
         customer_keys = {c.key for c in tenant.customers}
-        assert len(tenant.orders) == 4
-        assert len({o.key for o in tenant.orders}) == 4
+        assert len({o.key for o in tenant.orders}) == len(tenant.orders)
         for order in tenant.orders:
             assert type(order.total_minor) is int
             assert 3_000 <= order.total_minor <= 50_000
