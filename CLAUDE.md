@@ -116,6 +116,12 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   (2026-12-12)`. P4-C1/P4-C2 are owner steps only (`docs/RELEASE.md` §3: commit,
   gitleaks, push, CI → tag → release → noreply check → public → branch protection →
   superseded Dependabot PRs).
+- After v0.1.0 (TASK-034): `README.es.md` is the Spanish translation of `README.md` and
+  must be kept in step with it in the same task: `tests/unit/test_readme_es.py` enforces
+  the `##` sections (an explicit English → Spanish heading map, same order), every fenced
+  code block byte-identical, the same link targets and the language switch; the other docs
+  stay English only. `scripts/demo-showcase` (owner-run, dev stack, never `.env.demo`;
+  agents never run it) records the demo GIF per `docs/SHOWCASE.md`.
 
 ## Operator roles (TASK-020; `docs/ARCHITECTURE.md`, "Operator CLI → role")
 Every operator CLI connects with the owner URL and runs `SET LOCAL ROLE` first in each

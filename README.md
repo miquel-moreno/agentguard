@@ -1,5 +1,7 @@
 # AgentGuard
 
+**English** · [Español](README.es.md)
+
 AgentGuard is an authorization gateway for actions an AI agent asks to take on a business
 system: here, refunds on orders. The agent never touches the data or the payment side.
 It sends a typed request with an idempotency key, and the gateway decides it against a
@@ -156,3 +158,22 @@ make verify-integration   # owner: the integration suite against PostgreSQL (sud
   into the secret store that needs it. Every operator CLI drops to its own database role
   first (audit → `agentguard_auditor`, keys → `agentguard_key_admin`, revoke →
   `agentguard_policy_admin`, reconcile → `agentguard_gateway`).
+
+## How it was built
+
+- **Miquel Moreno**, Product Owner: the product decisions and every owner-run step
+  (Docker, the real-model run, pushes, releases).
+- **Claude** (Anthropic), as Tech Lead in a chat session: the plan, the architecture and
+  the ADRs, the task specifications, and a review of every task report and diff before it
+  was accepted.
+- **Claude Code**, as the implementer: code, tests and documentation, under the rules of
+  [`CLAUDE.md`](CLAUDE.md) (no commits, no pushes, no Docker, synthetic secrets only).
+- **Independent reviews** by a separate AI model (OpenAI's ChatGPT) acting as external
+  auditor; the requests and results are kept byte-exact in [`docs/audits/`](docs/audits/).
+
+One task = one specification (`TASK-NNN`) = one report = one commit, tests first with red
+evidence; the owner ran the integration suite and gitleaks on their own machine before
+every commit and push, and CI runs on every push. For a reader: every claim is backed by a
+test or by owner-run evidence in [`docs/evidence/`](docs/evidence/). The AI wrote most of
+the code; the owner decided, ran and verified. Plan and task history:
+[`docs/ROADMAP.md`](docs/ROADMAP.md).

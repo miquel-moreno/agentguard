@@ -160,6 +160,16 @@ scenarios are S1–S10.
 need no further task: they are closed by the owner after the TASK-033 commit and
 recorded in the v0.1.0 release notes.
 
+## After v0.1.0
+
+- 2026-12-12 (owner): the repository is **public**, with private vulnerability reporting
+  and Secret Protection enabled. P4-C2 (branch protection or a ruleset on `main`) is still
+  owner work ([`RELEASE.md`](RELEASE.md) §3).
+- TASK-034 (documentation and demo only; no change to `src/`, `migrations/`,
+  `examples/agent/`, the images, compose, CI or any contract): `README.es.md`, "How it was
+  built" in both READMEs, and the owner-run terminal showcase for the demo GIF
+  ([`SHOWCASE.md`](SHOWCASE.md)); recording and committing the GIF is a later owner step.
+
 ## Product Owner decisions (2026-12-08)
 - **C2 / H02 (time contract): option A.** A grant or approval is valid if it was valid at the authorization linearization point:
   - the point is the final check inside T4, after all locks are held, measured with the database clock;

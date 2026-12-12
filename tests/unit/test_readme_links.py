@@ -1,7 +1,8 @@
 """TASK-032 (P4-C2 docs): the README quickstart.
 
 - every relative link of README.md (and of CHANGELOG.md, SECURITY.md, docs/RELEASE.md,
-  which it links to) resolves to a file or directory of the repository;
+  which it links to, and of its Spanish translation README.es.md, TASK-034) resolves to
+  a file or directory of the repository;
 - every UUID the quickstart sends is the seeded id of the order its comment names
   (`agentguard.seed.seed_id`), so the commands work on a freshly seeded dev stack;
 - the commands use the real routes, tool name and headers, and no credential: keys come
@@ -18,7 +19,7 @@ import pytest
 from agentguard.seed import seed_id
 
 ROOT = Path(__file__).resolve().parents[2]
-LINKED_DOCS = ("README.md", "CHANGELOG.md", "SECURITY.md", "docs/RELEASE.md")
+LINKED_DOCS = ("README.md", "README.es.md", "CHANGELOG.md", "SECURITY.md", "docs/RELEASE.md")
 _LINK = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 

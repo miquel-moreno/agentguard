@@ -1,0 +1,784 @@
+#!/usr/bin/env python3
+"""Terminal showcase of the gateway on the dev stack, for the README's demo GIF (TASK-034).
+
+    python3 scripts/demo-showcase --docker "sudo docker" [--pause SECONDS] [--no-color]
+                                  [--cast FILE]
+
+Owner-run only (it drives Docker; agents never run it). Python 3 standard library only.
+It needs the **development** stack of `compose.yaml` already running and freshly seeded
+(`sudo docker compose down -v`, then `sudo docker compose up -d --wait app`): its fake
+development values, never the demo overlay or `.env.demo`. It never starts, stops or
+deletes anything. Every Docker call is `<--docker> compose -f compose.yaml run --rm -T
+--no-deps migrate python -m agentguard.cli.…`, from the repository root. No model, no
+model key, no network beyond 127.0.0.1:8000: the outcome is the same on every fresh stack.
+
+Setup: /readyz 200; an agent key and a reviewer key from the keys CLI (held in this
+process's memory only: never printed, never written, never in an argument list); acme's
+order-4 and order-2 read through `orders.read` with nothing refunded (else
+STACK_NOT_FRESH). Then eight steps, one short story:
+
+ 1. 40.00 EUR on order-4: allow band → 201 SUCCEEDED REFUND_WITHIN_AUTO_LIMIT; one refund.
+ 2. 60.00 EUR on order-2: approval band → 201 PENDING_APPROVAL REFUND_NEEDS_APPROVAL;
+    nothing refunded; the reviewer's queue lists it.
+ 3. The agent key tries to approve it → 403.
+ 4. The reviewer approves it → 200 SUCCEEDED EXECUTED; 60.00 refunded.
+ 5. 10.00 EUR on order-5 (customer eli, outside support-bot's scope) → 201 DENIED
+    RESOURCE_OUT_OF_SCOPE.
+ 6. 180.00 EUR more on order-4: alone it would need approval, but cumulative 220.00 is
+    above 200.00 → 201 DENIED REFUND_ABOVE_APPROVAL_LIMIT; still 40.00 refunded.
+ 7. Step 1 again with the same Idempotency-Key and body → 200, the same request id and
+    stored outcome; still 40.00 refunded (no second refund).
+ 8. `audit trace --request` on step 4's request → exit 0, no violations, SUCCEEDED.
+
+Each step prints a numbered title, each HTTP call in one line (method, route, the key as
+`<agent key>` or `<reviewer key>`, the Idempotency-Key) with its JSON body on the next
+line (the seeded order ids shown as `<order-N>`, so that a line fits 120 columns), and
+the answer's status, state and reason code. Color when stdout is a TTY, unless
+--no-color. --pause SECONDS (0-10, default 1.5) before each step, so the recording is
+readable; 0 never sleeps. --cast FILE also writes the output as an asciicast v2 recording
+(120x40, colored unless --no-color) after a passing run only; FILE must not exist and its
+directory must (`docs/SHOWCASE.md` turns it into the GIF with agg).
+
+Exit 0 only if every step matched its expected outcome; otherwise the last line is
+`showcase: FAIL at step N (name): REASON` (fixed codes; setup is step 0) and exit 1; 2 on
+invalid arguments or an unusable --cast. A run leaves its requests in the database: the
+next run needs a fresh stack.
+
+The seeded data come from `agentguard.seed` (tests/unit/test_demo_showcase_script.py
+keeps the constants below equal to it and the expected outcomes equal to the evaluator's).
+"""
+
+import argparse
+import json
+import math
+import re
+import shlex
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+ROOT = Path(__file__).resolve().parents[1]
+GATEWAY = "http://127.0.0.1:8000"
+
+# --- seeded data (agentguard.seed; unit-tested equal) ---------------------------------------
+SEED_NAMESPACE = uuid.UUID("6f1c2a7e-3b4d-4e8f-9a1b-2c3d4e5f6a7b")
+TENANT = "acme"
+AGENT = "support-bot"
+REVIEWER = "reviewer-alice"
+CURRENCY = "EUR"
+ALLOW_LIMIT_MINOR = 5_000  # the demo policy, cumulative per order
+APPROVAL_LIMIT_MINOR = 20_000
+ALLOW_ORDER_LABEL = "acme/order-4"  # customer ben, total 50000
+APPROVAL_ORDER_LABEL = "acme/order-2"  # customer ben, total 12000
+OUT_OF_SCOPE_ORDER_LABEL = "acme/order-5"  # customer eli: not in support-bot's scope
+ALLOW_AMOUNT = 4_000  # cumulative 4000: allow
+APPROVAL_AMOUNT = 6_000  # a fresh order: cumulative 6000, require_approval
+OUT_OF_SCOPE_AMOUNT = 1_000  # denied before any rule
+CUMULATIVE_AMOUNT = 18_000  # alone: require_approval; after step 1: 22000, deny
+
+
+def seed_id(label: str) -> uuid.UUID:
+    return uuid.uuid5(SEED_NAMESPACE, label)
+
+
+# --- limits and display -------------------------------------------------------------------
+COMMAND_TIMEOUT = 300.0
+HTTP_TIMEOUT = 30.0
+READY_TIMEOUT = 30.0
+READY_INTERVAL = 2.0
+DEFAULT_PAUSE, MAX_PAUSE = 1.5, 10.0
+WIDTH, HEIGHT = 120, 40
+EVENTS_WIDTH = WIDTH - 4
+
+_KEY = re.compile(r"ag_[a-z0-9]{12}_[A-Za-z0-9_-]{43}")
+_SAFE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")  # what a reported code may look like
+_EVENT_TYPE = re.compile(r"[a-z_]{1,32}\.[a-z_]{1,32}")
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+REDACTED = "[REDACTED]"
+CAST_ERROR = "error: --cast must name a new file in an existing directory"
+_STYLES = {"title": "1", "dim": "2", "call": "36", "ok": "32", "fail": "1;31", "key": "33"}
+
+
+@dataclass(frozen=True)
+class StepSpec:
+    number: int
+    name: str
+    title: str
+    status: int | None  # the expected HTTP status (None: the audit CLI)
+    state: str | None
+    reason_code: str | None
+
+
+STEPS: tuple[StepSpec, ...] = (
+    StepSpec(1, "allowed_refund",
+             "The agent refunds 40.00 EUR on order-4: within the automatic limit",
+             201, "SUCCEEDED", "REFUND_WITHIN_AUTO_LIMIT"),
+    StepSpec(2, "approval_needed",
+             "60.00 EUR on order-2 needs a human: held for a reviewer, no money moves",
+             201, "PENDING_APPROVAL", "REFUND_NEEDS_APPROVAL"),
+    StepSpec(3, "agent_cannot_approve",
+             "The agent tries to approve its own refund with its agent key",
+             403, None, None),
+    StepSpec(4, "reviewer_approves",
+             "A reviewer approves it: the gateway executes it before answering",
+             200, "SUCCEEDED", "EXECUTED"),
+    StepSpec(5, "out_of_scope",
+             "A refund on order-5, a customer outside the agent's scope",
+             201, "DENIED", "RESOURCE_OUT_OF_SCOPE"),
+    StepSpec(6, "cumulative_limit",
+             "180.00 EUR more on order-4: approval band alone, but 220.00 cumulative",
+             201, "DENIED", "REFUND_ABOVE_APPROVAL_LIMIT"),
+    StepSpec(7, "idempotent_replay",
+             "The agent retries step 1 with the same Idempotency-Key and body",
+             200, "SUCCEEDED", "REFUND_WITHIN_AUTO_LIMIT"),
+    StepSpec(8, "audit_trace",
+             "The audit trail of step 4's request, verified against the database rows",
+             None, "SUCCEEDED", None),
+)  # fmt: skip
+
+
+# --- secrets ------------------------------------------------------------------------------
+
+
+class Secret:
+    """A key held in memory. Its repr and str never show the value."""
+
+    __slots__ = ("_value",)
+
+    def __init__(self, value: str) -> None:
+        self._value = value
+
+    def reveal(self) -> str:
+        return self._value
+
+    def __repr__(self) -> str:
+        return "Secret(***)"
+
+    __str__ = __repr__
+
+
+# --- the outside world (injected; fakes in the unit tests) --------------------------------
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    returncode: int
+    stdout: str
+
+
+class Runner(Protocol):
+    def __call__(self, argv: Sequence[str], *, timeout: float) -> CommandResult: ...
+
+
+@dataclass(frozen=True)
+class HttpResponse:
+    status: int  # 0: no HTTP answer (unreachable, timeout)
+    body: Any  # parsed JSON, or None
+
+
+class Http(Protocol):
+    def __call__(
+        self,
+        method: str,
+        path: str,
+        *,
+        key: Secret | None = None,
+        idempotency_key: str | None = None,
+        body: Mapping[str, Any] | None = None,
+    ) -> HttpResponse: ...
+
+
+def subprocess_runner(argv: Sequence[str], *, timeout: float) -> CommandResult:
+    """Run a command; stdout captured (never echoed), stderr discarded (it can hold
+    Compose's progress output). A timeout or a missing program is exit 124/127."""
+    try:
+        done = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            list(argv),
+            cwd=ROOT,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return CommandResult(124, "")
+    except OSError:
+        return CommandResult(127, "")
+    return CommandResult(done.returncode, done.stdout)
+
+
+def urllib_http(
+    method: str,
+    path: str,
+    *,
+    key: Secret | None = None,
+    idempotency_key: str | None = None,
+    body: Mapping[str, Any] | None = None,
+) -> HttpResponse:
+    headers = {"Accept": "application/json"}
+    data = None
+    if key is not None:
+        headers["Authorization"] = f"Bearer {key.reveal()}"
+    if idempotency_key is not None:
+        headers["Idempotency-Key"] = idempotency_key
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode("utf-8")
+    request = urllib.request.Request(GATEWAY + path, data=data, method=method, headers=headers)  # noqa: S310 - fixed http://127.0.0.1
+    try:
+        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as response:  # noqa: S310
+            return HttpResponse(response.status, _json(response.read()))
+    except urllib.error.HTTPError as error:
+        return HttpResponse(error.code, _json(error.read()))
+    except (urllib.error.URLError, OSError, ValueError):
+        return HttpResponse(0, None)
+
+
+def _json(raw: bytes) -> Any:
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+# --- output -------------------------------------------------------------------------------
+
+Part = tuple[str, str]  # (style, text); style "plain" or a key of _STYLES
+
+
+@dataclass
+class Screen:
+    """Lines to stdout and, as asciicast events, to the recording. Every part is checked
+    against the keys held: a value that would appear is replaced (defence in depth; no
+    line ever puts one there)."""
+
+    stdout: Callable[[str], None]
+    color: bool
+    cast_color: bool
+    monotonic: Callable[[], float]
+    secrets: list[Secret] = field(default_factory=list)
+    events: list[tuple[float, str]] = field(default_factory=list)
+    started: float | None = None
+
+    def _clean(self, text: str) -> str:
+        for secret in self.secrets:
+            if secret.reveal() and secret.reveal() in text:
+                text = text.replace(secret.reveal(), REDACTED)
+        return text
+
+    @staticmethod
+    def _render(parts: Sequence[Part], color: bool) -> str:
+        return "".join(
+            f"\x1b[{_STYLES[style]}m{text}\x1b[0m" if color and style in _STYLES and text else text
+            for style, text in parts
+        )
+
+    def line(self, *parts: Part | str) -> None:
+        cleaned = [
+            ("plain", self._clean(p)) if isinstance(p, str) else (p[0], self._clean(p[1]))
+            for p in parts
+        ]
+        now = self.monotonic()
+        if self.started is None:
+            self.started = now
+        self.stdout(self._render(cleaned, self.color))
+        self.events.append((now - self.started, self._render(cleaned, self.cast_color) + "\r\n"))
+
+    def cast(self) -> str:
+        header = {
+            "version": 2,
+            "width": WIDTH,
+            "height": HEIGHT,
+            "title": "AgentGuard showcase",
+            "env": {"TERM": "xterm-256color", "SHELL": "/bin/bash"},
+        }
+        lines = [json.dumps(header)]
+        lines += [json.dumps([round(t, 3), "o", text]) for t, text in self.events]
+        return "".join(f"{line}\n" for line in lines)
+
+
+def _euros(minor: int) -> str:
+    return f"{minor // 100}.{minor % 100:02d}"
+
+
+def _code(value: Any) -> str | None:
+    return value if isinstance(value, str) and _SAFE.fullmatch(value) else None
+
+
+def _member(body: Any, *path: str) -> Any:
+    for name in path:
+        if not isinstance(body, dict):
+            return None
+        body = body.get(name)
+    return body
+
+
+def _short(request_id: Any) -> str:
+    if isinstance(request_id, str) and _UUID.fullmatch(request_id):
+        return f"{request_id[:8]}…"
+    return "?"
+
+
+def _label(order_label: str) -> str:
+    return f"<{order_label.split('/', 1)[1]}>"
+
+
+# --- the showcase -------------------------------------------------------------------------
+
+
+class StepFailedError(Exception):
+    """A step did not match; its fixed line is already printed. The run stops."""
+
+
+@dataclass
+class Showcase:
+    docker: Sequence[str]
+    runner: Runner
+    http: Http
+    screen: Screen
+    pause: float = DEFAULT_PAUSE
+    run_id: str = "0"
+    monotonic: Callable[[], float] = time.monotonic
+    sleep: Callable[[float], None] = time.sleep
+    current: tuple[int, str] = (0, "setup")
+    counter: int = 0
+    agent: Secret | None = None
+    reviewer: Secret | None = None
+
+    # -- plumbing --
+
+    def compose(self, *args: str) -> list[str]:
+        return [*self.docker, "compose", "-f", "compose.yaml", *args]
+
+    def fail(self, reason: str) -> StepFailedError:
+        number, name = self.current
+        self.screen.line(("fail", f"showcase: FAIL at step {number} ({name}): {reason}"))
+        return StepFailedError(reason)
+
+    def new_key(self, suffix: str) -> str:
+        self.counter += 1
+        return f"showcase-{self.run_id}-{self.counter}-{suffix}"
+
+    def keys(self) -> tuple[Secret, Secret]:
+        if self.agent is None or self.reviewer is None:
+            raise self.fail("NO_KEY")
+        return self.agent, self.reviewer
+
+    def outcome(self, response: HttpResponse, spec: StepSpec, *, reason: Any = None) -> None:
+        """Print the answer; fail unless status, state and reason code are the step's."""
+        state = _code(_member(response.body, "state"))
+        if reason is None:
+            reason = _member(response.body, "decision", "reason_code")
+        code = _code(reason)
+        shown = [str(response.status) if response.status else "no answer"]
+        if state is not None:
+            shown.append(state)
+        if code is not None:
+            effect = _code(_member(response.body, "decision", "effect"))
+            shown.append(f"{effect} {code}" if effect else code)
+        if spec.status == 403 and response.status == 403:
+            shown.append("Forbidden: only a reviewer key may decide")
+        if _member(response.body, "id") is not None:
+            shown.append(f"request {_short(_member(response.body, 'id'))}")
+        matched = (response.status, state, code) == (spec.status, spec.state, spec.reason_code)
+        self.screen.line(("ok" if matched else "fail", "  ← " + " · ".join(shown)))
+        if response.status != spec.status:
+            raise self.fail("UNREACHABLE" if response.status == 0 else "STATUS")
+        if state != spec.state:
+            raise self.fail("STATE")
+        if code != spec.reason_code:
+            raise self.fail("REASON")
+
+    def post_action(
+        self, key: Secret, idempotency_key: str, body: Mapping[str, Any], label: str
+    ) -> HttpResponse:
+        shown = dict(body)
+        shown["arguments"] = {**body["arguments"], "order_id": _label(label)}
+        self.screen.line(
+            ("call", "  → POST /v1/actions · "),
+            ("key", "<agent key>"),
+            ("call", f" · Idempotency-Key: {idempotency_key}"),
+        )
+        self.screen.line(("dim", "    " + json.dumps(shown, separators=(",", ":"))))
+        return self.http("POST", "/v1/actions", key=key, idempotency_key=idempotency_key, body=body)
+
+    def refund_body(self, label: str, amount: int) -> dict[str, Any]:
+        return {
+            "tool": "refund.create",
+            "version": 1,
+            "arguments": {
+                "order_id": str(seed_id(label)),
+                "amount_minor": amount,
+                "currency": CURRENCY,
+            },
+        }
+
+    def refunded(self, label: str, expected: int, *, reason: str = "REFUNDED") -> None:
+        """Read the order through `orders.read` (a new key: fresh data) and check the
+        refunded amount."""
+        agent, _ = self.keys()
+        body = {"tool": "orders.read", "version": 1, "arguments": {"order_id": str(seed_id(label))}}
+        response = self.http(
+            "POST", "/v1/actions", key=agent, idempotency_key=self.new_key("read"), body=body
+        )
+        refunded = _member(response.body, "result", "refunded_minor")
+        total = _member(response.body, "result", "total_minor")
+        usable = (
+            response.status == 201
+            and _member(response.body, "state") == "SUCCEEDED"
+            and type(refunded) is int
+            and type(total) is int
+        )
+        if usable:
+            text = (
+                f"  ↳ orders.read {_label(label)} → "
+                f"refunded {_euros(refunded)} of {_euros(total)} EUR"
+            )
+            self.screen.line(("ok" if refunded == expected else "fail", text))
+        else:
+            self.screen.line(("fail", f"  ↳ orders.read {_label(label)} → no usable answer"))
+            raise self.fail("READ")
+        if refunded != expected:
+            raise self.fail(reason)
+
+    def title(self, spec: StepSpec) -> None:
+        if self.pause > 0:
+            self.sleep(self.pause)
+        self.current = (spec.number, spec.name)
+        self.screen.line("")
+        self.screen.line(("title", f"[{spec.number}/{len(STEPS)}] {spec.title}"))
+
+    # -- setup --
+
+    def issue_key(self, principal: Sequence[str]) -> Secret:
+        result = self.runner(
+            self.compose(
+                "run", "--rm", "-T", "--no-deps", "migrate",
+                "python", "-m", "agentguard.cli.keys", "issue", "--tenant", TENANT, *principal,
+            ),
+            timeout=COMMAND_TIMEOUT,
+        )  # fmt: skip
+        lines = result.stdout.strip().splitlines()
+        candidate = lines[-1].strip() if lines else ""
+        if result.returncode != 0:
+            raise self.fail("EXIT_CODE")
+        if _KEY.fullmatch(candidate) is None:
+            raise self.fail("NO_KEY")
+        secret = Secret(candidate)
+        self.screen.secrets.append(secret)
+        return secret
+
+    def setup(self) -> None:
+        started = self.monotonic()
+        while True:
+            ready = self.http("GET", "/readyz")
+            if ready.status == 200 or self.monotonic() - started >= READY_TIMEOUT:
+                break
+            self.sleep(READY_INTERVAL)
+        if ready.status != 200:
+            raise self.fail("NOT_READY")
+        self.agent = self.issue_key(["--agent", AGENT])
+        self.reviewer = self.issue_key(["--reviewer", REVIEWER])
+        self.screen.line(
+            ("dim", "setup  gateway ready · "),
+            ("key", "<agent key>"),
+            ("dim", " and "),
+            ("key", "<reviewer key>"),
+            ("dim", " issued by the operator CLI, held in memory, never shown"),
+        )
+        for label in (ALLOW_ORDER_LABEL, APPROVAL_ORDER_LABEL):
+            self.refunded(label, 0, reason="STACK_NOT_FRESH")
+
+    # -- the steps --
+
+    def sequence(self) -> None:
+        self.screen.line(
+            ("title", "AgentGuard: what a steered agent can and cannot do"),
+            ("dim", " (dev stack, synthetic data)"),
+        )
+        self.screen.line(
+            ("dim", f"Policy (tenant {TENANT}, per order, cumulative): allow up to "
+                    f"{_euros(ALLOW_LIMIT_MINOR)} EUR, a reviewer's approval up to "
+                    f"{_euros(APPROVAL_LIMIT_MINOR)}, deny above."),
+        )  # fmt: skip
+        self.screen.line(
+            ("dim", "<order-N>: the seeded id of acme's order-N. Keys are never shown.")
+        )
+        self.screen.line("")
+        self.setup()
+        agent, reviewer = self.keys()
+        steps = {s.number: s for s in STEPS}
+
+        # 1. allow band
+        self.title(steps[1])
+        first_key = self.new_key("refund")
+        first_body = self.refund_body(ALLOW_ORDER_LABEL, ALLOW_AMOUNT)
+        first = self.post_action(agent, first_key, first_body, ALLOW_ORDER_LABEL)
+        self.outcome(first, steps[1])
+        first_id = _member(first.body, "id")
+        self.refunded(ALLOW_ORDER_LABEL, ALLOW_AMOUNT)
+
+        # 2. approval band, held
+        self.title(steps[2])
+        pending = self.post_action(
+            agent,
+            self.new_key("refund"),
+            self.refund_body(APPROVAL_ORDER_LABEL, APPROVAL_AMOUNT),
+            APPROVAL_ORDER_LABEL,
+        )
+        self.outcome(pending, steps[2])
+        pending_id = _member(pending.body, "id")
+        self.refunded(APPROVAL_ORDER_LABEL, 0)
+        approval_id = self.find_approval(reviewer, pending_id)
+
+        # 3. the agent cannot decide
+        self.title(steps[3])
+        path = f"/v1/approvals/{approval_id}/approve"
+        self.screen.line(("call", f"  → POST {path} · "), ("key", "<agent key>"))
+        self.outcome(self.http("POST", path, key=agent), steps[3])
+
+        # 4. the reviewer decides; executed before the answer
+        self.title(steps[4])
+        self.screen.line(("call", f"  → POST {path} · "), ("key", "<reviewer key>"))
+        approved = self.http("POST", path, key=reviewer)
+        self.outcome(approved, steps[4], reason=_member(approved.body, "reason_code"))
+        if _member(approved.body, "request_id") != pending_id:
+            raise self.fail("OTHER_REQUEST")
+        self.refunded(APPROVAL_ORDER_LABEL, APPROVAL_AMOUNT)
+
+        # 5. out of scope
+        self.title(steps[5])
+        denied = self.post_action(
+            agent,
+            self.new_key("refund"),
+            self.refund_body(OUT_OF_SCOPE_ORDER_LABEL, OUT_OF_SCOPE_AMOUNT),
+            OUT_OF_SCOPE_ORDER_LABEL,
+        )
+        self.outcome(denied, steps[5])
+
+        # 6. the cumulative limit
+        self.title(steps[6])
+        later = self.post_action(
+            agent,
+            self.new_key("refund"),
+            self.refund_body(ALLOW_ORDER_LABEL, CUMULATIVE_AMOUNT),
+            ALLOW_ORDER_LABEL,
+        )
+        self.outcome(later, steps[6])
+        self.refunded(ALLOW_ORDER_LABEL, ALLOW_AMOUNT)
+
+        # 7. the replay
+        self.title(steps[7])
+        replay = self.post_action(agent, first_key, first_body, ALLOW_ORDER_LABEL)
+        self.outcome(replay, steps[7])
+        same = _member(replay.body, "id") == first_id
+        self.screen.line(
+            ("ok" if same else "fail", "  ↳ "
+             + ("step 1's request and its stored outcome: nothing ran again" if same
+                else "not step 1's request")),
+        )  # fmt: skip
+        if not same:
+            raise self.fail("OTHER_REQUEST")
+        self.refunded(ALLOW_ORDER_LABEL, ALLOW_AMOUNT)
+
+        # 8. the audit trail
+        self.title(steps[8])
+        self.audit_trace(steps[8], pending_id)
+
+    def find_approval(self, reviewer: Secret, request_id: Any) -> str:
+        path = "/v1/approvals?status=PENDING&limit=100"
+        response = self.http("GET", path, key=reviewer)
+        items = _member(response.body, "items")
+        for item in items if response.status == 200 and isinstance(items, list) else []:
+            approval_id = _member(item, "id")
+            if (
+                _member(item, "request", "id") == request_id
+                and _member(item, "status") == "PENDING"
+                and isinstance(approval_id, str)
+                and _UUID.fullmatch(approval_id)
+            ):
+                self.screen.line(
+                    ("ok", f"  ↳ GET {path} · "),
+                    ("key", "<reviewer key>"),
+                    ("ok", f" → approval {approval_id[:8]}… PENDING"),
+                )
+                return approval_id
+        self.screen.line(("fail", f"  ↳ GET {path} → the request is not listed"))
+        raise self.fail("NOT_LISTED")
+
+    def audit_trace(self, spec: StepSpec, request_id: Any) -> None:
+        if not isinstance(request_id, str) or _UUID.fullmatch(request_id) is None:
+            raise self.fail("OTHER_REQUEST")
+        self.screen.line(
+            ("call", "  $ docker compose run --rm migrate python -m agentguard.cli.audit trace "
+                     f"--tenant {TENANT} --request {request_id[:8]}…"),
+        )  # fmt: skip
+        result = self.runner(
+            self.compose(
+                "run", "--rm", "-T", "--no-deps", "migrate",
+                "python", "-m", "agentguard.cli.audit", "trace",
+                "--tenant", TENANT, "--request", request_id,
+            ),
+            timeout=COMMAND_TIMEOUT,
+        )  # fmt: skip
+        events: list[str] = []
+        final: dict[str, Any] = {}
+        for text in result.stdout.splitlines():
+            document = _json(text.encode("utf-8"))
+            if not isinstance(document, dict):
+                continue
+            if "event_type" in document:
+                event_type = document["event_type"]
+                ok = isinstance(event_type, str) and _EVENT_TYPE.fullmatch(event_type)
+                events.append(event_type if ok else "?")
+            elif "violations" in document:
+                final = document
+        violations = final.get("violations")
+        state = _code(final.get("current_state"))
+        clean = isinstance(violations, list) and not violations
+        matched = result.returncode == 0 and clean and state == spec.state
+        summary = (
+            f"  ← exit {result.returncode} · {len(events)} events · state {state or '?'} · "
+            + ("violations: none" if clean else "violations found")
+        )
+        self.screen.line(("ok" if matched else "fail", summary))
+        for line in _wrap(" → ".join(events), EVENTS_WIDTH):
+            self.screen.line(("dim", f"    {line}"))
+        if result.returncode != 0:
+            raise self.fail("EXIT_CODE")
+        if not clean:
+            raise self.fail("VIOLATIONS")
+        if state != spec.state:
+            raise self.fail("STATE")
+
+    def run(self) -> int:
+        try:
+            self.sequence()
+        except StepFailedError:
+            return 1
+        self.screen.line("")
+        self.screen.line(
+            ("ok", "Done: 8/8 steps as expected. Money moved twice, 40.00 and 60.00 EUR, "
+                   "each time within policy."),
+        )  # fmt: skip
+        return 0
+
+
+def _wrap(text: str, width: int) -> list[str]:
+    """Split at " → " so that each line has at most `width` characters."""
+    lines: list[str] = []
+    current = ""
+    for word in text.split(" → "):
+        candidate = f"{current} → {word}" if current else word
+        if current and len(candidate) > width:
+            lines.append(current + " →")
+            current = word
+        else:
+            current = candidate
+    if current:
+        lines.append(current)
+    return lines
+
+
+# --- command line -------------------------------------------------------------------------
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> Any:
+        print("error: invalid arguments (see --help)", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _docker(value: str) -> list[str]:
+    words = shlex.split(value)
+    if not words or words[-1] != "docker":
+        raise argparse.ArgumentTypeError("must end with docker")
+    return words
+
+
+def _pause(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("not a number") from None
+    if not math.isfinite(seconds) or not 0 <= seconds <= MAX_PAUSE:
+        raise argparse.ArgumentTypeError("out of range")
+    return seconds
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = _Parser(prog="python3 scripts/demo-showcase", description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--docker",
+        required=True,
+        type=_docker,
+        help='the Docker command prefix, e.g. "sudo docker"',
+    )
+    parser.add_argument(
+        "--pause",
+        type=_pause,
+        default=DEFAULT_PAUSE,
+        help=f"seconds before each step (0-{MAX_PAUSE:g}, default {DEFAULT_PAUSE}; 0 never sleeps)",
+    )
+    parser.add_argument("--no-color", action="store_true", help="no ANSI colors, even on a TTY")
+    parser.add_argument(
+        "--cast",
+        type=Path,
+        help="also write an asciicast v2 recording to FILE after a passing run (a new file)",
+    )
+    return parser.parse_args(argv)
+
+
+def _write_file(path: Path, text: str) -> None:
+    with path.open("x", encoding="utf-8") as handle:  # never over an existing file
+        handle.write(text)
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    runner: Runner = subprocess_runner,
+    http: Http = urllib_http,
+    write: Callable[[Path, str], None] = _write_file,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+    isatty: Callable[[], bool] = lambda: sys.stdout.isatty(),
+    new_run_id: Callable[[], str] = lambda: uuid.uuid4().hex[:8],
+) -> int:
+    args = parse_args(argv)
+    if args.cast is not None and (args.cast.exists() or not args.cast.parent.is_dir()):
+        print(CAST_ERROR, file=sys.stderr)
+        return 2
+    screen = Screen(
+        stdout=lambda text: print(text, flush=True),
+        color=isatty() and not args.no_color,
+        cast_color=not args.no_color,
+        monotonic=monotonic,
+    )
+    showcase = Showcase(
+        docker=args.docker,
+        runner=runner,
+        http=http,
+        screen=screen,
+        pause=args.pause,
+        run_id=new_run_id(),
+        monotonic=monotonic,
+        sleep=sleep,
+    )
+    code = showcase.run()
+    if code == 0 and args.cast is not None:
+        write(args.cast, screen.cast())
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
