@@ -4,7 +4,7 @@ All notable changes to AgentGuard. The phases and tasks are tracked in
 [`docs/ROADMAP.md`](docs/ROADMAP.md) and [`docs/STATUS.md`](docs/STATUS.md); each task is
 one commit.
 
-## 0.1.1 (unreleased)
+## 0.1.1 (2026-12-12)
 
 Corrections after the independent post-release review of v0.1.0
 ([`docs/audits/2026-12-12_v0.1.0_post_release_review_result.md`](docs/audits/2026-12-12_v0.1.0_post_release_review_result.md):

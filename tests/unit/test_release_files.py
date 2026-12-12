@@ -4,9 +4,10 @@
   names the project;
 - the version is 0.1.1 (TASK-035), `pyproject.toml` declares the license as the SPDX
   expression `Apache-2.0` with LICENSE and NOTICE as license files (TASK-033), and
-  CHANGELOG.md has its `0.1.1 (unreleased)` entry first (TASK-035: the PR-01 fix, the
-  claims, the evidence clarification, branch protection), then the released
-  `0.1.0 (2026-12-12)` entry, Phases 0-4, the real-model run and the SHA pins;
+  CHANGELOG.md has its `0.1.1 (2026-12-12)` entry first (TASK-035: the PR-01 fix, the
+  claims, the evidence clarification, branch protection; dated in TASK-035b), then the
+  released `0.1.0 (2026-12-12)` entry, Phases 0-4, the real-model run and the SHA pins,
+  and the word "unreleased" nowhere;
 - SECURITY.md: private advisory reporting, synthetic demo scope, no bounty;
 - docs/RELEASE.md names the four CI jobs exactly as `.github/workflows/ci.yml` does (the
   required checks of branch protection), the v0.1.0 checklist in the owner's order
@@ -185,9 +186,9 @@ def test_the_changelog_has_the_dated_0_1_0_entry_for_phases_0_to_4() -> None:
     changelog = _text("CHANGELOG.md")
     assert changelog.startswith("# Changelog\n")
     headings = re.findall(r"^## (.+)$", changelog, flags=re.MULTILINE)
-    assert headings[:2] == ["0.1.1 (unreleased)", "0.1.0 (2026-12-12)"]  # TASK-035
+    assert headings[:2] == ["0.1.1 (2026-12-12)", "0.1.0 (2026-12-12)"]  # TASK-035b
+    assert "unreleased" not in changelog.lower()  # both entries released (TASK-035b)
     entry = changelog.split("## 0.1.0 (2026-12-12)", 1)[1].split("\n## ", 1)[0]
-    assert "unreleased" not in entry.lower()  # 0.1.0 stays as released
     for phase in ("Phase 0", "Phase 1", "Phase 2", "Phase 3", "Phase 4"):
         assert phase in entry, phase
     assert "docs/evidence/2026-12-12_P4-B3_real_model_run.md" in entry  # the real-model run
@@ -196,7 +197,7 @@ def test_the_changelog_has_the_dated_0_1_0_entry_for_phases_0_to_4() -> None:
 
 def test_the_changelog_has_the_0_1_1_entry() -> None:
     changelog = _text("CHANGELOG.md")
-    entry = changelog.split("## 0.1.1 (unreleased)", 1)[1].split("\n## 0.1.0 ", 1)[0]
+    entry = changelog.split("## 0.1.1 (2026-12-12)", 1)[1].split("\n## 0.1.0 ", 1)[0]
     for phrase in (
         "PR-01",
         "NEEDS_RECONCILIATION",

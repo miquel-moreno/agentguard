@@ -143,7 +143,7 @@ isolation probe, the real-model run and its cost: [`docs/DEMO.md`](docs/DEMO.md)
 ## Project status
 
 **v0.1.0** (2026-12-12; [`CHANGELOG.md`](CHANGELOG.md), release steps in
-[`docs/RELEASE.md`](docs/RELEASE.md)); v0.1.1 (unreleased) corrects the demo agent's
+[`docs/RELEASE.md`](docs/RELEASE.md)); v0.1.1 (released 2026-12-12) corrects the demo agent's
 recovery and these claims after the post-release review. Phases 0-3 (the gateway, the
 executor, approvals, revocation, the reconciler, the audit trail) went through an
 external audit, a second review and a closing review (passed with reservations,

@@ -157,7 +157,7 @@ Secretos generados, la sonda de aislamiento, la ejecución con el modelo real y 
 ## Estado del proyecto
 
 **v0.1.0** (2026-12-12; [`CHANGELOG.md`](CHANGELOG.md), pasos de la release en
-[`docs/RELEASE.md`](docs/RELEASE.md)); la v0.1.1 (sin publicar) corrige la recuperación
+[`docs/RELEASE.md`](docs/RELEASE.md)); la v0.1.1 (publicada el 2026-12-12) corrige la recuperación
 del agente de demostración y estas afirmaciones tras la revisión posterior a la release.
 Las fases 0-3 (el gateway, el executor, las aprobaciones, la revocación, el
 reconciliador, el registro de auditoría) pasaron una auditoría externa, una segunda
