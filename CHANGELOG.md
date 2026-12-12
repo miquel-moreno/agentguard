@@ -4,6 +4,54 @@ All notable changes to AgentGuard. The phases and tasks are tracked in
 [`docs/ROADMAP.md`](docs/ROADMAP.md) and [`docs/STATUS.md`](docs/STATUS.md); each task is
 one commit.
 
+## 0.1.1 (unreleased)
+
+Corrections after the independent post-release review of v0.1.0
+([`docs/audits/2026-12-12_v0.1.0_post_release_review_result.md`](docs/audits/2026-12-12_v0.1.0_post_release_review_result.md):
+OK WITH CORRECTIONS, no critical or high finding). Synthetic data and effects only, as
+before. Nothing changes in the gateway, the executor, the database or the policy.
+
+### Fixed
+
+- **The demo agent never makes an uncertain intent final through a later rejection**
+  (PR-01, TASK-035, ADR-003 Amendment 6). After an attempt whose outcome was unknown, a
+  later 401/403/other 4xx or 409 for the same intent used to be recorded as final; the
+  duplicate guard then let an identical refund through under a new key. Now the
+  reference client returns `NotConfirmed` (`PRIOR_ATTEMPT_UNCERTAIN`) when a rejection
+  follows an ambiguous attempt within one call, and the agent's journal records such an
+  answer as `NEEDS_RECONCILIATION`: not final, the guard engaged, recovery replaying the
+  stored key and bytes until a validated answer about the original request settles it.
+  A fresh rejection is final as before. Regressions:
+  `tests/regressions/test_post_release_reproductions.py` (the reviewer's reproduction),
+  unit tests and the integration test I5 (a committed send whose answer is lost, a
+  revoked key, a new key for the same agent, the same request replayed).
+- **The agent's journal is bound to its gateway** (schema version 2): a journal created
+  for another gateway URL is refused at start (exit 2); a version-1 journal is migrated
+  on first open, every row kept.
+
+### Documentation
+
+- README (English and Spanish): the opening states what AgentGuard does without promising
+  more than its contracts (at most one local effect per request; a replay of the same
+  scoped key is not a new request; the verifier and the SQL oracle detect specified
+  classes of inconsistency), with a note on the reservation prefix and the authorization
+  instant; the real-model run is described as one observed run, separate from the
+  deterministic tests that force the attack paths; the quickstart warns that the stack
+  is disposable, lists Python 3 and warns against shell tracing and shared hosts; the
+  egress proxy is described as a CONNECT destination allowlist with public-IP filtering
+  (PR-03 to PR-06).
+- [`docs/evidence/2026-12-12_P4-B3_clarification.md`](docs/evidence/2026-12-12_P4-B3_clarification.md):
+  what the real-model run establishes and its limits (PR-04); the raw evidence is
+  unchanged.
+- `.gitleaksignore`: the two TASK-029 fingerprints now carry their explanation (PR-08).
+
+### Release process
+
+- `main` is protected by a GitHub ruleset (the four CI jobs required, linear history, no
+  force push, no deletion, no bypass) and release tags by another (PR-02, P4-C2; the
+  repository is public since 2026-12-12). Pushes go to a branch first, then to `main`
+  once CI is green ([`docs/RELEASE.md`](docs/RELEASE.md)).
+
 ## 0.1.0 (2026-12-12)
 
 The first release: an authorization gateway for AI agent actions with a demo agent that

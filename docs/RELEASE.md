@@ -1,4 +1,4 @@
-# Releasing v0.1.0
+# Releasing v0.1.0 and v0.1.1
 
 Prepared in TASK-032 and ordered in TASK-033 (Phase 4, criteria P4-C1, P4-C2, P4-C3 of
 [`ROADMAP.md`](ROADMAP.md)). Every step here is **owner-run**: agents never push, tag,
@@ -19,10 +19,35 @@ The key was removed from `.env.demo` and revoked in the Console.
 
 ## 1. Branch protection for `main` (P4-C2)
 
-GitHub offers branch protection on a **private** repository only on paid plans (Pro,
-Team, Enterprise); on a public repository it is free. This repository is private on a
-free plan, so **P4-C2 comes after the repository is made public** (section 3, steps 5
-and 6). Until then the "Alternative control" below applies.
+**Done** (owner, 2026-12-12; post-release review PR-02). The repository was made public
+on 2026-12-12, and two GitHub rulesets are active:
+
+- **`main`** (ruleset id 29362853), target the default branch: **Restrict deletions**,
+  **Require linear history**, **Block force pushes**, **Require status checks to pass**
+  with the four CI jobs (`make verify (unit, ruff, mypy)`, `integration suite (docker
+  compose, PostgreSQL)`, `two-process smoke (gateway -> executor over TCP)`, `secret
+  scan (gitleaks, full history)`); bypass list empty.
+- **`release-tags`**, target the tags `v*`: restrict updates, restrict deletions, block
+  force pushes.
+
+The first protected push accepted: `9ab7f6b..6bd32f6`, after CI run #30 was green on
+`6bd32f6` (pushed first to the branch `ci-check`).
+
+**The owner's push flow is now two steps** (from Windows PowerShell, no tokens in WSL):
+
+```powershell
+git push origin HEAD:refs/heads/ci-check
+# wait for CI on that commit: all four checks green
+git push origin main
+```
+
+A push to `main` of a commit whose checks have not passed is refused by design.
+
+How the protection was set up, kept for reference. GitHub offers branch protection on a
+**private** repository only on paid plans (Pro, Team, Enterprise); on a public
+repository it is free. This repository was private on a free plan, so P4-C2 came after
+it was made public (section 3, steps 5 and 6); until then the "Alternative control"
+below applied.
 
 In the browser, on the repository: **Settings → Branches → Add classic branch protection
 rule** (or **Add rule** under "Branch protection rules"):
@@ -64,8 +89,8 @@ git push origin HEAD:main
 Record (in the release notes): the text of the rule's summary, the date, and the first
 push that the rule accepted.
 
-**Alternative control**, while the repository is private on a plan without branch
-protection (P4-C2: "otherwise, document the owner's alternative control"): the owner
+**Alternative control** (historical: it applied until 2026-12-12), while the repository
+was private on a plan without branch protection (P4-C2: "otherwise, document the owner's alternative control"): the owner
 pushes to `main` only from PowerShell, never uses `--force`, never deletes `main`, tags
 only a commit whose four checks are green, and records each push's CI run id in the
 release notes. Making the repository public (section 3, step 5) makes real branch
@@ -207,3 +232,27 @@ private, check the published identity, then make the repository public and prote
      reviewed like any other (section 2).
 
    PRs for `uv` are not affected by the pins: review them as in section 2.
+
+### The v0.1.1 checklist (TASK-035)
+
+v0.1.1 carries the corrections of the post-release review (PR-01, PR-03 to PR-06,
+PR-08; `CHANGELOG.md` "0.1.1"). Owner-run, in this order:
+
+1. Before the commit: `uv lock --check --offline` passes (the project's own version line
+   of `uv.lock` is `0.1.1`; if not, `uv lock`, which changes only that line) and
+   `make verify`; the
+   integration suite (`make verify-integration`, it includes the new test I5) and
+   `bash scripts/regression-proof --old 6bd32f6 --file
+   tests/regressions/test_post_release_reproductions.py` (every test FAIL@`6bd32f6`,
+   PASS@HEAD).
+2. Commit TASK-035; the CHANGELOG heading becomes `0.1.1 (<date>)` in the same commit or
+   in the release commit (and `tests/unit/test_release_files.py` with it).
+3. gitleaks on the host in `gitleaks git` mode with `.gitleaks.toml`, on the full
+   history: `no leaks found`, `exit=0`.
+4. The two-step push (section 1): `git push origin HEAD:refs/heads/ci-check`, CI green on
+   that SHA (all four jobs; record the run id), then `git push origin main`.
+5. The annotated tag on that SHA, `git tag -a v0.1.1 -m "AgentGuard v0.1.1"`, pushed with
+   `git push origin v0.1.1` (the `release-tags` ruleset protects it once pushed).
+6. The GitHub release from the tag, with release notes in English and in Spanish (the
+   `0.1.1` entry of `CHANGELOG.md` and its translation), and the release record: the
+   tagged SHA, the CI run id, the gitleaks result.

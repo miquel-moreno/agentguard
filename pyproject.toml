@@ -1,6 +1,6 @@
 [project]
 name = "agentguard"
-version = "0.1.0"
+version = "0.1.1"
 description = "AgentGuard modular monolith (FastAPI + PostgreSQL)."
 # PEP 639 (uv_build): an SPDX expression and the files shipped with the distribution
 # (TASK-033; tests/unit/test_release_files.py).

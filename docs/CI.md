@@ -168,9 +168,11 @@ logging policy (docs/LOGGING.md, "Scope").
    and the exact SHAs (`EXPECTED_PINS`), so a Dependabot PR that moves a pin updates that
    table in the same PR. Dependabot keeps the pins current: it updates the SHA and the
    comment.
-2. **Branch protection** on `main`, once the repository is public (free there; this
-   private repository is on a free plan): [`RELEASE.md`](RELEASE.md) §1 and §3 step 6
-   (P4-C2).
+2. **Branch protection** on `main`: **done** (owner, 2026-12-12, P4-C2, post-release
+   review PR-02; recorded in TASK-035). The repository is public since 2026-12-12;
+   rulesets `main` (the four jobs above as required checks, linear history, no force
+   push, no deletion, bypass list empty) and `release-tags` (`v*`). A push goes to the
+   branch `ci-check` first and to `main` once CI is green ([`RELEASE.md`](RELEASE.md) §1).
 3. Optionally pin `postgres:17` and the gitleaks image by digest, using the digests the
    first runs recorded in `versions.txt`.
 

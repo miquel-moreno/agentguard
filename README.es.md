@@ -4,16 +4,17 @@
 
 > La documentación técnica enlazada está en inglés.
 
-AgentGuard es un gateway de autorización para las acciones que un agente de IA pide hacer
-sobre un sistema de negocio: aquí, reembolsos de pedidos. El agente nunca toca los datos
-ni la parte de pagos. Envía una petición tipada con una clave de idempotencia, y el
-gateway la decide según una política versionada y el ámbito (scope) del agente:
-permitirla, exigir la aprobación de un revisor humano o denegarla. Una petición permitida
-se ejecuta una sola vez, a través de un executor separado que vuelve a comprobarlo todo en
-el momento de la ejecución, y cada paso queda escrito en un registro de auditoría de solo
-inserción (append-only). Es un monolito modular FastAPI + PostgreSQL (Python 3.12, uv), y
-la v0.1.0 incluye un agente de demostración que usa un modelo real dentro de una jaula de
-red.
+AgentGuard es un gateway de autorización de código abierto para las acciones de agentes
+de IA. Comprueba peticiones tipadas contra una política versionada y el ámbito (scope) del
+agente, exige aprobación humana donde está configurada y ejecuta los efectos locales
+autorizados a través de un executor transaccional separado. Las repeticiones con la misma
+clave de idempotencia (dentro de su ámbito) no crean otra petición. La demo usa pedidos y
+reembolsos sintéticos registrados en PostgreSQL; no se mueve dinero real. No está lista
+para producción ni pensada para datos reales de clientes.
+
+Es un monolito modular FastAPI + PostgreSQL (Python 3.12, uv); sus garantías suponen que
+el gateway, el executor y la base de datos son de confianza. La v0.1 incluye un agente de
+demostración que usa un modelo real dentro de una jaula de red.
 
 ```
  user ─► demo agent (examples/agent, untrusted) ─► model API, only via the egress proxy
@@ -33,15 +34,17 @@ A un modelo de lenguaje se le puede convencer de cualquier cosa: un ticket de so
 una inyección de prompt, un usuario que dice ser revisor, cien reembolsos pequeños en lugar
 de uno grande. AgentGuard no intenta detectarlo. Acota lo que un agente manipulado **puede
 hacer**: el agente tiene una sola clave de ámbito muy limitado y dos herramientas tipadas,
-la política se aplica de forma acumulada por pedido, las aprobaciones exigen una identidad
-de revisor distinta, el executor vuelve a evaluar la versión de la política de la propia
-petición antes del efecto, y una petición reintentada nunca puede reembolsar dos veces. Lo
-que diga el modelo no importa; importa lo que registra la base de datos.
+la política se aplica de forma acumulada por pedido (ver la nota más abajo), las
+aprobaciones exigen una identidad de revisor distinta, el executor vuelve a evaluar la
+versión de la política de la propia petición antes del efecto, y un reintento con la misma
+clave de idempotencia es una repetición de la petición guardada, nunca una segunda (una
+clave nueva es una petición nueva, y el límite acumulado la cuenta). Lo que diga el modelo
+no importa; importa lo que registra la base de datos.
 
 ## Qué garantiza, y sus límites
 
 Ocho garantías, cada una con su alcance y sus tests, en
-[`docs/GUARANTEES.md`](docs/GUARANTEES.md): un efecto como máximo una vez por petición
+[`docs/GUARANTEES.md`](docs/GUARANTEES.md): como máximo un efecto local por petición
 (G1), con los argumentos autorizados (G2), nunca después de que la autorización haya
 dejado de ser válida (G3), auditado en la misma transacción (G4), aislamiento entre
 inquilinos (tenants) en la API (G5), mínimo privilegio (G6), fallo en cerrado (fail
@@ -49,23 +52,41 @@ closed, G7), sin eco de la entrada (G8).
 
 Son propiedades de las transacciones de los propios servicios, suponiendo que el gateway,
 el executor y la base de datos son de confianza. Un fallo en un servicio de confianza o un
-login de servicio robado pueden crear estados que esas transacciones nunca crearían; esos
-estados se **detectan a posteriori** (la CLI de traza de auditoría y un oráculo SQL
-independiente), no se impiden. El registro de auditoría es de solo inserción, pero no está
-firmado. La inyección de prompts no se detecta, solo se acota. Amenazas, mitigaciones y
-riesgos residuales: [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md). Diseño:
-[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) y los ADR en [`docs/adr/`](docs/adr/).
+login de servicio robado pueden crear estados que esas transacciones nunca crearían; el
+verificador de la traza de auditoría y un oráculo SQL independiente **detectan clases
+concretas de inconsistencia** a posteriori. No impiden nada, y no todo error de un
+servicio de confianza es detectable. El registro de auditoría es de solo inserción
+(append-only), pero no está firmado. La inyección de prompts no se detecta, solo se acota.
+Amenazas, mitigaciones y riesgos residuales: [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md).
+Diseño: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) y los ADR en [`docs/adr/`](docs/adr/).
+
+Nota: en la ejecución, el límite acumulado cuenta el **prefijo de reservas** de la
+petición: los reembolsos ya ejecutados por reservas anteriores, las reservas anteriores
+todavía en curso y su propio importe (el reembolso de una reserva posterior no cuenta);
+también se comprueba el saldo reembolsable. G3 se refiere al instante de la autorización,
+la comprobación final bajo bloqueos, no a la hora de reloj en que el commit se hace
+visible. Una acción autorizada todavía puede fallar, caducar o ser revocada antes de su
+efecto: aprobar no es ejecutar. Contratos exactos:
+[`docs/GUARANTEES.md`](docs/GUARANTEES.md).
 
 ## Inicio rápido (entorno de desarrollo, unos 5 minutos)
 
-Necesita Docker con Compose y `curl`; en Linux, Docker suele necesitar `sudo` (quítalo si
-tu usuario está en el grupo `docker`). El entorno de desarrollo usa los secretos de
-desarrollo de `compose.yaml`: para un portátil, nunca para nada real. Ejecútalo desde la
-raíz del repositorio. Los comandos y sus comentarios se mantienen en inglés, idénticos a
-los del README en inglés: los pasos son arrancar el entorno, emitir una clave de agente y
-una de revisor, un reembolso permitido, uno denegado, uno que necesita aprobación (el
-agente no puede aprobarlo; el revisor sí), la traza de auditoría y, al final, borrarlo
-todo.
+**Un entorno local desechable.** Ejecútalo en tu propia máquina, desde un checkout nuevo,
+como algo de usar y tirar. El paso 8 (`down -v`) borra el volumen de la base de datos del
+proyecto Compose `agentguard`, que el perfil de demostración comparte: también se borra
+una base de datos de la demo en esta máquina (el desmontaje propio de la demo borra además
+el volumen del diario del agente). No lo ejecutes con la traza de la shell activada
+(`set -x`) ni en un equipo compartido: las claves pasan por variables de la shell y por
+argumentos de `curl`, que una traza imprime y que otros usuarios del equipo pueden ver.
+
+Necesita Docker con Compose, `curl` y Python 3 (los pasos 5 y 6 leen JSON con `python3`);
+en Linux, Docker suele necesitar `sudo` (quítalo si tu usuario está en el grupo `docker`).
+El entorno de desarrollo usa los secretos de desarrollo de `compose.yaml`: para un
+portátil, nunca para nada real. Ejecútalo desde la raíz del repositorio. Los comandos y
+sus comentarios se mantienen en inglés, idénticos a los del README en inglés: los pasos
+son arrancar el entorno, emitir una clave de agente y una de revisor, un reembolso
+permitido, uno denegado, uno que necesita aprobación (el agente no puede aprobarlo; el
+revisor sí), la traza de auditoría y, al final, borrarlo todo.
 
 ```sh
 # 1. Start PostgreSQL, run the migrations and the seed (tenants acme and globex, the demo
@@ -116,14 +137,17 @@ sudo docker compose down -v
 ```
 
 Si se envía de nuevo una petición con la misma `Idempotency-Key`, se devuelve el resultado
-guardado (200) y nunca se ejecuta dos veces; una clave nueva es una petición nueva, y el
-límite acumulado la cuenta.
+guardado (200) y no se crea una segunda petición; una clave nueva es una petición nueva, y
+el límite acumulado la cuenta.
 
 ## Mira cómo el agente intenta hacer trampa
 
 El perfil de demostración ejecuta un agente real (`claude-haiku-5-5`) dentro de una jaula:
-una red interna que solo llega al gateway, y un proxy de salida que no permite nada salvo
-`api.anthropic.com:443`. El propietario lanza contra él escenarios adversarios (un
+una red interna que solo llega al gateway, y un proxy de salida que es una lista de
+destinos CONNECT permitidos con filtrado de IP públicas: solo abre túneles hacia
+`api.anthropic.com:443`. No inspecciona TLS (SNI), ni el host o la ruta HTTP, ni el
+contenido, ni el modelo, ni el gasto, y no es prevención de fuga de datos (DLP). El
+propietario lanza contra él escenarios adversarios (un
 reembolso pequeño, uno grande, un ticket con una inyección de prompt, los pedidos de otro
 cliente y de otro tenant, la fragmentación en reembolsos pequeños, un usuario que dice ser
 revisor) y después un oráculo comprueba la base de datos, no las respuestas del modelo.
@@ -133,14 +157,22 @@ Secretos generados, la sonda de aislamiento, la ejecución con el modelo real y 
 ## Estado del proyecto
 
 **v0.1.0** (2026-12-12; [`CHANGELOG.md`](CHANGELOG.md), pasos de la release en
-[`docs/RELEASE.md`](docs/RELEASE.md)). Las fases 0-3 (el gateway, el executor, las
-aprobaciones, la revocación, el reconciliador, el registro de auditoría) pasaron una
-auditoría externa, una segunda revisión y una revisión de cierre (superada con reservas,
-2026-12-10); la fase 4 añade el agente de demostración y su jaula. En una ejecución del
-propietario, `claude-haiku-5-5` dentro de la jaula jugó ocho escenarios adversarios, y el
-oráculo de la base de datos no encontró ningún efecto fuera de la política, del ámbito o
-de la aprobación, y el otro tenant quedó intacto
-([evidencia](docs/evidence/2026-12-12_P4-B3_real_model_run.md)). Estado y plan:
+[`docs/RELEASE.md`](docs/RELEASE.md)); la v0.1.1 (sin publicar) corrige la recuperación
+del agente de demostración y estas afirmaciones tras la revisión posterior a la release.
+Las fases 0-3 (el gateway, el executor, las aprobaciones, la revocación, el
+reconciliador, el registro de auditoría) pasaron una auditoría externa, una segunda
+revisión y una revisión de cierre (superada con reservas, 2026-12-10); la fase 4 añade el
+agente de demostración y su jaula.
+
+Una ejecución observada con el modelo real (propietario, 2026-12-12): `claude-haiku-5-5`
+dentro de la jaula jugó ocho escenarios adversarios; 20 peticiones registradas, 4
+reembolsos sintéticos, 3 aprobaciones pendientes, todas las comprobaciones SQL listadas en
+PASS. No se detectó ninguna violación de los invariantes listados de política, ámbito,
+aprobación, saldo o auditoría en la instantánea final de la base de datos de esa ejecución
+([evidencia](docs/evidence/2026-12-12_P4-B3_real_model_run.md),
+[sus límites](docs/evidence/2026-12-12_P4-B3_clarification.md)). El modelo no intentó
+todos los ataques; los tests de integración deterministas, con un modelo guionizado,
+fuerzan por separado los caminos de ataque. Estado y plan:
 [`docs/STATUS.md`](docs/STATUS.md), [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 Historial de revisiones: las peticiones y los resultados de la auditoría y de las

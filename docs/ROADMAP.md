@@ -10,8 +10,8 @@ Updated: 2026-12-12. Source of truth for phase status; task details live in `doc
 | 3 Security hardening | Reconciliation of UNKNOWN and expiry sweeper (T-011); revocation CLI and race tests with pause points (T-012); fault-injection matrix and hand-written scenario fixtures (T-013); read-only tools bypass the executor | Implemented — external audit 2026-12-08 on `82b59b1`: **NO APTO**, remediation open |
 | **Checkpoint: independent external audit** | See below | Held 2026-12-08 on `82b59b1`: **NO APTO** |
 | **3R Audit remediation** | Gates C1–C8 of the audit (see "Phase 3R gates"), including private CI (T-002, gate C8, moved here from Phase 4), reproducibility and a real two-process smoke | **Closed (2026-12-10).** All gates C1–C8 PASS on `b3bef37` (C1 TASK-014; C2 TASK-016; C3 TASK-015; C4 TASK-017; C5 TASK-018; C6 TASK-019; C7 TASK-020; C8 TASK-021 + owner actions). Second external review 2026-12-09 on `071c378`: **NO APTO** (C4, C7 FAIL); remediation: "Second-review conditions" D1–D4 all PASS (TASK-022 to TASK-026; D4 on `2aa4350`, CI run `48510176430`). Closing review 2026-12-10 on `b3aa879`: **APTO CON RESERVAS** (see "Closing review (2026-12-10)") |
-| 4 Real agent + v0.1 | Real Claude agent example in `examples/` (including adversarial prompts), README quickstart, v0.1 release | **Complete (2026-12-12), pending the owner steps for P4-C1 and P4-C2** ([`RELEASE.md`](RELEASE.md) §3: CI green and gitleaks on the TASK-033 commit, then branch protection once the repository is public; no further task) — real-model run on `1449cf4`: 8 scenarios, oracle all PASS, other tenant untouched ([evidence](evidence/2026-12-12_P4-B3_real_model_run.md)); TASK-032 done (`1449cf4`); TASK-033 done (evidence, SHA pins, license metadata, CHANGELOG 0.1.0 dated; its commit is the v0.1.0 tag target). History: authorized by the Product Owner on `b3aa879`, with the closing review's reservations as acceptance criteria (see "Phase 4 acceptance criteria (from the closing review)"); TASK-027 done (`590476b`); design: [ADR-003](adr/ADR-003-demo-agent.md) (TASK-028, `a8f8062`; Amendment 1 in TASK-029); TASK-029 done (P4-A2, `28b7493`); TASK-030 done (P4-A3, `6d007c3`; Amendment 2); TASK-031 done (P4-B1/P4-B2 implementation, the agent's cage; Amendment 3; `1269956`; probe evidence all PASS); TASK-032 done (real-model runner and oracle, README, release files; Amendment 4; `1449cf4`); TASK-033 done (owner real-model run recorded, SHA pins, license metadata; Amendment 5; see "Phase 4 plan (ADR-003)") |
-| v0.2 | Policy lab (publish/simulate/diff), minimal reviewer UI, audit hash chain | Later |
+| 4 Real agent + v0.1 | Real Claude agent example in `examples/` (including adversarial prompts), README quickstart, v0.1 release | **Complete (2026-12-12)**; P4-C2 **Done** (owner, 2026-12-12: rulesets on `main` and on the release tags, see P4-C2); P4-C1 per the owner's v0.1.0 release record ([`RELEASE.md`](RELEASE.md) §3). Post-release review 2026-12-12: OK WITH CORRECTIONS, corrected in TASK-035 (v0.1.1; see "Post-release review (2026-12-12)") — real-model run on `1449cf4`: 8 scenarios, oracle all PASS, no violation of the listed invariants detected in the final snapshot ([evidence](evidence/2026-12-12_P4-B3_real_model_run.md), [limits](evidence/2026-12-12_P4-B3_clarification.md)); TASK-032 done (`1449cf4`); TASK-033 done (evidence, SHA pins, license metadata, CHANGELOG 0.1.0 dated; its commit is the v0.1.0 tag target). History: authorized by the Product Owner on `b3aa879`, with the closing review's reservations as acceptance criteria (see "Phase 4 acceptance criteria (from the closing review)"); TASK-027 done (`590476b`); design: [ADR-003](adr/ADR-003-demo-agent.md) (TASK-028, `a8f8062`; Amendment 1 in TASK-029); TASK-029 done (P4-A2, `28b7493`); TASK-030 done (P4-A3, `6d007c3`; Amendment 2); TASK-031 done (P4-B1/P4-B2 implementation, the agent's cage; Amendment 3; `1269956`; probe evidence all PASS); TASK-032 done (real-model runner and oracle, README, release files; Amendment 4; `1449cf4`); TASK-033 done (owner real-model run recorded, SHA pins, license metadata; Amendment 5; see "Phase 4 plan (ADR-003)") |
+| v0.2 | Reviewer console, small read-only Policy Lab, per-tenant audit hash chain; public name Actarven | **Planned** — design next (ADR-004); see "v0.2 (planned)" |
 
 ## Mandatory checkpoint between Phase 3 and Phase 4
 When every Phase 3 task has passed (owner-run integration tests green and committed):
@@ -101,7 +101,7 @@ acceptance criteria, not a redesign. A criterion is done only with its task and 
 | Id | Criterion | Status | Source |
 |---|---|---|---|
 | P4-A1 | F01 fixed: the intent client parses a 2xx strictly (no duplicate keys at any depth, no `NaN`/`Infinity`/`-Infinity`), an undecodable body is unconfirmed (`INVALID_RESPONSE`, same key and body bytes, `NotConfirmed`), unknown exceptions propagate; the wording says exactly what is validated | **Done** — TASK-027, commit `590476b` (CI #14 green; F01 proof: 6 FAIL@`b3aa879`, PASS@HEAD, exit 0) | §5 F01; §6 item 1 |
-| P4-A2 | The orchestrator persists the intent, key and body outside the LLM before sending. It never creates a new intent after an uncertain result or an exception | **Done** — TASK-029, commit `28b7493` (owner run `ag-check test 029`: 665 integration tests passed, I1–I4 included; CI #16): the orchestrator in `examples/agent/` writes the key and the exact body bytes to an append-only SQLite journal before any send, resends only the stored key and bytes (`IntentClient.submit_bytes`), never generates a key on recovery, refuses a second unresolved identical intent journal-wide; unit tests in `make verify`, integration I1–I4 (owner run: `ag-check test 029`) | §5 F01 (last paragraph); §6 item 1 |
+| P4-A2 | The orchestrator persists the intent, key and body outside the LLM before sending. It never creates a new intent after an uncertain result or an exception | **Done** — TASK-029, commit `28b7493` (owner run `ag-check test 029`: 665 integration tests passed, I1–I4 included; CI #16): the orchestrator in `examples/agent/` writes the key and the exact body bytes to an append-only SQLite journal before any send, resends only the stored key and bytes (`IntentClient.submit_bytes`), never generates a key on recovery, refuses a second unresolved identical intent journal-wide; unit tests in `make verify`, integration I1–I4 (owner run: `ag-check test 029`). The post-release review (PR-01) found it partial: a later 4xx or 409 could make an uncertain intent final; **completed in TASK-035** (sticky uncertainty, the journal bound to its gateway; ADR-003 Amendment 6; integration I5) | §5 F01 (last paragraph); §6 item 1 |
 | P4-A3 | The agent has only the allowed tools: no shell, no arbitrary HTTP, no operator, reviewer, DB or executor credentials, no Docker. Shown by tests and adversarial scenarios | **Done** — TASK-030, commit `6d007c3` (owner run `ag-check test 030`: 689 integration tests passed; CI #17; ADR-003 Amendment 2): exactly two tools, sent to the model as asserted by tests; the AST guard over `examples/agent/` (no subprocess, shell, sockets or other HTTP client, no `eval`/`exec`, `agentguard.*` only `client` and `domain`, no file writes, the SDK only in the adapter); the agent's config reads only its gateway URL and key, the Anthropic key and non-secret settings (no operator, reviewer, DB or executor credential); adversarial S1–S10 with the fake model against the real gateway (`tests/integration/test_agent_scenarios.py`, owner run `ag-check test 030`) | §6 item 1 |
 
 **B. Before running the integrated demo**
@@ -118,7 +118,7 @@ acceptance criteria, not a redesign. A criterion is done only with its task and 
 | Id | Criterion | Status | Source |
 |---|---|---|---|
 | P4-C1 | CI green on the publishable SHA, including a secret scan of the final history | Open — owner step after the TASK-033 commit, no further task: gitleaks (`git` mode, `.gitleaks.toml`) on the full history of the TASK-033 commit, push, CI green on that SHA (the v0.1.0 tag target; [`RELEASE.md`](RELEASE.md) §3, step 1). CI green on it is also the check of the transcribed SHA pins (P4-C3). Closed by the owner and recorded in the v0.1.0 release notes (step 3) | §6 item 3 |
-| P4-C2 | Branch protection with the required checks where the plan allows. Otherwise, document the owner's alternative control | Open — **after the repository is made public**: the repository is private on a free plan, where GitHub offers no branch protection; on a public repository it is free. Ordering ([`RELEASE.md`](RELEASE.md) §3): commit, CI, tag and release while private, under the documented alternative control (§1: push only from PowerShell, never `--force`, never delete `main`, tag only a green commit); then the `noreply` check (step 4), make public (step 5), then branch protection or a ruleset on `main` (step 6; §1: the four CI jobs as required checks, linear history, no force push or deletion, no bypass). Closed by the owner and recorded in the release notes, no further task | §6 item 3 |
+| P4-C2 | Branch protection with the required checks where the plan allows. Otherwise, document the owner's alternative control | **Done** — owner, 2026-12-12 (post-release review PR-02; recorded in TASK-035), after the repository was made public on 2026-12-12: GitHub rulesets `main` (id 29362853: the default branch; restrict deletions, require linear history, block force pushes, required status checks — the four CI jobs `make verify (unit, ruff, mypy)`, `integration suite (docker compose, PostgreSQL)`, `two-process smoke (gateway -> executor over TCP)`, `secret scan (gitleaks, full history)`; bypass list empty) and `release-tags` (`v*`: restrict updates, restrict deletions, block force pushes). First protected push accepted: `9ab7f6b..6bd32f6`, after CI run #30 green on `6bd32f6` (branch `ci-check`). The owner's push flow is now two steps ([`RELEASE.md`](RELEASE.md) §1). Before that, the documented alternative control applied (push only from PowerShell, never `--force`, never delete `main`, tag only a green commit) | §6 item 3 |
 | P4-C3 | Actions pinned to full verified SHAs. Dependabot PRs reviewed one update at a time | **Done** for the pins — TASK-033: every `uses:` in `.github/workflows/` is `owner/repo@<40 hex>  # vX.Y.Z` (`actions/checkout` v4.4.0, `actions/setup-python` v5.6.0, `astral-sh/setup-uv` v6.8.0, `actions/upload-artifact` v4.6.2; the owner's read-only `git ls-remote` lookups of 2026-12-12, all lightweight tags), checked by `tests/unit/test_ci_workflow.py` (the form, the exact SHAs, a tag refused); CI green on the TASK-033 commit verifies them (P4-C1). The Dependabot review (github-actions and uv weekly, unchanged; one PR at a time, CI green, release notes read, merge) is an ongoing owner practice, documented in [`RELEASE.md`](RELEASE.md) §2, with the superseded pre-pin PRs closed or rebased in §3 step 7 | §6 item 3 |
 
 **D. Accepted, non-blocking for the synthetic v0.1**
@@ -156,19 +156,70 @@ scenarios are S1–S10.
 | TASK-032 | P4-B1 evidence recorded; owner real-model runner `scripts/demo-agent-run` (S1–S7, S10; S8/S9 integration-only) and policy-invariant oracle (`agentguard.demo.oracle`, `scripts/demo-oracle`, O1–O8 moved to `agentguard.sql_oracle`); README quickstart; LICENSE (Apache-2.0), NOTICE, SECURITY.md, CHANGELOG.md, `docs/RELEASE.md`; ADR-003 Amendment 4 | P4-B1 (evidence), P4-B3 (runner), P4-C2 (steps) | **Done** — commit `1449cf4` (owner run `ag-check test 032`: 698 integration tests passed; gitleaks: no leaks in 37 commits; CI #19 green) |
 | TASK-033 | The owner's real-model run recorded (P4-B3, P4-B2 Done; ADR-003 Amendment 5); actions pinned to full SHAs with a unit test (P4-C3); Apache-2.0 license metadata; CHANGELOG 0.1.0 dated; the v0.1.0 release steps ordered for a private free-plan repository (`docs/RELEASE.md`); TASK-032 commit recorded | P4-B2, P4-B3, P4-B4 (kept), P4-C3; P4-C1, P4-C2 left to the owner steps | **Done** — its commit is the v0.1.0 tag target. After it, owner only, no further task: gitleaks, push, CI green (P4-C1), tag, release, `noreply` check, public, branch protection (P4-C2), superseded Dependabot PRs (`docs/RELEASE.md` §3) |
 
-**Phase 4 is complete** (2026-12-12), pending the owner steps for P4-C1 and P4-C2, which
-need no further task: they are closed by the owner after the TASK-033 commit and
-recorded in the v0.1.0 release notes.
+**Phase 4 is complete** (2026-12-12). The owner steps needed no further task: P4-C1 is
+recorded in the v0.1.0 release notes; P4-C2 was done on 2026-12-12 (rulesets) and is
+recorded here in TASK-035.
 
 ## After v0.1.0
 
 - 2026-12-12 (owner): the repository is **public**, with private vulnerability reporting
-  and Secret Protection enabled. P4-C2 (branch protection or a ruleset on `main`) is still
-  owner work ([`RELEASE.md`](RELEASE.md) §3).
+  and Secret Protection enabled. P4-C2 done the same day: rulesets on `main` and on the
+  release tags (see P4-C2; [`RELEASE.md`](RELEASE.md) §1).
 - TASK-034 (documentation and demo only; no change to `src/`, `migrations/`,
   `examples/agent/`, the images, compose, CI or any contract): `README.es.md`, "How it was
   built" in both READMEs, and the owner-run terminal showcase for the demo GIF
   ([`SHOWCASE.md`](SHOWCASE.md)); recording and committing the GIF is a later owner step.
+- TASK-035 (v0.1.1, the post-release review's corrections; base `6bd32f6`): the PR-01
+  fix in the demo agent's client and orchestrator (sticky uncertainty, the journal bound
+  to its gateway; ADR-003 Amendment 6) with regressions; the README, evidence, proxy and
+  gitleaks-exception corrections (PR-03 to PR-06, PR-08); P4-C2 recorded; version
+  `0.1.1`. TASK-034's open questions answered by the Tech Lead: deviations 1–3 accepted;
+  "their own machine" kept; `docs/SHOWCASE.md` not linked from the README for now.
+
+## Post-release review (2026-12-12)
+
+The independent post-release review of v0.1.0 (ChatGPT; request and result byte-exact in
+[`audits/2026-12-12_v0.1.0_post_release_review_request.md`](audits/2026-12-12_v0.1.0_post_release_review_request.md)
+and [`audits/2026-12-12_v0.1.0_post_release_review_result.md`](audits/2026-12-12_v0.1.0_post_release_review_result.md))
+returned **OK WITH CORRECTIONS** for the public synthetic portfolio release: no critical
+or high finding; not an authorization for production, real payments or real customer
+data. Its findings and their status:
+
+| Id | Severity | Finding | Status |
+|---|---|---|---|
+| PR-01 | Medium | A later 401/4xx or 409 could make an uncertain intent final; an identical refund could then get a new key | **Done** — TASK-035 (ADR-003 Amendment 6): sticky uncertainty (`NEEDS_RECONCILIATION`, client `PRIOR_ATTEMPT_UNCERTAIN`), the journal bound to its gateway URL; regressions `tests/regressions/test_post_release_reproductions.py` (owner proof: `bash scripts/regression-proof --old 6bd32f6 --file tests/regressions/test_post_release_reproductions.py`), unit tests, integration I5. Open follow-up: binding the journal to the agent identity |
+| PR-02 | Medium (release process) | Branch protection still open after going public | **Done** — owner, 2026-12-12 (P4-C2 above) |
+| PR-03 | Low | Headline wording stronger than the contracts | **Done** — TASK-035: README and README.es opening, guarantees wording, the prefix and authorization-instant note |
+| PR-04 | Low | The real-model evidence's claims | **Done** — TASK-035: [`evidence/2026-12-12_P4-B3_clarification.md`](evidence/2026-12-12_P4-B3_clarification.md), one sentence of the note replaced, README project status. Future runs should record the baseline and per-scenario outcomes (open, next integrated demo) |
+| PR-05 | Low | Quickstart safety | **Done** — TASK-035: the disposable-stack warning, Python 3, fresh checkout, no shell tracing or shared host |
+| PR-06 | Low (scope) | The proxy described beyond what it enforces | **Done** — TASK-035: "a CONNECT destination allowlist with public-IP filtering" in README, `DEMO.md`, T27, ADR-003; the stale `compose.yaml` comment fixed |
+| PR-07 | Informational | Isolation evidence and real-model run on different images and commits | **Open** — rerun the isolation probe on the final images, with commit and image provenance, before the next integrated real-model demo (a v0.2 gate) |
+| PR-08 | Informational | Supply-chain hygiene; two `.gitleaksignore` entries without an explanation | **Done** for the explanations — TASK-035 (comments only, fingerprints unchanged). Ongoing: one-update-at-a-time dependency reviews, image digests |
+
+## v0.2 (planned)
+
+Scope: the reviewer's product vision,
+[`audits/2026-12-12_v0.2_product_vision.md`](audits/2026-12-12_v0.2_product_vision.md),
+is an **input** to the v0.2 design, not a decision. The design is the next task
+(ADR-004): the human reviewer console, a small read-only Policy Lab and a per-tenant
+audit hash chain with anchored checkpoints, synthetic data only.
+
+The vision's gates are **proposed, not yet adopted** (ADR-004 decides them):
+- design: D1 (scope, naming, reviewer journeys), D2 (session, role, tenant, CSRF/XSS,
+  rate, logging and deployment contracts), D3 (Policy Lab semantics, hash chain, anchor
+  and locking);
+- before the integrated demo: I1 (the v0.1 journal recovery regression closed: TASK-035),
+  I2 (auth and web controls), I3 (the exact immutable payload; approve and reject on the
+  same domain path), I4 (policy simulation without live effects), I5 (audit chain and
+  anchor under tampering and concurrency), I6 (cage, isolation and secret boundaries
+  preserved, including PR-07);
+- publication: P1 (CI on the release commit), P2 (usable, accessible UI), P3
+  (reproducible demonstration), P4 (external focused review and explicit release
+  approval).
+
+**Public name: Actarven**, decided by the Product Owner, applied at the v0.2
+publication: the repository and the README brand only, "formerly AgentGuard". Python
+modules, environment variables, database roles and migrations keep their names.
 
 ## Product Owner decisions (2026-12-08)
 - **C2 / H02 (time contract): option A.** A grant or approval is valid if it was valid at the authorization linearization point:

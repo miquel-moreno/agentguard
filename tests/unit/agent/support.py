@@ -36,7 +36,7 @@ class Clock:
 
 
 def open_journal(tmp_path: Path) -> Journal:
-    return Journal(tmp_path / JOURNAL_NAME, clock=Clock())
+    return Journal(tmp_path / JOURNAL_NAME, gateway_url=BASE_URL, clock=Clock())
 
 
 def refund_args(

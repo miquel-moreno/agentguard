@@ -7,8 +7,10 @@ interactively with `docker compose … run --rm agent-sandbox` (docs/DEMO.md).
    this module is the only one that reads `os.environ`). A `ConfigError` → its fixed
    message on stderr, exit **2**.
 2. The orchestrator (`build_orchestrator`, which opens the journal first). The journal
-   held by another process → `journal is in use by another process`, exit **3**; any
-   other failure → `agent could not start (<TypeName>)`, exit **1**.
+   held by another process → `journal is in use by another process`, exit **3**; a
+   journal bound to another gateway URL (TASK-035) → `journal is bound to a different
+   gateway`, exit **2**, before any recovery; any other failure → `agent could not
+   start (<TypeName>)`, exit **1**.
 3. `recover()`, then one summary line of counts:
    `recovery attempted=<n> resolved=<n> unresolved=<n> deferred=<n>`.
 4. A line loop on stdin. A blank line is skipped; `/recover` runs recovery again (one
@@ -32,7 +34,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Final, TextIO
 
 from agentguard_agent.config import AgentConfig, ConfigError, build_orchestrator
-from agentguard_agent.journal import JournalLockedError
+from agentguard_agent.journal import JournalBindingError, JournalLockedError
 from agentguard_agent.orchestrator import Orchestrator, RecoverySummary
 
 MAX_LINE_CHARS: Final = 4_000
@@ -140,6 +142,8 @@ def main(
         orchestrator = factory(config)
     except JournalLockedError as error:
         return fail(str(error), EXIT_JOURNAL_LOCKED)
+    except JournalBindingError as error:  # another gateway's journal: nothing was sent
+        return fail(str(error), EXIT_CONFIGURATION)
     except KeyboardInterrupt:
         return fail(INTERRUPTED, EXIT_INTERRUPTED)
     except Exception as error:  # a fixed line with the type name, never the text

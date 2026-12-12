@@ -5,7 +5,7 @@ Owner's delegation (Phase 4 authorization of 2026-12-10 on `b3aa879`, `docs/ROAD
 · Task: TASK-028 (design only; implementation in TASK-029 to TASK-032) · **Amended**
 2026-12-10 by Amendment 1 (TASK-029) and 2026-12-11 by Amendment 2 (TASK-030),
 Amendment 3 (TASK-031) and Amendment 4 (TASK-032), and 2026-12-12 by Amendment 5
-(TASK-033), all at the end of this document
+(TASK-033) and Amendment 6 (TASK-035), all at the end of this document
 
 Covers acceptance criteria **P4-A2** (orchestrator and journal), **P4-A3** (allowed tools
 only) and **P4-B2** (egress decision); constrains P4-B1 (probe re-run with provenance) and
@@ -811,6 +811,14 @@ a connection closed before its first byte logs `CLOSED status=0`. Besides the cl
 header or byte of the request. Offline unit tests: `tests/unit/test_egress_proxy.py`
 (injected resolver and connector).
 
+What it is, exactly (TASK-035, post-release review PR-06): a **CONNECT destination
+allowlist with public-IP filtering**. It enforces the CONNECT authority and connects only
+to the checked public addresses it resolved for it; once the tunnel is open it forwards
+opaque bytes. It does not inspect the TLS SNI, the HTTP host or path, the content, the
+model identity or the spend, and it makes no data-loss-prevention claim: a compromised
+agent could misuse the permitted provider endpoint (T27). No TLS-intercepting proxy is
+planned for v0.1.
+
 ### Networks, services and the journal volume (`compose.demo.yaml`)
 
 The topology of D6, demo profile only: `backend` (internal, unchanged), `frontend`
@@ -979,3 +987,89 @@ half ("How each run is checked", as amended by Amendment 4), and with it P4-B2 (
 agent working through the cage) and P4-B3. Nothing in the design changes. It is one run
 of a nondeterministic model, the model's answers are not evaluated, and D8 and T27 are
 unchanged.
+
+## Amendment 6 (2026-12-12, TASK-035)
+
+Source: the independent post-release review of v0.1.0, finding **PR-01**
+(`docs/audits/2026-12-12_v0.1.0_post_release_review_result.md` §3.1): after an attempt
+whose outcome was unknown, a later 401/403/other 4xx (`Rejected`) or 409 (`Conflict`) for
+the same intent was recorded as final. The intent left the non-final set, recovery
+skipped it, and the journal-wide duplicate guard then let an identical refund be
+registered under a **new** key while the first may have committed. The reviewer
+reproduced it offline; T4's at-most-one-effect-per-request invariant was never affected,
+but D4's "never a new key for an uncertain intent" was not absolute. P4-A2 was partial.
+
+### The sticky-uncertainty rule
+
+- **The client, within one call** (`agentguard.client.intent`): a `Rejected` or a
+  `Conflict` is returned only for the call's **first** attempt. After an attempt without
+  a trusted answer (timeout, transport error, 5xx, an answer that fails the F01 checks),
+  a later 409 or other 4xx makes the call return `NotConfirmed` with cause
+  `PRIOR_ATTEMPT_UNCERTAIN` at once; `NotConfirmed.answer_code` (outside equality) holds
+  that answer's fixed code (`rejection_code`: the problem's `code` when valid, else
+  `HTTP_<status>`). `NotConfirmed` rather than `OperatorNeeded`: no request id or state
+  is known, and `NotConfirmed`'s contract ("the request may exist: replay the same key
+  later, never a new intent") is exactly the required behaviour. `submit` and the wire
+  bytes are unchanged.
+- **The journal** (`agentguard_agent.journal`): a new non-final status
+  **NEEDS_RECONCILIATION**. `ever_uncertain(intent_id)` is true once any event of the
+  intent is NOT_CONFIRMED, EXCEPTION, OPERATOR_NEEDED, NEEDS_RECONCILIATION or RECORDED
+  with a non-final state. It is derived from the append-only events, so it is durable and
+  survives every later event and restart; no row is ever updated.
+- **The orchestrator**: a send is *uncertain* if it is a resume (recovery resends only
+  non-final intents, including one left PENDING_SEND by a crash, which may have been
+  sent) or the journal says `ever_uncertain`. For an uncertain send, a `Rejected` or a
+  `Conflict`, and any `NotConfirmed` with `PRIOR_ATTEMPT_UNCERTAIN`, is appended as
+  NEEDS_RECONCILIATION with the fixed code in `cause`; the model is told `pending
+  confirmation; do not retry`; the intent stays unresolved, so the duplicate guard stays
+  engaged for its (order, amount, currency), and recovery keeps resending it with the
+  stored key and bytes only (within `max_resumes`; an unchanged outcome appends
+  nothing). A 401/403 in recovery leaves it unresolved (the credential may be restored);
+  a 409 leaves it for the operator; never a key is generated.
+- **What resolves it:** only an authoritative answer about the original request: a
+  validated 2xx for the same key and bytes (`Recorded` in any public state, or
+  `OperatorNeeded`, as before), or an operator's action. The operator acts at the
+  gateway (reconcile, revoke, decide the approval); the next replay then answers with the
+  request's final state. A journal-side operator command to close an intent is not
+  provided (follow-up).
+- **Unchanged:** a fresh, unambiguous rejection (first send, no earlier ambiguity in
+  the call or the journal) is final as before: REJECTED or CONFLICT, the guard released.
+- **Accepted consequence:** a NEEDS_RECONCILIATION intent whose cause persists (a 409, a
+  422) is resent on every recovery and counts against the 20 resumes per run, oldest
+  first; many such intents can defer newer ones until an operator settles them.
+
+### The journal binding
+
+Schema version 2 (`user_version`): a one-row, append-only `journal_binding` table holds
+the gateway base URL the journal was created for (lowercase, no trailing `/`). Opening a
+journal with another URL raises `JournalBindingError` (`journal is bound to a different
+gateway`, never naming either URL) inside the opening transaction, before anything is
+read or sent; the entry point exits **2**. A version-1 journal is migrated on its first
+open, in the same transaction: `intent_events` is rebuilt for the new status CHECK
+(every row copied byte for byte with its `seq`; the sequence continues; the triggers are
+recreated), the binding row records the URL it is opened with, and `user_version`
+becomes 2. Any failure rolls all of it back. The rebuild drops and recreates
+`intent_events`' triggers within that transaction only; no row is updated or deleted.
+
+**Not bound: the agent key or its hash.** A revoked key is legitimately replaced by a new
+key for the **same** agent, and recovery must then succeed: the gateway scopes
+idempotency to (tenant, agent, key), not to the credential
+(`agentguard.persistence.actions._SELECT_BY_KEY`, migration 0005
+`uq_action_requests_idempotency`), so the new credential replays the same request
+(integration I5). **Open follow-up:** binding the tenant and the agent identity (for
+example via `/v1/whoami` at start, or a hash of the principal id, not of the key), so
+the same journal cannot be replayed under another agent.
+
+### Tests
+
+Written first, red on `6bd32f6`: `tests/regressions/test_post_release_reproductions.py`
+(the reviewer's reproduction: timeout → 401 → restart → the same refund again; a 4xx
+during `recover()`; a 409 after a timeout; the client alone; failing by assertion on the
+base, `scripts/regression-proof --old 6bd32f6` is the owner's proof);
+`tests/unit/agent/test_uncertainty.py`, `tests/unit/agent/test_journal_binding.py`,
+`tests/unit/test_intent_client_uncertain.py`, `tests/unit/agent/test_main.py` (exit 2);
+integration I5 in `tests/integration/test_agent_orchestrator.py` (a committed send whose
+answer is lost, the key revoked, 401, restart, a new key for the same agent, the same
+key and bytes replayed: one request, one refund, `verify_chain`, O1–O8).
+
+The threat model's T27 journal residual is updated accordingly; D8 is unchanged.

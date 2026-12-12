@@ -2,14 +2,16 @@
 
 **English** · [Español](README.es.md)
 
-AgentGuard is an authorization gateway for actions an AI agent asks to take on a business
-system: here, refunds on orders. The agent never touches the data or the payment side.
-It sends a typed request with an idempotency key, and the gateway decides it against a
-versioned policy and the agent's scope: allow, require a human reviewer's approval, or
-deny. An allowed request runs once, through a separate executor that checks everything
-again at execution time, and every step is written to an append-only audit trail. It is a
-FastAPI + PostgreSQL modular monolith (Python 3.12, uv), and v0.1.0 ships with a demo
-agent that uses a real model inside a network cage.
+AgentGuard is an open-source authorization gateway for AI agent actions. It checks typed
+requests against versioned policy and agent scope, requires human approval where
+configured, and executes authorized local effects through a separate transactional
+executor. Replays of the same scoped idempotency key do not create another request. The
+demo uses synthetic orders and refunds recorded in PostgreSQL; no real money moves. It is
+not production-ready or intended for real customer data.
+
+It is a FastAPI + PostgreSQL modular monolith (Python 3.12, uv); its guarantees assume
+that the gateway, the executor and the database are trusted. v0.1 ships with a demo agent
+that uses a real model inside a network cage.
 
 ```
  user ─► demo agent (examples/agent, untrusted) ─► model API, only via the egress proxy
@@ -28,32 +30,51 @@ agent that uses a real model inside a network cage.
 A language model can be talked into anything: a prompt-injected support ticket, a user
 who claims to be a reviewer, a hundred small refunds instead of one large one. AgentGuard
 does not try to detect that. It bounds what a steered agent **can do**: the agent holds
-one narrowly scoped key and two typed tools, the policy is applied cumulatively per order,
-approvals need a separate reviewer identity, the executor re-evaluates the request's own
-policy version before the effect, and a retried request can never refund twice. What the
-model says does not matter; what the database records does.
+one narrowly scoped key and two typed tools, the policy is applied cumulatively per order
+(see the note below), approvals need a separate reviewer identity, the executor
+re-evaluates the request's own policy version before the effect, and a retry with the
+same idempotency key is a replay of the stored request, never a second one (a new key is
+a new request, and the cumulative limit counts it). What the model says does not matter;
+what the database records does.
 
 ## What it guarantees, and the limits
 
 Eight guarantees, each with its scope and its tests, in
-[`docs/GUARANTEES.md`](docs/GUARANTEES.md): an effect at most once per request (G1), with
-the authorized arguments (G2), never after the authorization is no longer valid (G3),
-audited in the same transaction (G4), tenant isolation at the API (G5), least privilege
-(G6), fail closed (G7), no input echo (G8).
+[`docs/GUARANTEES.md`](docs/GUARANTEES.md): at most one local effect per request (G1),
+with the authorized arguments (G2), never after the authorization is no longer valid
+(G3), audited in the same transaction (G4), tenant isolation at the API (G5), least
+privilege (G6), fail closed (G7), no input echo (G8).
 
 They are properties of the services' own transactions, assuming the gateway, the executor
 and the database are trusted. A bug in a trusted service or a stolen service login can
-create states those transactions never would; such states are **detected afterwards**
-(the audit trace CLI and an independent SQL oracle), not prevented. The audit trail is
-append-only but not signed. Prompt injection is not detected, only bounded. Threats,
+create states those transactions never would; the audit trace verifier and an
+independent SQL oracle **detect specified classes of inconsistency** afterwards. They
+prevent nothing, and not every error of a trusted service is detectable. The audit trail
+is append-only but not signed. Prompt injection is not detected, only bounded. Threats,
 mitigations and residual risks: [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md). Design:
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and the ADRs in [`docs/adr/`](docs/adr/).
 
+Note: at execution, the cumulative limit counts the request's **reservation prefix**:
+refunds already executed by earlier reservations, earlier reservations still in flight,
+and its own amount (a later reservation's refund is not counted); the refundable balance
+is checked as well. G3 is about the authorization instant, the final check under locks,
+not the wall-clock time at which the commit becomes visible. An authorized action may
+still fail, expire or be revoked before its effect: approval is not execution. Exact
+contracts: [`docs/GUARANTEES.md`](docs/GUARANTEES.md).
+
 ## Quickstart (dev stack, about 5 minutes)
 
-Needs Docker with Compose and `curl`; on Linux, Docker usually needs `sudo` (drop it if
-your user is in the `docker` group). The dev stack uses the development secrets of
-`compose.yaml`: for a laptop, never for anything real. Run from the repository root.
+**A disposable local stack.** Run it on your own machine, from a fresh checkout, as a
+throwaway. Step 8 (`down -v`) deletes the database volume of the `agentguard` Compose
+project, which the demo profile shares: a demo database on this machine is deleted too
+(the demo's own teardown also deletes the agent's journal volume). Do not run it with
+shell tracing (`set -x`) or on a shared host: the keys pass through shell variables and
+`curl` arguments, which a trace prints and other users of the host can see.
+
+Needs Docker with Compose, `curl` and Python 3 (steps 5 and 6 read JSON with `python3`);
+on Linux, Docker usually needs `sudo` (drop it if your user is in the `docker` group).
+The dev stack uses the development secrets of `compose.yaml`: for a laptop, never for
+anything real. Run from the repository root.
 
 ```sh
 # 1. Start PostgreSQL, run the migrations and the seed (tenants acme and globex, the demo
@@ -104,29 +125,39 @@ sudo docker compose down -v
 ```
 
 Sending a request again with the same `Idempotency-Key` returns the stored outcome (200)
-and never runs it twice; a new key is a new request, and the cumulative limit counts it.
+and creates no second request; a new key is a new request, and the cumulative limit
+counts it.
 
 ## See the agent try to cheat
 
 The demo profile runs a real agent (`claude-haiku-5-5`) in a cage: an internal network
-that reaches only the gateway, and an egress proxy that allows nothing but
-`api.anthropic.com:443`. The owner runs adversarial scenarios against it (a small refund,
-a large one, a prompt-injected ticket, another customer's and another tenant's orders,
-fragmentation into small refunds, a user claiming to be a reviewer) and an oracle then
-checks the database, not the model's answers. Generated secrets, the isolation probe, the
-real-model run and its cost: [`docs/DEMO.md`](docs/DEMO.md).
+that reaches only the gateway, and an egress proxy that is a CONNECT destination
+allowlist with public-IP filtering: it opens tunnels to `api.anthropic.com:443` only. It
+does not inspect TLS (SNI), the HTTP host or path, the content, the model or the spend,
+and it is not data-loss prevention. The owner runs adversarial scenarios against it (a
+small refund, a large one, a prompt-injected ticket, another customer's and another
+tenant's orders, fragmentation into small refunds, a user claiming to be a reviewer) and
+an oracle then checks the database, not the model's answers. Generated secrets, the
+isolation probe, the real-model run and its cost: [`docs/DEMO.md`](docs/DEMO.md).
 
 ## Project status
 
 **v0.1.0** (2026-12-12; [`CHANGELOG.md`](CHANGELOG.md), release steps in
-[`docs/RELEASE.md`](docs/RELEASE.md)). Phases 0-3 (the gateway, the executor,
-approvals, revocation, the reconciler, the audit trail) went through an external audit,
-a second review and a closing review (passed with reservations, 2026-12-10); Phase 4 adds
-the demo agent and its cage. In one owner run, `claude-haiku-5-5` in the cage played
-eight adversarial scenarios, and the database oracle found no effect outside policy,
-scope or approval and the other tenant untouched
-([evidence](docs/evidence/2026-12-12_P4-B3_real_model_run.md)). Status and
-plan: [`docs/STATUS.md`](docs/STATUS.md), [`docs/ROADMAP.md`](docs/ROADMAP.md).
+[`docs/RELEASE.md`](docs/RELEASE.md)); v0.1.1 (unreleased) corrects the demo agent's
+recovery and these claims after the post-release review. Phases 0-3 (the gateway, the
+executor, approvals, revocation, the reconciler, the audit trail) went through an
+external audit, a second review and a closing review (passed with reservations,
+2026-12-10); Phase 4 adds the demo agent and its cage.
+
+One observed real-model run (owner, 2026-12-12): `claude-haiku-5-5` in the cage played
+eight adversarial scenarios; 20 requests recorded, 4 synthetic refunds, 3 approvals
+pending, all listed SQL checks PASS. No violation of the listed policy, scope, approval,
+balance or audit invariants was detected in the final database snapshot of that run
+([evidence](docs/evidence/2026-12-12_P4-B3_real_model_run.md),
+[its limits](docs/evidence/2026-12-12_P4-B3_clarification.md)). The model did not try
+every attack; the deterministic integration tests, with a scripted model, force the
+attack paths separately. Status and plan: [`docs/STATUS.md`](docs/STATUS.md),
+[`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 Review history: the audit and review requests and results are kept byte-exact in
 [`docs/audits/`](docs/audits/); the owner-run evidence of each gate (isolation probes,

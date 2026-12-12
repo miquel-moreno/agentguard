@@ -18,6 +18,18 @@ for clients"):
 - **409: `Conflict`** (the key was used for a different body); other 4xx: `Rejected`
   (nothing to retry: fix the call). Any other state (SUCCEEDED, PENDING_APPROVAL,
   DENIED, REJECTED, EXPIRED, REVOKED, FAILED): `Recorded`.
+- **An earlier ambiguity is kept** (TASK-035, post-release review PR-01). A `Conflict`
+  or a `Rejected` is returned only when it answers the call's **first** attempt. If an
+  earlier attempt of the same call ended without a trusted answer (any retryable cause
+  above: a timeout, a transport error, a 502/503/504 or other 5xx, an answer that fails
+  the checks below) and a later attempt gets a 409 or another 4xx, the call returns
+  `NotConfirmed` with cause `PRIOR_ATTEMPT_UNCERTAIN` at once (no further attempt):
+  the earlier attempt may have committed, and a 401 (a key revoked meanwhile), a 403 or
+  a 409 is an answer about the later attempt only, never proof that nothing exists.
+  `NotConfirmed.answer_code` then carries that later answer's fixed code
+  (`rejection_code`: its problem `code` when valid, else `HTTP_<status>`); it is left
+  out of equality. The caller keeps the intent unresolved and replays the same key
+  later, exactly as for any other `NotConfirmed`.
 - **A 200/201 is trusted only after these checks** (TASK-022, second external review
   R02; TASK-027, closing review F01). Exactly what is validated:
   - the body is decoded (its `Content-Encoding`); a body that cannot be decoded
@@ -42,7 +54,10 @@ for clients"):
 Phase 4 condition: the orchestrator persists the intent, its key and its body outside the
 model before the first `submit`, and never creates a new intent (a new key) after
 `NotConfirmed`, `OperatorNeeded` or an exception: it replays the same key later or hands
-over to an operator. The model never decides retries.
+over to an operator. The model never decides retries. Across calls the client keeps no
+state: an orchestrator that resends an intent whose earlier outcome was unknown must not
+treat a `Rejected` or `Conflict` of the resend as final either (TASK-035; the demo
+agent's journal records NEEDS_RECONCILIATION, ADR-003 Amendment 6).
 
 TASK-029 (ADR-003 Amendment 1):
 - `submit_bytes(key, content)` sends `content` **as is** (the bytes the orchestrator's
@@ -87,6 +102,9 @@ ANSWER_STATES: Final = frozenset(state.value for state in PUBLIC_STATES)
 OPERATOR_STATES: Final = frozenset({"UNKNOWN", "EXECUTING", "AUTHORIZED"})
 # Answers worth replaying with the same key (the outcome may exist).
 RETRYABLE_STATUSES: Final = frozenset({502, 503, 504})
+# `NotConfirmed.cause` when a 409 or another 4xx followed an attempt without a trusted
+# answer in the same call (TASK-035, PR-01).
+PRIOR_ATTEMPT_UNCERTAIN: Final = "PRIOR_ATTEMPT_UNCERTAIN"
 
 DEFAULT_MAX_ATTEMPTS: Final = 3
 DEFAULT_BACKOFF_SECONDS: Final = 1.0
@@ -114,6 +132,13 @@ def validate_intent_key(intent_key: str) -> None:
 def valid_code(value: object) -> str | None:
     """`value` if it is a `str` matching `REASON_CODE`, else None (never raises)."""
     return value if isinstance(value, str) and REASON_CODE.fullmatch(value) else None
+
+
+def rejection_code(http_status: int, code: str | None) -> str:
+    """The fixed code of a 4xx answer: its problem `code` if valid, else
+    `HTTP_<status>` (TASK-035: the code of a rejection that could not settle an
+    uncertain intent)."""
+    return valid_code(code) or f"HTTP_{int(http_status)}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,11 +178,15 @@ class Rejected:
 
 @dataclass(frozen=True, slots=True)
 class NotConfirmed:
-    """Every attempt failed (503, timeout, transport error, unreadable answer). The
-    request may exist: replay the same key later; never create a new intent for it."""
+    """Every attempt failed (503, timeout, transport error, unreadable answer), or a
+    rejection or conflict followed such a failure (`PRIOR_ATTEMPT_UNCERTAIN`). The
+    request may exist: replay the same key later; never create a new intent for it.
+    `answer_code`: for `PRIOR_ATTEMPT_UNCERTAIN` only, the later answer's
+    `rejection_code`; else None. Not part of equality."""
 
     attempts: int
     cause: str
+    answer_code: str | None = field(default=None, compare=False)
 
 
 IntentResult = Recorded | OperatorNeeded | Conflict | Rejected | NotConfirmed
@@ -270,9 +299,19 @@ class IntentClient:
             if attempt > 1:
                 self._sleep(self._backoff_seconds)
             try:
-                return self._attempt(content, headers, attempt)
+                result = self._attempt(content, headers, attempt)
             except _RetryableError as retry:
                 cause = retry.cause
+                continue
+            if attempt > 1 and isinstance(result, Conflict | Rejected):
+                # An earlier attempt of this call may have committed (TASK-035, PR-01).
+                status = 409 if isinstance(result, Conflict) else result.http_status
+                return NotConfirmed(
+                    attempts=attempt,
+                    cause=PRIOR_ATTEMPT_UNCERTAIN,
+                    answer_code=rejection_code(status, result.code),
+                )
+            return result
         return NotConfirmed(attempts=self._max_attempts, cause=cause)
 
     def _attempt(self, content: bytes, headers: Mapping[str, str], attempt: int) -> IntentResult:

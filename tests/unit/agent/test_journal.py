@@ -27,7 +27,7 @@ from agentguard_agent.journal import (
 
 from agentguard.client.intent import ANSWER_STATES, OPERATOR_STATES
 from tests.unit.agent.support import JOURNAL_NAME, REASON, Clock, open_journal
-from tests.unit.gateway_fakes import ORDER_ID
+from tests.unit.gateway_fakes import BASE_URL, ORDER_ID
 
 KEY = "intent-0123456789abcdef0123456789abcdef"
 BODY = b'{"tool":"refund.create","version":1,"arguments":{"order_id":"x","amount_minor":1000}}'
@@ -70,7 +70,7 @@ def test_the_tables_have_exactly_the_adr_columns(tmp_path: Path) -> None:
         "created_at",
     ]
     assert events == ["seq", "intent_id", "at", "status", "state", "reason_code", "cause"]
-    assert version == SCHEMA_VERSION == 1
+    assert version == SCHEMA_VERSION == 2  # TASK-035: the binding table (test_journal_binding)
 
 
 def test_the_connection_settings(tmp_path: Path) -> None:
@@ -219,7 +219,7 @@ def test_timestamps_are_utc_iso8601_from_the_injected_clock(tmp_path: Path) -> N
             datetime.datetime(2026, 12, 10, 14, 0, 5, tzinfo=plus_two),
         ]
     )
-    journal = Journal(tmp_path / JOURNAL_NAME, clock=lambda: next(moments))
+    journal = Journal(tmp_path / JOURNAL_NAME, gateway_url=BASE_URL, clock=lambda: next(moments))
     intent_id = _create(journal)
     journal.append(intent_id, JournalStatus.CONFLICT)
     assert journal.intent(intent_id).created_at == "2026-12-10T12:00:00.000000+00:00"
@@ -231,7 +231,11 @@ def test_timestamps_are_utc_iso8601_from_the_injected_clock(tmp_path: Path) -> N
 
 
 def test_a_naive_clock_is_refused(tmp_path: Path) -> None:
-    journal = Journal(tmp_path / JOURNAL_NAME, clock=lambda: datetime.datetime(2026, 12, 10))
+    journal = Journal(
+        tmp_path / JOURNAL_NAME,
+        gateway_url=BASE_URL,
+        clock=lambda: datetime.datetime(2026, 12, 10),
+    )
     with pytest.raises(ValueError):
         _create(journal)
     assert journal.intents() == []
@@ -305,12 +309,12 @@ def test_a_second_open_fails_even_when_the_first_only_read(tmp_path: Path) -> No
 def test_an_unknown_schema_version_refuses_to_open(tmp_path: Path) -> None:
     open_journal(tmp_path).close()
     with _raw(tmp_path / JOURNAL_NAME) as raw:
-        raw.execute("PRAGMA user_version = 2")
+        raw.execute("PRAGMA user_version = 3")
     with pytest.raises(JournalVersionError) as caught:
         open_journal(tmp_path)
     assert str(caught.value) == "journal schema version is not supported"
     with _raw(tmp_path / JOURNAL_NAME) as raw:  # refused, and the lock was released
-        assert raw.execute("PRAGMA user_version").fetchone() == (2,)
+        assert raw.execute("PRAGMA user_version").fetchone() == (3,)
 
 
 def test_a_foreign_sqlite_file_refuses_to_open(tmp_path: Path) -> None:
@@ -355,7 +359,7 @@ def test_finality_per_status(status: JournalStatus, state: str | None, final: bo
 
 
 def test_unresolved_is_oldest_first_and_skips_final_intents(tmp_path: Path) -> None:
-    journal = Journal(tmp_path / JOURNAL_NAME, clock=Clock())
+    journal = Journal(tmp_path / JOURNAL_NAME, gateway_url=BASE_URL, clock=Clock())
     ids = [_create(journal, key=f"intent-{n:032x}", amount=1_000 + n) for n in range(4)]
     journal.append(ids[1], JournalStatus.RECORDED, state="SUCCEEDED")
     journal.append(ids[2], JournalStatus.RECORDED, state="PENDING_APPROVAL")

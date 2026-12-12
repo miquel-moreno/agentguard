@@ -143,7 +143,7 @@ def _agent(
         BASE_URL, key, transport=transport, backoff_seconds=0.0, sleep=lambda _s: None
     )
     reader = OrderReader(BASE_URL, key, transport=transport)
-    journal = Journal(journal_path)
+    journal = Journal(journal_path, gateway_url=BASE_URL)
     model = ScriptedModel(turns)
 
     def close() -> None:

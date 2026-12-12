@@ -112,9 +112,10 @@ networks:
   # internal: no route to the outside world; db, migrate, executor and tests live only here.
   backend:
     internal: true
-  # The gateway joins this network, so that its 127.0.0.1 port can be published. In the
-  # demo profile (compose.demo.yaml) the agent sandbox is the only other member: it can
-  # reach the gateway and nothing on backend (no db, no executor).
+  # The gateway joins this network, so that its 127.0.0.1 port can be published; it is
+  # the only member. The demo agent is not on it: in the demo profile (compose.demo.yaml)
+  # the agent sandbox joins the internal agent-net, with the gateway and the egress proxy
+  # only, and reaches nothing on backend (no db, no executor).
   frontend: {}
 
 volumes:

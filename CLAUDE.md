@@ -34,7 +34,8 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   test FAILED@old and PASSED@HEAD; exit 0 iff so, 1 otherwise, 2 preconditions),
   `python3 scripts/smoke --docker "sudo docker" [--evidence FILE]` (deletes the `agentguard`
   volumes: `down -v` first and last), gitleaks on the host in `git` mode with `.gitleaks.toml`,
-  `.mailmap`, private repo, push from Windows PowerShell (no tokens in WSL), green CI.
+  `.mailmap`, push from Windows PowerShell (no tokens in WSL), green CI (the repo is public
+  since 2026-12-12; `main` is protected: push to `ci-check` first, then `main`).
 - Second-review proofs (owner, `docs/RELEASE_CHECKLIST.md` §9): `regression-proof-db`,
   `regression-proof --old 071c378 --file tests/regressions/test_review2_reproductions.py`,
   `regression-proof`, `demo-isolation-check`. sudo note: sudo's `use_pty` stops a job whose
@@ -122,6 +123,25 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   code block byte-identical, the same link targets and the language switch; the other docs
   stay English only. `scripts/demo-showcase` (owner-run, dev stack, never `.env.demo`;
   agents never run it) records the demo GIF per `docs/SHOWCASE.md`.
+- v0.1.1 (TASK-035; post-release review `docs/audits/2026-12-12_v0.1.0_post_release_review_result.md`,
+  OK WITH CORRECTIONS; ADR-003 Amendment 6). **Sticky uncertainty:** once a send of an
+  intent had an unknown outcome, a later `Rejected`/`Conflict` never makes it final. The
+  client returns `NotConfirmed` `PRIOR_ATTEMPT_UNCERTAIN` (`answer_code`, `compare=False`;
+  `rejection_code`) when a 409/4xx follows an ambiguous attempt in one call; the
+  orchestrator appends `NEEDS_RECONCILIATION` (non-final; `cause` = the code) for any
+  resume or `journal.ever_uncertain` intent; recovery resends stored key and bytes only.
+  A fresh first-attempt rejection stays final. **Journal binding:** schema
+  `user_version` 2, append-only one-row `journal_binding` (gateway URL, lowercase, no
+  trailing `/`); `Journal(path, *, gateway_url, clock)`; another URL →
+  `JournalBindingError` (`journal is bound to a different gateway`, entry point exit 2);
+  a version-1 journal is migrated on open (rows byte-identical). The agent key is not
+  bound (follow-up: agent identity). Regressions `tests/regressions/test_post_release_reproductions.py`
+  (owner proof `bash scripts/regression-proof --old 6bd32f6 --file tests/regressions/test_post_release_reproductions.py`);
+  integration I5. Branch protection (P4-C2) done 2026-12-12: rulesets `main` (four
+  required checks) and `release-tags`; the owner's push is two steps:
+  `git push origin HEAD:refs/heads/ci-check`, CI green, then `git push origin main`.
+  Public name Actarven at the v0.2 publication (brand only). The evidence clarification
+  `docs/evidence/2026-12-12_P4-B3_clarification.md`; v0.2 design next (ADR-004).
 
 ## Operator roles (TASK-020; `docs/ARCHITECTURE.md`, "Operator CLI → role")
 Every operator CLI connects with the owner URL and runs `SET LOCAL ROLE` first in each
@@ -251,6 +271,8 @@ alembic, `bootstrap-logins`, the seed and every operator CLI (`ADMIN_SECRETS`, e
 
 ## Working rules
 - One task per session.
+- The report `REPORT_TASK-NNN.md` becomes the commit message: its **first line starts with
+  `TASK-NNN:`** (never "REPORT").
 - No commits, pushes or docker.
 - `compose.yaml`, `Dockerfile`, `.dockerignore`, `Makefile`, `pyproject.toml` only via Write/Edit.
 - Keep the sandbox-placeholder block at the top of `.gitignore` unchanged.

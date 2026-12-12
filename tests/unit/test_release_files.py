@@ -2,9 +2,11 @@
 
 - LICENSE is the unmodified Apache License 2.0 text (its canonical sha256) and NOTICE
   names the project;
-- the version is 0.1.0, `pyproject.toml` declares the license as the SPDX expression
-  `Apache-2.0` with LICENSE and NOTICE as license files (TASK-033), and CHANGELOG.md has
-  its `0.1.0 (2026-12-12)` entry, Phases 0-4, the real-model run and the SHA pins;
+- the version is 0.1.1 (TASK-035), `pyproject.toml` declares the license as the SPDX
+  expression `Apache-2.0` with LICENSE and NOTICE as license files (TASK-033), and
+  CHANGELOG.md has its `0.1.1 (unreleased)` entry first (TASK-035: the PR-01 fix, the
+  claims, the evidence clarification, branch protection), then the released
+  `0.1.0 (2026-12-12)` entry, Phases 0-4, the real-model run and the SHA pins;
 - SECURITY.md: private advisory reporting, synthetic demo scope, no bounty;
 - docs/RELEASE.md names the four CI jobs exactly as `.github/workflows/ci.yml` does (the
   required checks of branch protection), the v0.1.0 checklist in the owner's order
@@ -52,9 +54,9 @@ def test_notice_names_the_project_and_the_license() -> None:
     assert "Apache License, Version 2.0" in notice
 
 
-def test_the_version_is_0_1_0() -> None:
+def test_the_version_is_0_1_1() -> None:
     project = tomllib.loads(_text("pyproject.toml"))["project"]
-    assert project["version"] == "0.1.0"
+    assert project["version"] == "0.1.1"
 
 
 def test_pyproject_declares_the_apache_2_license_and_its_files() -> None:
@@ -183,13 +185,44 @@ def test_the_changelog_has_the_dated_0_1_0_entry_for_phases_0_to_4() -> None:
     changelog = _text("CHANGELOG.md")
     assert changelog.startswith("# Changelog\n")
     headings = re.findall(r"^## (.+)$", changelog, flags=re.MULTILINE)
-    assert headings[0] == "0.1.0 (2026-12-12)"
-    assert "unreleased" not in changelog.lower()
+    assert headings[:2] == ["0.1.1 (unreleased)", "0.1.0 (2026-12-12)"]  # TASK-035
     entry = changelog.split("## 0.1.0 (2026-12-12)", 1)[1].split("\n## ", 1)[0]
+    assert "unreleased" not in entry.lower()  # 0.1.0 stays as released
     for phase in ("Phase 0", "Phase 1", "Phase 2", "Phase 3", "Phase 4"):
         assert phase in entry, phase
     assert "docs/evidence/2026-12-12_P4-B3_real_model_run.md" in entry  # the real-model run
     assert "full commit SHAs" in entry  # the pins (P4-C3)
+
+
+def test_the_changelog_has_the_0_1_1_entry() -> None:
+    changelog = _text("CHANGELOG.md")
+    entry = changelog.split("## 0.1.1 (unreleased)", 1)[1].split("\n## 0.1.0 ", 1)[0]
+    for phrase in (
+        "PR-01",
+        "NEEDS_RECONCILIATION",
+        "PRIOR_ATTEMPT_UNCERTAIN",
+        "docs/evidence/2026-12-12_P4-B3_clarification.md",
+        "ruleset",
+        "Synthetic data and effects only",
+    ):
+        assert phrase in entry, phrase
+
+
+def test_release_records_p4_c2_done_and_the_v0_1_1_checklist() -> None:
+    release = _text("docs/RELEASE.md")
+    for phrase in (
+        "29362853",
+        "release-tags",
+        "9ab7f6b..6bd32f6",
+        "git push origin HEAD:refs/heads/ci-check",
+        "### The v0.1.1 checklist (TASK-035)",
+        "git tag -a v0.1.1",
+        "English and in Spanish",
+        "uv lock",
+    ):
+        assert phrase in release, phrase
+    v011 = release.split("### The v0.1.1 checklist (TASK-035)", 1)[1]
+    assert v011.index("gitleaks git") < v011.index("ci-check") < v011.index("git tag -a v0.1.1")
 
 
 def test_security_policy_says_private_advisory_synthetic_scope_no_bounty() -> None:

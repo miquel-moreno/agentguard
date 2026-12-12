@@ -9,6 +9,8 @@ real file under `tmp_path`. Nothing leaves the process.
 - a bad configuration, or a present `ANTHROPIC_CUSTOM_HEADERS`: the fixed message on
   stderr, exit 2, nothing built;
 - a journal held by another process: the fixed message, exit 3 (the real factory);
+- a journal bound to another gateway (TASK-035): the fixed message, exit 2, before any
+  recovery (the real factory);
 - the recovery summary line first (counts only);
 - a message round trip; `/recover`; `/quit`; end of input (exit 0);
 - a line over 4,000 characters is refused with a fixed message and never sent;
@@ -45,12 +47,13 @@ from tests.unit.gateway_fakes import ORDER_ID, REQUEST_ID, Script, action, json_
 
 AGENT_SECRET = "ag_main_test_marker_" + "k" * 24
 MODEL_CREDENTIAL = "offline-test-not-a-key"
+GATEWAY = "http://gateway.invalid"
 SECRET_MARKERS = (AGENT_SECRET, MODEL_CREDENTIAL, REQUEST_ID)
 
 
 def environment(tmp_path: Path, **overrides: str | None) -> dict[str, str]:
     base: dict[str, str | None] = {
-        GATEWAY_URL: "http://gateway.invalid",
+        GATEWAY_URL: GATEWAY,
         AGENT_KEY: AGENT_SECRET,
         ANTHROPIC_API_KEY: MODEL_CREDENTIAL,
         JOURNAL: str(tmp_path / "agent-journal.sqlite3"),
@@ -113,7 +116,8 @@ class Rig:
         )
         self.intent_clients.append(intents)
         reader = OrderReader(config.gateway_url, config.agent_key, transport=transport)
-        orchestrator = Orchestrator(model, intents, reader, Journal(config.journal_path))
+        journal = Journal(config.journal_path, gateway_url=config.gateway_url)
+        orchestrator = Orchestrator(model, intents, reader, journal)
         self.built.append(orchestrator)
         return orchestrator
 
@@ -156,7 +160,7 @@ def run_main(
 
 
 def journal_is_free(tmp_path: Path) -> bool:
-    Journal(tmp_path / "agent-journal.sqlite3").close()  # raises if still locked
+    Journal(tmp_path / "agent-journal.sqlite3", gateway_url=GATEWAY).close()  # raises if locked
     return True
 
 
@@ -191,7 +195,7 @@ def test_arguments_are_refused(tmp_path: Path) -> None:
 
 
 def test_a_locked_journal_exits_3(tmp_path: Path) -> None:
-    holder = Journal(tmp_path / "agent-journal.sqlite3")
+    holder = Journal(tmp_path / "agent-journal.sqlite3", gateway_url=GATEWAY)
     try:
         # The real factory: the journal is opened first, so nothing else is built.
         outcome = run_main(tmp_path, "hello\n", factory=entry.build_orchestrator)
@@ -200,6 +204,31 @@ def test_a_locked_journal_exits_3(tmp_path: Path) -> None:
     assert outcome.code == 3
     assert outcome.out == ""
     assert outcome.err == "journal is in use by another process\n"
+
+
+def test_a_journal_bound_to_another_gateway_exits_2_before_recovery(tmp_path: Path) -> None:
+    other = Journal(tmp_path / "agent-journal.sqlite3", gateway_url="http://other.invalid")
+    other.create_intent(
+        idempotency_key=intent.new_intent_key(),
+        order_id=ORDER_ID,
+        amount_minor=1_000,
+        currency="EUR",
+        body=b"{}",
+        reason="r",
+    )
+    other.close()
+    rig = Rig([], Script(json_answer(201, action("SUCCEEDED"))))
+
+    def real_factory(config: AgentConfig) -> Orchestrator:
+        rig.built.append(entry.build_orchestrator(config))  # never reached
+        return rig.built[-1]
+
+    outcome = run_main(tmp_path, "hello\n", rig, factory=real_factory)
+    assert outcome.code == 2
+    assert outcome.out == ""
+    assert outcome.err == "journal is bound to a different gateway\n"
+    assert rig.built == [] and rig.gateway.requests == []
+    Journal(tmp_path / "agent-journal.sqlite3", gateway_url="http://other.invalid").close()
 
 
 def test_a_journal_that_cannot_be_opened_exits_1(tmp_path: Path) -> None:
@@ -214,7 +243,7 @@ def test_a_journal_that_cannot_be_opened_exits_1(tmp_path: Path) -> None:
 
 
 def test_the_recovery_summary_comes_first(tmp_path: Path) -> None:
-    journal = Journal(tmp_path / "agent-journal.sqlite3")
+    journal = Journal(tmp_path / "agent-journal.sqlite3", gateway_url=GATEWAY)
     journal.create_intent(
         idempotency_key=intent.new_intent_key(),
         order_id=ORDER_ID,

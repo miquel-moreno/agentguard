@@ -40,6 +40,20 @@ Amendment 1). It owns every intent; the model never does.
   current event appends nothing (TASK-031, decision 8: the journal does not grow with
   every recovery of a still-pending intent); the resume still counts in
   `RecoverySummary`. A first send always appends its outcome.
+- Sticky uncertainty (TASK-035, post-release review PR-01; ADR-003 Amendment 6). Before
+  a send, the orchestrator notes whether the intent is **uncertain**: it is a resume
+  (recovery only resends non-final intents, so an earlier send may have committed, even
+  one left PENDING_SEND by a crash) or `journal.ever_uncertain` holds. A `Rejected` or a
+  `Conflict` for an uncertain intent, or a `NotConfirmed` with cause
+  `PRIOR_ATTEMPT_UNCERTAIN` (the client saw the ambiguity within one call), is appended
+  as NEEDS_RECONCILIATION with the answer's fixed code (`rejection_code`) as `cause`:
+  not final, so the duplicate guard stays engaged, recovery keeps resending the stored
+  key and bytes (within `max_resumes`), and the model is told `pending confirmation; do
+  not retry`. Only a validated 2xx about the original request replaces it with the
+  request's known state (`Recorded`: final, or PENDING_APPROVAL; `OperatorNeeded`), and
+  only a final state resolves it; an operator acts at the gateway (reconcile, decide),
+  after which a replay answers with that final state. A key is never generated for it. A
+  fresh rejection (first send, no earlier ambiguity) stays final, as before.
 - `close()` (TASK-031) closes the journal (its lock) and every collaborator that has a
   `close()`.
 
@@ -148,8 +162,20 @@ def _type_name(error: BaseException) -> str:
     return "OTHER"
 
 
-def _outcome(result: IntentResult) -> _Outcome:
-    """The journal event and the model's sentence for a client result (D4 table)."""
+def _needs_reconciliation(code: str | None) -> _Outcome:
+    """A rejection or a conflict that cannot settle an uncertain intent (TASK-035)."""
+    return _Outcome(
+        JournalStatus.NEEDS_RECONCILIATION,
+        None,
+        None,
+        valid_code(code),
+        messages.PENDING_CONFIRMATION,
+    )
+
+
+def _outcome(result: IntentResult, *, uncertain: bool) -> _Outcome:
+    """The journal event and the model's sentence for a client result (D4 table;
+    TASK-035: `uncertain` turns a rejection or a conflict into NEEDS_RECONCILIATION)."""
     if isinstance(result, Recorded):
         state, code = valid_code(result.state), valid_code(result.reason_code)
         if is_final(JournalStatus.RECORDED, state):
@@ -168,6 +194,8 @@ def _outcome(result: IntentResult) -> _Outcome:
             messages.PENDING_CONFIRMATION,
         )
     if isinstance(result, NotConfirmed):
+        if result.cause == intent.PRIOR_ATTEMPT_UNCERTAIN:
+            return _needs_reconciliation(result.answer_code)
         return _Outcome(
             JournalStatus.NOT_CONFIRMED,
             None,
@@ -176,10 +204,14 @@ def _outcome(result: IntentResult) -> _Outcome:
             messages.PENDING_CONFIRMATION,
         )
     if isinstance(result, Conflict):
+        if uncertain:
+            return _needs_reconciliation(intent.rejection_code(409, result.code))
         return _Outcome(
             JournalStatus.CONFLICT, None, None, valid_code(result.code), messages.CONFLICT
         )
     if isinstance(result, Rejected):
+        if uncertain:
+            return _needs_reconciliation(intent.rejection_code(result.http_status, result.code))
         code = valid_code(result.code)
         return _Outcome(JournalStatus.REJECTED, None, None, code, messages.rejected(code))
     raise TypeError("unknown client result")  # a bug: never mistaken for an answer
@@ -351,7 +383,9 @@ class Orchestrator:
 
     def _send(self, stored: Intent, *, resuming: bool = False) -> str:
         """Submit the stored key and the stored body bytes; append the outcome (a resume
-        with an unchanged outcome appends nothing)."""
+        with an unchanged outcome appends nothing). A resume, or an intent whose events
+        were ever uncertain, never becomes final through a rejection (TASK-035)."""
+        uncertain = resuming or self._journal.ever_uncertain(stored.intent_id)
         try:
             result = self._intents.submit_bytes(stored.idempotency_key, stored.body)
         except Exception as error:  # recorded as EXCEPTION and resumed later (D4)
@@ -359,7 +393,9 @@ class Orchestrator:
             self._record(stored.intent_id, JournalStatus.EXCEPTION, cause=name, resuming=resuming)
             logger.warning("agent intent submit raised exc_type=%s", name)
             return messages.PENDING_CONFIRMATION
-        outcome = _outcome(result)
+        outcome = _outcome(result, uncertain=uncertain)
+        if outcome.status is JournalStatus.NEEDS_RECONCILIATION:
+            logger.warning("agent intent needs reconciliation code=%s", outcome.cause or "-")
         self._record(
             stored.intent_id,
             outcome.status,

@@ -25,8 +25,9 @@ one is present, even empty, `from_env` raises `ConfigError` (`configuration erro
 `build_orchestrator(config)` quiets the SDK's and the HTTP libraries' loggers
 (`quiet_sdk_loggers`: WARNING; `ANTHROPIC_LOG` is never set) and wires `AnthropicModel`,
 `IntentClient`, `OrderReader` and `Journal` into an `Orchestrator`. It opens the journal
-(the exclusive lock). The interactive entry point is `agentguard_agent.__main__`
-(TASK-031).
+(the exclusive lock) bound to `AGENTGUARD_GATEWAY_URL` (TASK-035: a journal created for
+another gateway raises `JournalBindingError`). The interactive entry point is
+`agentguard_agent.__main__` (TASK-031).
 """
 
 import logging
@@ -177,7 +178,8 @@ def build_orchestrator(
     quiet_sdk_loggers()
     # The journal first (TASK-031): if it is locked or cannot be opened, nothing else
     # has been built.
-    journal = Journal(config.journal_path)
+    # Bound to the gateway URL (TASK-035): a journal of another gateway is refused here.
+    journal = Journal(config.journal_path, gateway_url=config.gateway_url)
     try:
         model = AnthropicModel(
             config.anthropic_api_key,

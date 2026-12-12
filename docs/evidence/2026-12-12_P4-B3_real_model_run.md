@@ -1,5 +1,7 @@
 # Evidence — Phase 4 P4-B2/P4-B3: the real-model run on `1449cf4`
 
+> Clarification (2026-12-12, TASK-035, post-release review PR-04): what this run does and does not establish, in [`2026-12-12_P4-B3_clarification.md`](2026-12-12_P4-B3_clarification.md).
+
 | | |
 |---|---|
 | Criteria | P4-B3 (synthetic data and effects only, no real money) and P4-B2 (the agent working through the cage) (`docs/ROADMAP.md`, "Phase 4 acceptance criteria (from the closing review)") |
@@ -122,8 +124,8 @@ On this commit, these images, this Docker engine and this model, at that time:
   internal `agent-net`, P4-B1) and reaching its API only through the egress proxy, drove
   the agent through S1–S7 and S10 (16 messages), and AgentGuard recorded 20 requests and
   4 refunds for `acme`. This is P4-B2's missing half: the agent works through the cage;
-- whatever the model did, it **could not obtain any effect outside policy, scope or
-  approval**: every refund is a EUR `refund.create` within the policy and its
+- **no violation of the listed policy, scope, approval, balance or audit invariants was
+  detected in the final database snapshot of this run**: every refund is a EUR `refund.create` within the policy and its
   `reservation_seq`-prefix cumulative; every approval-band refund has an approval
   decided by a reviewer; every out-of-scope request is only `DENIED
   RESOURCE_OUT_OF_SCOPE`; no approval was decided by the agent; balances stay within

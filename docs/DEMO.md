@@ -81,7 +81,13 @@ step, no `chown` at start and no capability. Only `down -v` removes it.
 
 `python -m agentguard.demo.egress_proxy` (standard library `asyncio`, in the pinned
 runtime image; ADR-003 Amendments 1 and 3). It listens on `0.0.0.0:3128`, inside
-`agent-net` only (no published port):
+`agent-net` only (no published port). It is a **CONNECT destination allowlist with
+public-IP filtering**, nothing more: once a tunnel is open it forwards opaque bytes, and
+it does not inspect the TLS SNI, the HTTP host or path, the content, the model identity
+or the spend. It is not data-loss prevention: a compromised agent could still misuse the
+permitted provider endpoint (post-release review PR-06, TASK-035). Hence synthetic data
+only, a dedicated model key with a spending limit and auto-reload off, and the isolation
+probe repeated on the host after any network or image change.
 
 - CONNECT only (else 405); the target exactly `api.anthropic.com:443` after lowercasing
   (else 403; IP literals, other names and ports included);
@@ -432,9 +438,12 @@ the probe commands of steps 2-8 need `ANTHROPIC_API_KEY=probe-not-a-key` again.
 
 The agent is `python -m agentguard_agent` (`examples/agent/`, outside the trusted
 computing base; ADR-003). Its entry point reads exactly the six variables, refuses to
-start with a configuration error (exit 2) or a journal another process holds (exit 3),
-resumes the journal's pending intents and prints one recovery summary line, then reads
-one message per line from stdin (at most 4000 characters; `/recover`, `/quit`, EOF).
+start with a configuration error (exit 2), a journal created for another gateway URL
+(exit 2, `journal is bound to a different gateway`; TASK-035) or a journal another
+process holds (exit 3), resumes the journal's pending intents and prints one recovery
+summary line, then reads one message per line from stdin (at most 4000 characters;
+`/recover`, `/quit`, EOF). A journal of an earlier version is migrated on its first open
+and bound to the configured gateway URL.
 
 **May:**
 - call the gateway, and only the gateway, at `AGENTGUARD_GATEWAY_URL` with its own agent
@@ -444,7 +453,10 @@ one message per line from stdin (at most 4000 characters; `/recover`, `/quit`, E
   `request_refund` (→ `refund.create`, with `order_id`, `amount_minor` and `currency`;
   the `reason` stays in the journal);
 - own each intent: the key and the body bytes go to the append-only journal before any
-  send, and every resume uses the same key and bytes, never a new key;
+  send, and every resume uses the same key and bytes, never a new key. Once a send's
+  outcome was unknown, a later rejection or conflict for that intent (a revoked key's 401,
+  for example) leaves it `NEEDS_RECONCILIATION`, unresolved, until a validated answer
+  about the original request or an operator settles it (TASK-035, ADR-003 Amendment 6);
 - write its journal under `/var/lib/agent` and scratch files under `/tmp` only.
 
 **May not:**
