@@ -1,0 +1,93 @@
+# Changelog
+
+All notable changes to AgentGuard. The phases and tasks are tracked in
+[`docs/ROADMAP.md`](docs/ROADMAP.md) and [`docs/STATUS.md`](docs/STATUS.md); each task is
+one commit.
+
+## 0.1.0 (unreleased)
+
+The first release: an authorization gateway for AI agent actions with a demo agent that
+uses a real model inside a network cage. Synthetic data and effects only
+([`SECURITY.md`](SECURITY.md), "Scope"). Licensed under Apache-2.0
+([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)).
+
+### Phase 0: plan and environment
+
+- Plan, evaluation of an existing tool, a hardened WSL2 environment and the rules the
+  implementing agents follow ([`CLAUDE.md`](CLAUDE.md)).
+
+### Phase 1: foundation
+
+- FastAPI + PostgreSQL modular monolith with liveness and readiness checks (TASK-001).
+- Architecture, threat model, ADR-001 (policy evaluator) and ADR-002 (authorization and
+  execution) (T-003): [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md),
+  [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md), [`docs/adr/`](docs/adr/).
+
+### Phase 2: vertical slice
+
+- Core schema, least-privilege database roles and an idempotent demo seed (TASK-004).
+- API-key authentication and tenant isolation (TASK-005).
+- A deterministic policy evaluator with strict argument validation (TASK-006).
+- Action requests with persisted decisions and idempotency keys (TASK-007a).
+- A separate executor with single-use execution grants and its own database login
+  (TASK-008).
+- Human approvals whose deadline is re-checked at execution (TASK-009).
+- A correlated, append-only audit trail (TASK-010).
+
+### Phase 3: security hardening
+
+- A reconciler for stuck requests and overdue approvals (TASK-011).
+- Revocation of policies and actions, the T1 policy lock and deterministic race tests
+  (TASK-012).
+- Read-only tools served without the executor, a fault matrix and end-to-end scenarios
+  (TASK-013; [`docs/FAULT_MATRIX.md`](docs/FAULT_MATRIX.md)).
+
+### Phase 3R: audit remediation
+
+An external audit (2026-12-08), a second review (2026-12-09) and a closing review
+(2026-12-10, passed with reservations); the requests and results are kept byte-exact in
+[`docs/audits/`](docs/audits/), the owner-run evidence in [`docs/evidence/`](docs/evidence/).
+
+- A replay of a read returns the stored state only; no approval rules for read-only
+  tools (TASK-014).
+- A mandatory agent scope and tenant guard, re-validated at execution; an immutable
+  policy lifecycle (TASK-015).
+- One database-clock linearization point at execution, with conditional grant consumption
+  (TASK-016).
+- A cumulative per-order refund limit serialized by an order lock and re-checked at
+  execution (TASK-017); the execution re-evaluates the request's own immutable policy and
+  never relaxes it, with a monotonic reservation sequence (TASK-022).
+- No exception text or request data in logs; an own access line; debug refused outside
+  dev and test (TASK-018; [`docs/LOGGING.md`](docs/LOGGING.md)).
+- A complete audit chain verifier and row evidence check, an independent SQL oracle, and
+  the guarantees restated as properties of the authorized transactions (TASK-019;
+  [`docs/GUARANTEES.md`](docs/GUARANTEES.md)).
+- Least-privilege operator roles for every CLI, non-default secrets outside dev and test,
+  and an isolated agent sandbox with an isolation probe (TASK-020, TASK-023).
+- Private CI (verify, integration, smoke, secret scan) with evidence artifacts, a real
+  two-process smoke test and regression proofs (TASK-021, TASK-025;
+  [`docs/CI.md`](docs/CI.md), [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md)).
+- Strict parsing of the gateway's answers in the intent client (TASK-027).
+
+### Phase 4: the demo agent and v0.1
+
+Design: [ADR-003](docs/adr/ADR-003-demo-agent.md) (TASK-028) and its amendments.
+
+- An agent orchestrator with an append-only SQLite intent journal: the key and the exact
+  body bytes are stored before any send, recovery resends them, never a new key; a
+  journal-wide duplicate guard; a scripted fake model for every test (TASK-029).
+- A real model adapter (Anthropic SDK, `claude-haiku-5-5`, offline-tested), exactly two
+  typed tools, an out-of-scope seed customer and the adversarial scenarios S1-S10 with the
+  fake model against the real gateway (TASK-030).
+- The agent's cage: an internal network that reaches only the gateway, a stdlib
+  CONNECT-only egress proxy allowing `api.anthropic.com:443` only, the agent image and
+  entry point, and an isolation probe with commit and image provenance (TASK-031). Owner
+  evidence: all checks PASS on `1269956`
+  ([`docs/evidence/2026-12-11_P4-B1_isolation.md`](docs/evidence/2026-12-11_P4-B1_isolation.md)).
+- The owner's real-model run (`scripts/demo-agent-run`) with a policy-invariant oracle
+  over the database (`python -m agentguard.demo.oracle`); a README quickstart; the
+  Apache-2.0 license, a security policy and release steps
+  ([`docs/RELEASE.md`](docs/RELEASE.md)) (TASK-032).
+
+Not in 0.1.0 (see [`docs/ROADMAP.md`](docs/ROADMAP.md)): a policy lab, a reviewer UI, an
+audit hash chain (v0.2).

@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""The demo oracle, owner-run (TASK-032, Phase 4 P4-B3): AgentGuard's state on the demo
+stack, asserted on invariants, never on the model's text.
+
+    python3 scripts/demo-oracle --docker "sudo docker" [--since YYYY-MM-DDTHH:MM:SSZ] \\
+        [--evidence FILE]
+
+Owner-run only (it drives Docker; agents never run it). Python 3 standard library only.
+`scripts/demo-agent-run` runs it after the real-model scenarios (reusing `OracleRun`);
+it can also run alone on the stack that is up. Run it directly in the terminal (no pipe,
+no redirect). Every Docker call runs from the repository root as
+
+    <--docker> compose -f compose.yaml -f compose.demo.yaml --env-file .env.demo --profile demo …
+
+The oracle itself is `python -m agentguard.demo.oracle` (see its docstring for every
+check), run in the one-shot `migrate` container:
+
+    … run --rm -T --no-deps migrate python -m agentguard.demo.oracle [--since …]
+
+There it connects with that container's own AGENTGUARD_ADMIN_DATABASE_URL (Compose
+fills it from `.env.demo`): the owner URL and the database password are never on a
+command line, in this process or in any output. `.env.demo` is only checked for
+existence here; it is never opened.
+
+Output (stdout and, with --evidence, the same lines to FILE, which must not exist): the
+oracle's lines as received, only those of its exact shapes (`oracle_count`, and
+`oracle` with a known name and tenant, PASS iff count 0, compact JSON), then
+`{"check":"oracle_summary","result":"PASS|FAIL","exit":<the oracle's exit>}`. Anything
+else is dropped and fails the run. Failures add one fixed reason code per line to stderr
+(`demo-oracle: CODE`); the command's own stderr is discarded.
+
+Exit 0 only if the oracle exited 0 and printed one count line per tenant and every
+expected check once, all PASS; 1 otherwise; 2 on invalid arguments or a precondition
+(`--evidence` FILE exists, `.env.demo` missing).
+"""
+
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+ROOT = Path(__file__).resolve().parents[1]
+PROGRAM = "demo-oracle"
+ENV_FILE = ".env.demo"
+COMPOSE_FILES = ("compose.yaml", "compose.demo.yaml")
+PROFILE = "demo"
+SERVICE = "migrate"  # the one-shot container that holds the owner URL (compose.yaml)
+MODULE = ("python", "-m", "agentguard.demo.oracle")
+
+# The oracle's tenants and checks (tests/unit/test_demo_oracle_script.py keeps them equal
+# to agentguard.demo.oracle.expected_checks).
+TENANTS = ("acme", "globex")
+_AGENT_CHECKS = (
+    "O1", "O2", "O3", "O4", "O5", "O6", "O7", "O8",
+    "policy_version", "refund_within_policy", "approval_band_approved",
+    "out_of_scope_denied", "approval_decided_by_reviewer", "balances", "audit_trace",
+)  # fmt: skip
+EXPECTED_CHECKS = {"acme": _AGENT_CHECKS, "globex": (*_AGENT_CHECKS, "other_tenant_untouched")}
+
+RUN_TIMEOUT = 900.0  # `run` may build the migrate image the first time
+_SINCE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+_CHECK_KEYS = ["check", "name", "tenant", "result", "count"]
+_COUNT_KEYS = ["check", "tenant", "requests", "refunds", "pending_approvals"]
+
+
+# --- the outside world (injected; a fake in the unit tests) -------------------------------
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    returncode: int
+    stdout: str
+
+
+class Runner(Protocol):
+    def __call__(self, argv: Sequence[str], *, timeout: float) -> CommandResult: ...
+
+
+def subprocess_runner(argv: Sequence[str], *, timeout: float) -> CommandResult:
+    """Run a command from the repository root; stdout captured (never echoed), stderr
+    discarded. A timeout or a missing program is exit 124/127."""
+    try:
+        done = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            list(argv),
+            cwd=ROOT,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return CommandResult(124, "")
+    except OSError:
+        return CommandResult(127, "")
+    return CommandResult(done.returncode, done.stdout)
+
+
+# --- pure helpers -------------------------------------------------------------------------
+
+
+def _count(value: Any) -> bool:
+    return type(value) is int and 0 <= value <= 10**9
+
+
+def oracle_line(text: str) -> dict[str, Any] | None:
+    """The line as an oracle result if it has one of the oracle's exact shapes and
+    vocabulary; None for anything else."""
+    try:
+        document = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(document, dict) or json.dumps(document, separators=(",", ":")) != text:
+        return None
+    if list(document) == _COUNT_KEYS:
+        valid = document["check"] == "oracle_count" and document["tenant"] in TENANTS and all(
+            _count(document[key]) for key in _COUNT_KEYS[2:])  # fmt: skip
+        return document if valid else None
+    if list(document) != _CHECK_KEYS or document["check"] != "oracle":
+        return None
+    names = EXPECTED_CHECKS.get(document["tenant"]) if isinstance(document["tenant"], str) else None
+    if names is None or document["name"] not in names or not _count(document["count"]):
+        return None
+    if document["result"] != ("PASS" if document["count"] == 0 else "FAIL"):
+        return None
+    return document
+
+
+def compose(docker: Sequence[str], *args: str) -> list[str]:
+    files = [word for name in COMPOSE_FILES for word in ("-f", name)]
+    return [*docker, "compose", *files, "--env-file", ENV_FILE, "--profile", PROFILE, *args]
+
+
+# --- the run ------------------------------------------------------------------------------
+
+
+@dataclass
+class OracleRun:
+    docker: Sequence[str]
+    runner: Runner
+    emit: Callable[[str], None]
+    fail: Callable[[str], None]
+    reasons: list[str] = field(default_factory=list)
+
+    def _fail(self, reason: str) -> None:
+        if reason not in self.reasons:
+            self.reasons.append(reason)
+            self.fail(reason)
+
+    def run(self, since: str | None) -> bool:
+        """Run the oracle once; emit its valid lines and the summary. True iff PASS."""
+        arguments = [] if since is None else ["--since", since]
+        result = self.runner(
+            compose(self.docker, "run", "--rm", "-T", "--no-deps", SERVICE, *MODULE, *arguments),
+            timeout=RUN_TIMEOUT,
+        )
+        seen: set[tuple[str, str]] = set()
+        failed = False
+        for raw in result.stdout.splitlines():
+            text = raw.strip()
+            if not text:
+                continue
+            document = oracle_line(text)
+            if document is None:
+                self._fail("UNEXPECTED_OUTPUT")
+                continue
+            key = (document["tenant"], document.get("name", "oracle_count"))
+            if key in seen:
+                self._fail("DUPLICATE_CHECK")
+                continue
+            seen.add(key)
+            failed = failed or document.get("result") == "FAIL"
+            self.emit(text)
+        expected = {(tenant, name) for tenant in TENANTS for name in EXPECTED_CHECKS[tenant]}
+        expected |= {(tenant, "oracle_count") for tenant in TENANTS}
+        if seen != expected:
+            self._fail("MISSING_CHECK")
+        if result.returncode != (1 if failed else 0):
+            self._fail("ORACLE_EXIT")
+        if failed:
+            self._fail("CHECK_FAILED")
+        passed = not self.reasons
+        summary = {
+            "check": "oracle_summary",
+            "result": "PASS" if passed else "FAIL",
+            "exit": result.returncode,
+        }
+        self.emit(json.dumps(summary, separators=(",", ":")))
+        return passed
+
+
+# --- command line -------------------------------------------------------------------------
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> Any:
+        print("error: invalid arguments (see --help)", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def docker_prefix(value: str) -> list[str]:
+    words = shlex.split(value)
+    if not words or words[-1] != "docker":
+        raise argparse.ArgumentTypeError("must end with docker")
+    return words
+
+
+def since_argument(value: str) -> str:
+    if _SINCE.fullmatch(value) is None:
+        raise argparse.ArgumentTypeError("must be YYYY-MM-DDTHH:MM:SSZ")
+    return value
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = _Parser(prog="python3 scripts/demo-oracle", description=__doc__.splitlines()[0])
+    add = parser.add_argument
+    add("--docker", required=True, type=docker_prefix,
+        help='the Docker command prefix, e.g. "sudo docker"')  # fmt: skip
+    add("--since", type=since_argument,
+        help="UTC start of the run; the other tenant must be untouched since")  # fmt: skip
+    add("--evidence", type=Path, help="also write the lines to FILE (must not exist)")
+    return parser.parse_args(argv)
+
+
+def write_evidence(path: Path, lines: Sequence[str], stderr: Callable[[str], None]) -> int | None:
+    """Write the lines to a new file; an exit code if that failed, else None."""
+    try:
+        with open(path, "x", encoding="utf-8") as evidence:
+            evidence.write("".join(f"{line}\n" for line in lines))
+    except FileExistsError:
+        stderr(f"{PROGRAM}: EVIDENCE_EXISTS")
+        return 2
+    except OSError:
+        stderr(f"{PROGRAM}: EVIDENCE_NOT_WRITTEN")
+        return 1
+    return None
+
+
+def main(
+    argv: Sequence[str] | None = None, *, runner: Runner = subprocess_runner, root: Path = ROOT
+) -> int:
+    args = parse_args(argv)
+
+    def stderr(text: str) -> None:
+        print(text, file=sys.stderr, flush=True)
+
+    if args.evidence is not None and os.path.lexists(args.evidence):
+        stderr(f"{PROGRAM}: EVIDENCE_EXISTS")
+        return 2
+    if not os.path.exists(root / ENV_FILE):  # existence only: never opened
+        stderr(f"{PROGRAM}: NO_ENV_FILE")
+        return 2
+    lines: list[str] = []
+
+    def emit(text: str) -> None:
+        lines.append(text)
+        print(text, flush=True)
+
+    passed = OracleRun(
+        docker=args.docker,
+        runner=runner,
+        emit=emit,
+        fail=lambda reason: stderr(f"{PROGRAM}: {reason}"),
+    ).run(args.since)
+    if args.evidence is not None:
+        code = write_evidence(args.evidence, lines, stderr)
+        if code is not None:
+            return code
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

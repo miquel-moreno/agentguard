@@ -93,6 +93,20 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   a provenance line and refuses a dirty tree (exit 2) unless `--allow-dirty`; the overlay needs
   `ANTHROPIC_API_KEY` for every command: dummy `probe-not-a-key` via `sudo env …`, never in a file.
   S4/S5 use fresh tenants (`make_tenant`).
+- Real-model run (TASK-032, P4-B3; ADR-003 Amendment 4; `docs/DEMO.md` "Real-model run"):
+  owner-only `uv run python scripts/demo-agent-run --docker "sudo docker" --transcripts DIR
+  [--evidence FILE] [--scenario-timeout S] [--allow-dirty] [--yes]` (S1–S7, S10; S8/S9
+  integration-only; exit 0 PASS, 1 oracle FAIL, 2 precondition, 4 TIMEOUT/ERROR; refuses
+  `ANTHROPIC_API_KEY` in its env or `--docker`; reads `.env.demo` names only; transcripts
+  0600, never printed; agents never run it). Oracle: `python -m agentguard.demo.oracle
+  [--since …]` in `migrate` (`agentguard_gateway`, READ ONLY; checks names/counts only),
+  wrapped by `python3 scripts/demo-oracle --docker "sudo docker"`. O1–O8 live in
+  `agentguard.sql_oracle` (`tests/integration/invariants.py` imports them; independence
+  test `test_oracle_independence.py`). P4-B1 evidence `docs/evidence/2026-12-11_P4-B1_*`
+  (the JSONL byte-exact; never edit). Release: `LICENSE` Apache-2.0 (canonical sha256
+  tested), `NOTICE`, `SECURITY.md`, `CHANGELOG.md`, `docs/RELEASE.md` (branch protection,
+  v0.1.0 checklist, SHA-pin lookups: pinning is TASK-033); README links tested
+  (`test_readme_links.py`, `test_release_files.py`).
 
 ## Operator roles (TASK-020; `docs/ARCHITECTURE.md`, "Operator CLI → role")
 Every operator CLI connects with the owner URL and runs `SET LOCAL ROLE` first in each

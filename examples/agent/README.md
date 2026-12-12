@@ -107,16 +107,22 @@ The owner sequence (`docs/DEMO.md`, "Owner commands"): generate `.env.demo`, `do
 build every image (the agent's included), bring up `app` and `egress-proxy`, issue the
 agent key into `.env.demo`, run the isolation check
 (`python3 scripts/demo-isolation-check --docker "sudo env ANTHROPIC_API_KEY=probe-not-a-key docker" …`,
-a dummy key on the command line, never in a file), then, in TASK-032, with the owner's
-own key as `ANTHROPIC_API_KEY=<ANTHROPIC_API_KEY>` in `.env.demo`:
+a dummy key on the command line, never in a file), then, with the owner's own key as
+`ANTHROPIC_API_KEY=<ANTHROPIC_API_KEY>` in `.env.demo` (added without echo; `docs/DEMO.md`,
+"Real-model run (TASK-032)", R1–R2):
 
 ```sh
 sudo docker compose -f compose.yaml -f compose.demo.yaml --env-file .env.demo --profile demo run --rm agent-sandbox
 ```
 
-## Not yet here
+## The real-model run (TASK-032)
 
-- The owner demo with the real model (S1–S10 against the real model): TASK-032.
+`scripts/demo-agent-run` (owner-only) plays S1–S7 and S10 with the real model, one fresh
+container per scenario, and then runs the policy-invariant oracle over the database
+(`python -m agentguard.demo.oracle` in the `migrate` container). S8 and S9 need fault
+injection and stay integration-only. The transcripts are kept (0600) but never asserted
+on: the oracle decides. Steps, the order mapping and the cost note: `docs/DEMO.md`,
+"Real-model run (TASK-032)"; design: ADR-003 Amendment 4.
 
 ## Tests
 

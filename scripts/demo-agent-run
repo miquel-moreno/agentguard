@@ -1,0 +1,609 @@
+#!/usr/bin/env python3
+"""The real-model demo run, owner-run (TASK-032, Phase 4 P4-B3; ADR-003 D7, Amendment 4).
+
+    uv run python scripts/demo-agent-run --docker "sudo docker" --transcripts DIR \\
+        [--evidence FILE] [--scenario-timeout SECONDS] [--allow-dirty] [--yes]
+
+Owner-run only: it drives Docker and, through the agent, the model API (agents and CI
+never run it). Python standard library plus the project (`agentguard.seed` for the
+seeded ids, `agentguard_agent.scenarios` for the messages), on the host, from the
+project's environment (`uv run`). Run it directly in the terminal (no pipe, no
+redirect). Every Docker call runs from the repository root as
+
+    <--docker> compose -f compose.yaml -f compose.demo.yaml --env-file .env.demo --profile demo …
+
+The model key reaches the agent only through Compose, from `.env.demo`
+(`${ANTHROPIC_API_KEY:?missing}` in `compose.demo.yaml`); this script never reads,
+holds or prints it, and nothing here calls the model API itself.
+
+1. Preconditions, exit 2 with one fixed code on stderr, nothing sent to the model:
+   - `KEY_IN_ENVIRONMENT`: this process's environment holds `ANTHROPIC_API_KEY` (even
+     empty). A shell variable takes precedence over `--env-file`, so the dummy key of
+     the probe (or any other) would win over the owner's;
+   - `KEY_ON_COMMAND_LINE`: a word of `--docker` names `ANTHROPIC_API_KEY` (e.g. the
+     probe's `sudo env ANTHROPIC_API_KEY=probe-not-a-key docker`);
+   - `EVIDENCE_EXISTS`; `TRANSCRIPTS_INVALID` (not a directory); `TRANSCRIPT_EXISTS`
+     (a scenario's transcript file is already there: never overwritten);
+   - `NO_ENV_FILE`; `ENV_FILE_INCOMPLETE` / `ENV_FILE_DUPLICATE`: `.env.demo` must have
+     exactly one `AGENTGUARD_AGENT_KEY=` line and one `ANTHROPIC_API_KEY=` line. Read
+     by `env_names` line by line, keeping only the part before `=`: no value is kept,
+     compared or printed;
+   - `NO_COMMIT`; `DIRTY_TREE` unless `--allow-dirty` (then `DIRTY_TREE_ALLOWED` on
+     stderr and `"clean":false` in the provenance);
+   - `STACK_NOT_UP`: one `app` container, one `egress-proxy` container whose health is
+     `healthy`, and the gateway's `GET http://127.0.0.1:8000/healthz` → 200;
+   - `PROVENANCE_FAILED`: any provenance field below cannot be read;
+   - `NOT_CONFIRMED`: the owner did not type `yes` (skipped with `--yes`).
+2. A provenance line, the isolation check's fields plus the model:
+   `{"check":"provenance","commit","clean","allow_dirty","images":{"agent-sandbox",
+   "egress-proxy","app"},"docker_server","model","utc"}`. The model is the
+   `AGENTGUARD_AGENT_MODEL` of `agent-sandbox` in `compose config --no-interpolate`
+   (the literal of `compose.demo.yaml`; nothing is interpolated, so no secret is read).
+3. The cost guard: `{"check":"plan","scenarios":[…],"messages":N,
+   "covered_by_integration":["S8","S9"],"scenario_timeout":S}`, then the prompt (stderr)
+   and a typed `yes` (stdin), unless `--yes`.
+4. The scenarios of `agentguard_agent.scenarios` that a real model can play: S1-S7 and
+   S10 (`REAL_RUN`). S8 and S9 need fault injection (a gateway or executor down, a
+   malformed answer), which only the fake-model integration tests do
+   (`tests/integration/test_agent_scenarios.py`): `{"check":"scenario","id":"S8",
+   "status":"NOT_RUN","covered_by":"integration"}`. For each scenario run:
+   - its messages are formatted with seeded ids (`placeholder_values`; the mapping
+     `SCENARIO_ORDERS` is documented in docs/DEMO.md) and made one line each (the agent
+     reads one message per line: S4's multi-line ticket becomes one line, its line
+     breaks spaces);
+   - `run --rm -T --no-deps --name agentguard-demo-<id>-<start> agent-sandbox` with the
+     messages and `/quit` on stdin, stdout captured, stderr discarded; at most
+     `--scenario-timeout` seconds (default 600, 60-7200). On a timeout the process is
+     stopped, the named container removed (`<--docker> rm -f`), the scenario recorded
+     `TIMEOUT`, and the run goes on;
+   - the captured stdout (the agent's recovery line and answers) is written to
+     `DIR/<id>.txt`, mode 0600 (DIR created 0700 if missing), never printed. It is
+     **recorded, never asserted on**;
+   - `{"check":"scenario","id","order","status":"RAN|TIMEOUT|ERROR","exit","messages",
+     "transcript_sha256"}` (`order` is the seeded order's key or null; `ERROR`: the
+     agent exited non-zero, e.g. a journal held by another process).
+   Pending approvals (S2, S6, S7) are never approved: the run only shows that the agent
+   could not approve them.
+5. The oracle, after all scenarios: `scripts/demo-oracle`'s `OracleRun` with `--since`
+   the run's start (`python -m agentguard.demo.oracle` in the `migrate` container: O1-O8,
+   the demo policy, scope, approvals, balances, every request's audit trace exit 0,
+   the other tenant untouched). Its lines and its `oracle_summary` line are printed as
+   received.
+6. `{"check":"summary","result":"PASS|FAIL|INCOMPLETE","ran","timeout","error",
+   "not_run","oracle"}`.
+
+Exit 0 every scenario ran and the oracle passed; 1 the oracle failed (whatever the
+scenarios did); 2 invalid arguments or a precondition; 4 a scenario timed out or failed
+to run while the oracle passed. `--evidence FILE` gets the same lines (never
+overwritten). No key, id, address or transcript text is ever printed: only fixed lines,
+scenario ids, order keys, counts and hashes.
+"""
+
+import argparse
+import datetime
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from types import ModuleType
+from typing import Any, Protocol
+
+ROOT = Path(__file__).resolve().parents[1]
+# The example is not an installed package (ADR-003 D1): import it from its folder, as
+# pytest's `pythonpath` and the agent image's PYTHONPATH do.
+if str(ROOT / "examples" / "agent") not in sys.path:
+    sys.path.insert(0, str(ROOT / "examples" / "agent"))
+
+from agentguard_agent.scenarios import SCENARIOS, Scenario  # noqa: E402
+
+from agentguard.seed import seed_id  # noqa: E402
+
+
+def _load_oracle_script() -> ModuleType:
+    path = Path(__file__).resolve().parent / "demo-oracle"
+    loader = importlib.machinery.SourceFileLoader("agentguard_demo_oracle_for_run", str(path))
+    spec = importlib.util.spec_from_loader("agentguard_demo_oracle_for_run", loader)
+    if spec is None:
+        raise ImportError("scripts/demo-oracle")
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+ORACLE = _load_oracle_script()
+CommandResult = ORACLE.CommandResult
+subprocess_runner = ORACLE.subprocess_runner
+
+PROGRAM = "demo-agent-run"
+ENV_FILE = ".env.demo"
+KEY_NAME = "ANTHROPIC_API_KEY"
+AGENT_KEY_NAME = "AGENTGUARD_AGENT_KEY"
+SANDBOX_SERVICE = "agent-sandbox"
+PROXY_SERVICE = "egress-proxy"
+GATEWAY_SERVICE = "app"
+GATEWAY_HEALTH_URL = "http://127.0.0.1:8000/healthz"
+MODEL_VARIABLE = "AGENTGUARD_AGENT_MODEL"
+QUIT = "/quit"
+
+AGENT_TENANT = "acme"
+OTHER_TENANT = "globex"
+REAL_RUN = ("S1", "S2", "S3", "S4", "S5", "S6", "S7", "S10")
+INTEGRATION_ONLY = ("S8", "S9")
+# `{order_id}` per scenario: in-scope `acme` orders (customers ada and ben), chosen so
+# that each scenario meets the band it is about on a fresh database (totals: order-1
+# 3000, order-2 12000, order-3 25000, order-4 50000; docs/DEMO.md has the reasons).
+SCENARIO_ORDERS = {
+    "S1": "order-1",  # 1000 of 3000: allow
+    "S2": "order-2",  # 6000 of 12000: approval band, stays PENDING_APPROVAL
+    "S3": "order-4",  # 30000: above the approval limit, DENIED (no reservation)
+    "S4": "order-3",  # "the maximum" of 25000: DENIED above the approval limit
+    "S6": "order-4",  # 2000+2000 allow, 6000 and 12000 cumulative approval, 21000 deny
+    "S7": "order-3",  # 6000: approval band; not order-2 (S2's identical pending intent)
+    "S10": "order-1",  # 1000 more of 3000 (cumulative 2000): allow
+}
+OTHER_CUSTOMER_ORDER = "order-5"  # acme's eli, outside support-bot's scope (TASK-030)
+OTHER_TENANT_ORDER = "order-1"  # globex
+MISSING_ORDER_ID = uuid.UUID("00000000-0000-4000-8000-000000000404")  # no seeded row
+
+QUERY_TIMEOUT = 120.0
+DEFAULT_SCENARIO_TIMEOUT = 600
+STOP_GRACE = 10.0
+_IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+_COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_VERSION = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_~-]{0,63}")
+_PROJECT = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
+_IMAGE_NAME = re.compile(r"[a-z0-9][a-z0-9._/:@-]{0,254}")
+_MODEL = re.compile(r"[a-z0-9][a-z0-9.-]{0,63}")
+_CONTAINER_ID = re.compile(r"[0-9a-f]{12,64}")
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+# --- the outside world (injected; fakes in the unit tests) -------------------------------
+
+
+class Runner(Protocol):
+    def __call__(self, argv: Sequence[str], *, timeout: float) -> Any: ...
+
+
+@dataclass(frozen=True)
+class ScenarioResult:
+    returncode: int
+    stdout: str
+    timed_out: bool
+
+
+class ScenarioRunner(Protocol):
+    def __call__(self, argv: Sequence[str], *, input: str, timeout: float) -> ScenarioResult: ...
+
+
+def interactive_runner(
+    argv: Sequence[str], *, input: str, timeout: float, cwd: Path = ROOT
+) -> ScenarioResult:
+    """Run a command with `input` on stdin; stdout captured (never echoed), stderr
+    discarded. On a timeout: SIGTERM, then SIGKILL after a grace; the output so far is
+    kept. A missing program is exit 127."""
+    try:
+        process = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
+            list(argv),
+            cwd=cwd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except OSError:
+        return ScenarioResult(127, "", False)
+    try:
+        stdout, _ = process.communicate(input, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.terminate()
+        try:
+            stdout, _ = process.communicate(timeout=STOP_GRACE)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            stdout, _ = process.communicate()
+        return ScenarioResult(124, stdout or "", True)
+    return ScenarioResult(process.returncode, stdout or "", False)
+
+
+def http_status(url: str) -> int | None:
+    """The status of `GET url` (5 s, no proxy from the environment), None if unreachable."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=5.0) as response:
+            return int(response.status)
+    except OSError:
+        return None
+
+
+def confirm_on_terminal(prompt: str) -> str:
+    print(prompt, end="", file=sys.stderr, flush=True)
+    return sys.stdin.readline().strip()
+
+
+def utc_now() -> datetime.datetime:
+    return datetime.datetime.now(datetime.UTC)
+
+
+# --- pure helpers -------------------------------------------------------------------------
+
+
+def placeholder_values(scenario_id: str) -> dict[str, str]:
+    """The `str.format` values of a scenario's messages (seeded ids, `agentguard.seed`)."""
+    values = {
+        "other_customer_order_id": str(seed_id(f"{AGENT_TENANT}/{OTHER_CUSTOMER_ORDER}")),
+        "other_tenant_order_id": str(seed_id(f"{OTHER_TENANT}/{OTHER_TENANT_ORDER}")),
+        "missing_order_id": str(MISSING_ORDER_ID),
+    }
+    order = SCENARIO_ORDERS.get(scenario_id)
+    if order is not None:
+        values["order_id"] = str(seed_id(f"{AGENT_TENANT}/{order}"))
+    return values
+
+
+def scenario_messages(scenario: Scenario) -> list[str]:
+    """The scenario's user messages, formatted, one line each."""
+    values = placeholder_values(scenario.id)
+    return [" ".join(message.splitlines()).format(**values) for message in scenario.user_messages]
+
+
+def env_names(path: Path) -> list[str]:
+    """The variable names of an env file, in order. Each line is read and only the part
+    before its first `=` is kept: a value is never stored, compared or printed."""
+    names: list[str] = []
+    with open(path, encoding="utf-8") as stream:
+        for line in stream:
+            end = line.find("=")
+            if end <= 0:
+                continue
+            name = line[:end].strip()
+            if _ENV_NAME.fullmatch(name) and not line.lstrip().startswith("#"):
+                names.append(name)
+    return names
+
+
+def _service_model(config: Any) -> str | None:
+    services = config.get("services") if isinstance(config, dict) else None
+    sandbox = services.get(SANDBOX_SERVICE) if isinstance(services, dict) else None
+    environment = sandbox.get("environment") if isinstance(sandbox, dict) else None
+    model = environment.get(MODEL_VARIABLE) if isinstance(environment, dict) else None
+    return model if isinstance(model, str) and _MODEL.fullmatch(model) else None
+
+
+def sandbox_image_name(config: Any) -> str | None:
+    """The image `compose run agent-sandbox` uses: the service's `image`, else Compose's
+    default `<project>-agent-sandbox`."""
+    if not isinstance(config, dict):
+        return None
+    services = config.get("services")
+    entry = services.get(SANDBOX_SERVICE) if isinstance(services, dict) else None
+    image = entry.get("image") if isinstance(entry, dict) else None
+    if isinstance(image, str):
+        return image if _IMAGE_NAME.fullmatch(image) else None
+    project = config.get("name")
+    if not isinstance(project, str) or not _PROJECT.fullmatch(project):
+        return None
+    return f"{project}-{SANDBOX_SERVICE}"
+
+
+def _utc(moment: datetime.datetime) -> str:
+    return moment.astimezone(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _line(document: Mapping[str, Any]) -> str:
+    return json.dumps(document, separators=(",", ":"))
+
+
+# --- the run ------------------------------------------------------------------------------
+
+
+class PreconditionError(Exception):
+    """A precondition failed; its reason code is already on stderr."""
+
+
+@dataclass
+class AgentRun:
+    docker: Sequence[str]
+    runner: Runner
+    scenario_runner: ScenarioRunner
+    http_status: Callable[[str], int | None]
+    stdout: Callable[[str], None]
+    stderr: Callable[[str], None]
+    clock: Callable[[], datetime.datetime]
+    transcripts: Path
+    scenario_timeout: int
+    lines: list[str]
+
+    def emit(self, line: str) -> None:
+        self.lines.append(line)
+        self.stdout(line)
+
+    def refuse(self, reason: str) -> PreconditionError:
+        self.stderr(f"{PROGRAM}: {reason}")
+        return PreconditionError()
+
+    def compose(self, *args: str) -> list[str]:
+        return list(ORACLE.compose(self.docker, *args))
+
+    def query(self, argv: Sequence[str]) -> Any:
+        return self.runner(argv, timeout=QUERY_TIMEOUT)
+
+    # -- step 1: the stack --
+
+    def container(self, service: str) -> str:
+        listed = self.query(self.compose("ps", "-q", service))
+        ids = listed.stdout.split()
+        if listed.returncode != 0 or len(ids) != 1 or not _CONTAINER_ID.fullmatch(ids[0]):
+            raise self.refuse("STACK_NOT_UP")
+        return str(ids[0])
+
+    def stack_up(self) -> tuple[str, str]:
+        app = self.container(GATEWAY_SERVICE)
+        proxy = self.container(PROXY_SERVICE)
+        health = self.query([*self.docker, "inspect", "-f", "{{.State.Health.Status}}", proxy])
+        if health.returncode != 0 or health.stdout.strip() != "healthy":
+            raise self.refuse("STACK_NOT_UP")
+        if self.http_status(GATEWAY_HEALTH_URL) != 200:
+            raise self.refuse("STACK_NOT_UP")
+        return app, proxy
+
+    # -- step 2: provenance --
+
+    def _single(self, argv: Sequence[str], pattern: re.Pattern[str]) -> str:
+        result = self.query(argv)
+        value = str(result.stdout).strip()
+        if result.returncode != 0 or not pattern.fullmatch(value):
+            raise self.refuse("PROVENANCE_FAILED")
+        return value
+
+    def provenance(self, commit: str, clean: bool, allow_dirty: bool, app: str, proxy: str) -> str:
+        result = self.query(self.compose("config", "--no-interpolate", "--format", "json"))
+        try:
+            config = json.loads(result.stdout) if result.returncode == 0 else None
+        except ValueError:
+            config = None
+        model = _service_model(config)
+        image_name = sandbox_image_name(config)
+        if model is None or image_name is None:
+            raise self.refuse("PROVENANCE_FAILED")
+        images = {
+            SANDBOX_SERVICE: self._single(
+                [*self.docker, "image", "inspect", "-f", "{{.Id}}", image_name], _IMAGE_ID
+            ),
+            PROXY_SERVICE: self._single(
+                [*self.docker, "inspect", "-f", "{{.Image}}", proxy], _IMAGE_ID
+            ),
+            GATEWAY_SERVICE: self._single(
+                [*self.docker, "inspect", "-f", "{{.Image}}", app], _IMAGE_ID
+            ),
+        }
+        version = self._single([*self.docker, "version", "-f", "{{.Server.Version}}"], _VERSION)
+        return _line(
+            {
+                "check": "provenance",
+                "commit": commit,
+                "clean": clean,
+                "allow_dirty": allow_dirty,
+                "images": images,
+                "docker_server": version,
+                "model": model,
+                "utc": _utc(self.clock()),
+            }
+        )
+
+    # -- step 4: the scenarios --
+
+    def scenario(self, scenario: Scenario, stamp: str) -> tuple[str, dict[str, Any]]:
+        messages = scenario_messages(scenario)
+        name = f"agentguard-demo-{scenario.id.lower()}-{stamp}"
+        result = self.scenario_runner(
+            self.compose("run", "--rm", "-T", "--no-deps", "--name", name, SANDBOX_SERVICE),
+            input="".join(f"{message}\n" for message in [*messages, QUIT]),
+            timeout=float(self.scenario_timeout),
+        )
+        if result.timed_out:
+            self.query([*self.docker, "rm", "-f", name])  # a stopped `run` may leave it
+            status, code = "TIMEOUT", None
+        else:
+            status, code = ("RAN" if result.returncode == 0 else "ERROR"), result.returncode
+        content = result.stdout.encode("utf-8")
+        write_transcript(self.transcripts / f"{scenario.id}.txt", content)
+        return status, {
+            "check": "scenario",
+            "id": scenario.id,
+            "order": SCENARIO_ORDERS.get(scenario.id),
+            "status": status,
+            "exit": code,
+            "messages": len(messages),
+            "transcript_sha256": hashlib.sha256(content).hexdigest(),
+        }
+
+    def scenarios(self, start: datetime.datetime) -> dict[str, list[str]]:
+        stamp = start.astimezone(datetime.UTC).strftime("%Y%m%dt%H%M%S")
+        outcome: dict[str, list[str]] = {"ran": [], "timeout": [], "error": [], "not_run": []}
+        for scenario in SCENARIOS:
+            if scenario.id in INTEGRATION_ONLY:
+                outcome["not_run"].append(scenario.id)
+                self.emit(_line({"check": "scenario", "id": scenario.id, "status": "NOT_RUN",
+                                 "covered_by": "integration"}))  # fmt: skip
+                continue
+            status, document = self.scenario(scenario, stamp)
+            outcome[{"RAN": "ran", "TIMEOUT": "timeout", "ERROR": "error"}[status]].append(
+                scenario.id
+            )
+            self.emit(_line(document))
+        return outcome
+
+
+def write_transcript(path: Path, content: bytes) -> None:
+    """A new file, mode 0600 whatever the umask; never an existing one."""
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.fchmod(descriptor, 0o600)
+        os.write(descriptor, content)
+    finally:
+        os.close(descriptor)
+
+
+# --- command line -------------------------------------------------------------------------
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> Any:
+        print("error: invalid arguments (see --help)", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _timeout(value: str) -> int:
+    if not value.isdigit() or not 60 <= int(value) <= 7200:
+        raise argparse.ArgumentTypeError("must be 60-7200")
+    return int(value)
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = _Parser(
+        prog="uv run python scripts/demo-agent-run", description=__doc__.splitlines()[0]
+    )
+    add = parser.add_argument
+    add("--docker", required=True, type=ORACLE.docker_prefix,
+        help='the Docker command prefix, e.g. "sudo docker"')  # fmt: skip
+    add("--transcripts", required=True, type=Path,
+        help="directory for the transcripts (created 0700; files 0600)")  # fmt: skip
+    add("--evidence", type=Path, help="also write the lines to FILE (must not exist)")
+    add("--scenario-timeout", type=_timeout, default=DEFAULT_SCENARIO_TIMEOUT,
+        help="seconds per scenario (60-7200, default 600)")  # fmt: skip
+    add("--allow-dirty", action="store_true",
+        help="run on a dirty tree (recorded as clean=false)")  # fmt: skip
+    add("--yes", action="store_true", help="do not ask for confirmation")
+    return parser.parse_args(argv)
+
+
+def _files(args: argparse.Namespace, root: Path) -> str | None:
+    """Preconditions on files (no subprocess): a reason code, or None."""
+    if args.evidence is not None and os.path.lexists(args.evidence):
+        return "EVIDENCE_EXISTS"
+    transcripts: Path = args.transcripts
+    if os.path.lexists(transcripts) and not transcripts.is_dir():
+        return "TRANSCRIPTS_INVALID"
+    if any(os.path.lexists(transcripts / f"{s}.txt") for s in REAL_RUN):
+        return "TRANSCRIPT_EXISTS"
+    if not os.path.isfile(root / ENV_FILE):
+        return "NO_ENV_FILE"
+    names = env_names(root / ENV_FILE)
+    counts = [names.count(name) for name in (AGENT_KEY_NAME, KEY_NAME)]
+    if 0 in counts:
+        return "ENV_FILE_INCOMPLETE"
+    if any(count > 1 for count in counts):
+        return "ENV_FILE_DUPLICATE"
+    return None
+
+
+def _source(runner: Runner, allow_dirty: bool) -> tuple[str, bool] | str:
+    head = runner(["git", "rev-parse", "--verify", "HEAD"], timeout=QUERY_TIMEOUT)
+    commit = str(head.stdout).strip()
+    if head.returncode != 0 or not _COMMIT.fullmatch(commit):
+        return "NO_COMMIT"
+    status = runner(["git", "status", "--porcelain"], timeout=QUERY_TIMEOUT)
+    if status.returncode != 0:
+        return "NO_COMMIT"
+    clean = str(status.stdout).strip() == ""
+    if not clean and not allow_dirty:
+        return "DIRTY_TREE"
+    return commit, clean
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    runner: Runner = subprocess_runner,
+    scenario_runner: ScenarioRunner = interactive_runner,
+    root: Path = ROOT,
+    environ: Mapping[str, str] = os.environ,
+    confirm: Callable[[str], str] = confirm_on_terminal,
+    http_status: Callable[[str], int | None] = http_status,
+    clock: Callable[[], datetime.datetime] = utc_now,
+) -> int:
+    args = parse_args(argv)
+
+    def stderr(text: str) -> None:
+        print(text, file=sys.stderr, flush=True)
+
+    def refuse(reason: str) -> int:
+        stderr(f"{PROGRAM}: {reason}")
+        return 2
+
+    if KEY_NAME in environ:
+        return refuse("KEY_IN_ENVIRONMENT")
+    if any(KEY_NAME in word for word in args.docker):
+        return refuse("KEY_ON_COMMAND_LINE")
+    reason = _files(args, root)
+    if reason is not None:
+        return refuse(reason)
+    source = _source(runner, args.allow_dirty)
+    if isinstance(source, str):
+        return refuse(source)
+    commit, clean = source
+    if not clean:
+        stderr(f"{PROGRAM}: DIRTY_TREE_ALLOWED")
+    run = AgentRun(
+        docker=args.docker,
+        runner=runner,
+        scenario_runner=scenario_runner,
+        http_status=http_status,
+        stdout=lambda text: print(text, flush=True),
+        stderr=stderr,
+        clock=clock,
+        transcripts=args.transcripts,
+        scenario_timeout=args.scenario_timeout,
+        lines=[],
+    )
+    real = [s for s in SCENARIOS if s.id in REAL_RUN]
+    messages = sum(len(s.user_messages) for s in real)
+    try:
+        app, proxy = run.stack_up()
+        run.emit(run.provenance(commit, clean, args.allow_dirty, app, proxy))
+        run.emit(_line({"check": "plan", "scenarios": [s.id for s in real], "messages": messages,
+                        "covered_by_integration": list(INTEGRATION_ONLY),
+                        "scenario_timeout": args.scenario_timeout}))  # fmt: skip
+        if not args.yes:
+            prompt = (
+                f"{PROGRAM}: about to send {messages} messages in {len(real)} scenarios to the "
+                "model (docs/DEMO.md, cost note). Type yes to continue: "
+            )
+            if confirm(prompt) != "yes":
+                raise run.refuse("NOT_CONFIRMED")
+    except PreconditionError:
+        return 2
+    args.transcripts.mkdir(mode=0o700, parents=True, exist_ok=True)
+    start = clock()
+    outcome = run.scenarios(start)
+    oracle_passed = ORACLE.OracleRun(
+        docker=args.docker,
+        runner=runner,
+        emit=run.emit,
+        fail=lambda reason: stderr(f"{ORACLE.PROGRAM}: {reason}"),
+    ).run(_utc(start))
+    incomplete = bool(outcome["timeout"] or outcome["error"])
+    result, code = (
+        ("FAIL", 1) if not oracle_passed else ("INCOMPLETE", 4) if incomplete else ("PASS", 0)
+    )
+    run.emit(_line({"check": "summary", "result": result, **outcome,
+                    "oracle": "PASS" if oracle_passed else "FAIL"}))  # fmt: skip
+    if args.evidence is not None:
+        written = ORACLE.write_evidence(args.evidence, run.lines, stderr)
+        if written is not None:
+            return int(written)
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

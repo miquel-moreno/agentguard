@@ -15,13 +15,16 @@ For one tenant (tests build isolated tenants, so nothing else can interfere):
 8. every stored audit payload of the tenant has its catalogued value shapes
    (`agentguard.domain.audit.validate_payload_values`, TASK-018) and no forbidden key.
    Checked always, also with `chains=False`;
-9. the independent SQL oracle (TASK-019, external audit M03), O1-O7 below.
+9. the independent SQL oracle (TASK-019, external audit M03), O1-O8 below.
 
-The oracle (`oracle_violations`, `_ORACLE_QUERIES`) is raw SQL over the tables. It
-neither imports nor calls the verifier, the evidence check, the trace or the audit
-catalogue (a unit test, tests/unit/test_oracle_independence.py, parses this module and
-enforces it), so a defect shared by those and their tests cannot hide here. Its
-expectations were fixed by the Tech Lead:
+The oracle (`oracle_violations`, `ORACLE_QUERIES`) is raw SQL over the tables. Since
+TASK-032 it lives in `agentguard.sql_oracle` (unchanged queries), so that the owner's
+demo oracle (`agentguard.demo.oracle`) runs the very same queries in the runtime image;
+this module imports it and defines no oracle of its own. It neither imports nor calls
+the verifier, the evidence check, the trace or the audit catalogue (a unit test,
+tests/unit/test_oracle_independence.py, parses both modules and enforces it), so a
+defect shared by those and their tests cannot hide there. Its expectations were fixed
+by the Tech Lead:
 
 - O1 `refund.create` SUCCEEDED <=> exactly one refund row (both directions), and no
   refund row for any other tool;
@@ -44,10 +47,18 @@ Each query returns the offending rows; the assertion message names the invariant
 import uuid
 from typing import Any
 
-from sqlalchemy import Connection, Engine, text
+from sqlalchemy import Engine, text
 
 from agentguard.cli import audit as audit_cli
 from agentguard.domain.audit import forbidden_keys, validate_payload_values
+from agentguard.sql_oracle import oracle_violations
+
+__all__ = [
+    "assert_global_invariants",
+    "assert_payload_values",
+    "oracle_violations",
+    "payload_violations",
+]
 
 _QUERIES: tuple[tuple[str, str], ...] = (
     (
@@ -85,107 +96,6 @@ _QUERIES: tuple[tuple[str, str], ...] = (
         "WHERE g.tenant_id = :t AND d.read_only",
     ),
 )
-
-
-# --- the independent SQL oracle (TASK-019) ------------------------------------------------
-
-_ORACLE_QUERIES: tuple[tuple[str, str], ...] = (
-    (
-        "O1 refund.create: SUCCEEDED <=> exactly one refund row",
-        "SELECT r.id FROM action_requests r "
-        "WHERE r.tenant_id = :t AND r.tool_id = 'refund.create' "
-        "AND (r.state = 'SUCCEEDED') <> ((SELECT count(*) FROM refunds f "
-        "WHERE f.tenant_id = r.tenant_id AND f.action_request_id = r.id) = 1)",
-    ),
-    (
-        "O1 a refund row for a request of another tool",
-        "SELECT f.id FROM refunds f JOIN action_requests r "
-        "ON r.tenant_id = f.tenant_id AND r.id = f.action_request_id "
-        "WHERE f.tenant_id = :t AND r.tool_id <> 'refund.create'",
-    ),
-    (
-        "O2 a refund whose order_id, amount_minor or currency differs from its arguments",
-        # jsonb comparison: no cast that could fail on a malformed value.
-        "SELECT f.id FROM refunds f JOIN action_requests r "
-        "ON r.tenant_id = f.tenant_id AND r.id = f.action_request_id "
-        "WHERE f.tenant_id = :t AND ("
-        "(r.args_canonical::jsonb -> 'order_id') IS DISTINCT FROM to_jsonb(f.order_id::text) "
-        "OR (r.args_canonical::jsonb -> 'amount_minor') IS DISTINCT FROM to_jsonb(f.amount_minor) "
-        "OR (r.args_canonical::jsonb -> 'currency') IS DISTINCT FROM to_jsonb(f.currency::text))",
-    ),
-    (
-        "O3 an effectful SUCCEEDED request whose grant is missing or not CONSUMED",
-        "SELECT r.id FROM action_requests r "
-        "JOIN tool_definitions d ON d.tool_id = r.tool_id AND d.version = r.tool_version "
-        "LEFT JOIN execution_grants g ON g.tenant_id = r.tenant_id AND g.action_request_id = r.id "
-        "WHERE r.tenant_id = :t AND NOT d.read_only AND r.state = 'SUCCEEDED' "
-        "AND g.status IS DISTINCT FROM 'CONSUMED'",
-    ),
-    (
-        "O3 a CONSUMED grant on a request that is not SUCCEEDED",
-        "SELECT g.id FROM execution_grants g JOIN action_requests r "
-        "ON r.tenant_id = g.tenant_id AND r.id = g.action_request_id "
-        "WHERE g.tenant_id = :t AND g.status = 'CONSUMED' AND r.state <> 'SUCCEEDED'",
-    ),
-    (
-        "O4 a SUCCEEDED require_approval request without an APPROVED approval",
-        "SELECT r.id FROM action_requests r "
-        "LEFT JOIN approvals a ON a.tenant_id = r.tenant_id AND a.action_request_id = r.id "
-        "WHERE r.tenant_id = :t AND r.effect = 'require_approval' AND r.state = 'SUCCEEDED' "
-        "AND a.status IS DISTINCT FROM 'APPROVED'",
-    ),
-    (
-        "O5 a request without exactly one action.requested event",
-        "SELECT r.id FROM action_requests r WHERE r.tenant_id = :t "
-        "AND (SELECT count(*) FROM audit_events e WHERE e.tenant_id = r.tenant_id "
-        "AND e.event_type = 'action.requested' AND e.payload ->> 'request_id' = r.id::text) <> 1",
-    ),
-    (
-        "O6 a SUCCEEDED refund.create without exactly one action.executed naming its rows",
-        "SELECT r.id FROM action_requests r "
-        "WHERE r.tenant_id = :t AND r.tool_id = 'refund.create' AND r.state = 'SUCCEEDED' "
-        "AND ((SELECT count(*) FROM audit_events e WHERE e.tenant_id = r.tenant_id "
-        "AND e.event_type = 'action.executed' AND e.payload ->> 'request_id' = r.id::text) <> 1 "
-        "OR NOT EXISTS (SELECT 1 FROM audit_events e "
-        "JOIN refunds f ON f.tenant_id = r.tenant_id AND f.action_request_id = r.id "
-        "JOIN execution_grants g ON g.tenant_id = r.tenant_id AND g.action_request_id = r.id "
-        "WHERE e.tenant_id = r.tenant_id AND e.event_type = 'action.executed' "
-        "AND e.payload ->> 'request_id' = r.id::text "
-        "AND e.payload ->> 'refund_id' = f.id::text "
-        "AND e.payload ->> 'grant_id' = g.id::text))",
-    ),
-    (
-        "O7 refunded_minor differs from the sum of refunds or exceeds the total",
-        "SELECT o.id FROM orders o WHERE o.tenant_id = :t AND ("
-        "o.refunded_minor <> (SELECT COALESCE(sum(f.amount_minor), 0) FROM refunds f "
-        "WHERE f.tenant_id = o.tenant_id AND f.order_id = o.id) "
-        "OR o.refunded_minor > o.total_minor)",
-    ),
-    (
-        "O8 a request failed POLICY_STRICTER_AT_EXECUTION that is not FAILED or has an effect",
-        "SELECT r.id FROM action_requests r WHERE r.tenant_id = :t "
-        "AND EXISTS (SELECT 1 FROM audit_events e WHERE e.tenant_id = r.tenant_id "
-        "AND e.event_type = 'action.failed' AND e.payload ->> 'request_id' = r.id::text "
-        "AND e.payload ->> 'reason_code' = 'POLICY_STRICTER_AT_EXECUTION') "
-        "AND (r.state <> 'FAILED' "
-        "OR EXISTS (SELECT 1 FROM refunds f "
-        "WHERE f.tenant_id = r.tenant_id AND f.action_request_id = r.id) "
-        "OR EXISTS (SELECT 1 FROM execution_grants g WHERE g.tenant_id = r.tenant_id "
-        "AND g.action_request_id = r.id AND g.status = 'CONSUMED'))",
-    ),
-)
-
-
-def oracle_violations(connection: Connection, tenant_id: uuid.UUID) -> dict[str, list[Any]]:
-    """The oracle's findings for one tenant: invariant -> offending row ids (empty when
-    every invariant holds). Takes a connection so a test can run it inside its own
-    (rolled-back) transaction and see rows planted there."""
-    found: dict[str, list[Any]] = {}
-    for message, sql in _ORACLE_QUERIES:
-        offending = list(connection.execute(text(sql), {"t": tenant_id}).scalars().all())
-        if offending:
-            found[message] = offending
-    return found
 
 
 def _rows(admin: Engine, sql: str, **params: Any) -> list[Any]:
