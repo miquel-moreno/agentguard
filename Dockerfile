@@ -25,6 +25,10 @@ RUN uv sync --frozen --no-dev --no-install-project
 COPY src ./src
 COPY alembic.ini ./
 COPY migrations ./migrations
+# pyproject.toml's `license-files` (TASK-033): building the project needs both files, or
+# uv_build fails ("glob `LICENSE` did not match any files"). The same in every stage
+# whose `uv sync` installs the project (tests/unit/test_release_files.py).
+COPY LICENSE NOTICE ./
 RUN uv sync --frozen --no-dev --no-editable
 USER app
 EXPOSE 8000
@@ -40,6 +44,7 @@ COPY src ./src
 # The example is not part of the installed package (outside the TCB, ADR-003 D1): it is
 # importable through PYTHONPATH, as pytest's `pythonpath` does in the tests.
 COPY examples/agent ./examples/agent
+COPY LICENSE NOTICE ./
 RUN uv sync --frozen --no-dev --group agent --no-editable
 # The journal's mount point, owned by the agent's uid: Docker copies a mount point's
 # ownership and mode into a new, empty named volume (agent-journal, compose.demo.yaml) on
@@ -60,6 +65,7 @@ COPY tests ./tests
 # The demo agent example: its unit and integration tests import `agentguard_agent`
 # (pytest `pythonpath`, TASK-029). Test stage only; the runtime image is unchanged.
 COPY examples ./examples
+COPY LICENSE NOTICE ./
 RUN uv sync --frozen
 USER app
 CMD ["pytest", "-p", "no:cacheprovider", "-m", "integration"]

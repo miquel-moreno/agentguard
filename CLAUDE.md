@@ -107,6 +107,15 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   tested), `NOTICE`, `SECURITY.md`, `CHANGELOG.md`, `docs/RELEASE.md` (branch protection,
   v0.1.0 checklist, SHA-pin lookups: pinning is TASK-033); README links tested
   (`test_readme_links.py`, `test_release_files.py`).
+- Phase 4 closed (TASK-033, ADR-003 Amendment 5): real-model run evidence
+  `docs/evidence/2026-12-12_P4-B3_real_model_run.{jsonl,md}` (`1449cf4`, all PASS; the
+  JSONL byte-exact, never edit; `test_p4_b3_evidence.py`). Every `uses:` in
+  `.github/workflows/` is `owner/repo@<40 hex>  # vX.Y.Z`; `test_ci_workflow.py`
+  `EXPECTED_PINS` holds the exact SHAs (a pin change updates it in the same PR).
+  `pyproject.toml` `license = "Apache-2.0"`, `license-files`. CHANGELOG `0.1.0
+  (2026-12-12)`. P4-C1/P4-C2 are owner steps only (`docs/RELEASE.md` §3: commit,
+  gitleaks, push, CI → tag → release → noreply check → public → branch protection →
+  superseded Dependabot PRs).
 
 ## Operator roles (TASK-020; `docs/ARCHITECTURE.md`, "Operator CLI → role")
 Every operator CLI connects with the owner URL and runs `SET LOCAL ROLE` first in each
@@ -144,8 +153,8 @@ transaction (`agentguard.persistence.roles`); a refused role → fixed line, exi
 - Evidence folder `docs/evidence/`: owner-run results per gate, no secrets
   (`2026-12-09_C7_isolation_probe.md`; C8 per `docs/RELEASE_CHECKLIST.md`).
 - CI `.github/workflows/ci.yml` (`docs/CI.md`): jobs `verify`, `integration`, `smoke`,
-  `secret-scan`; `permissions: contents: read`; no `secrets.`; actions by major tag (SHA pinning
-  is an owner follow-up); Dependabot weekly. `tests/unit/test_ci_workflow.py` guards it.
+  `secret-scan`; `permissions: contents: read`; no `secrets.`; actions pinned to full SHAs
+  with `# vX.Y.Z` (TASK-033); Dependabot weekly. `tests/unit/test_ci_workflow.py` guards it.
   TASK-025: `defaults: run: shell: bash` (`-eo pipefail`), `set -o pipefail` first in every piped
   `run:`, substitutions only as `v="$(cmd)"`; `exit-codes.txt` of runs #1–#11 is not proof (JUnit/logs are).
 - Smoke `scripts/smoke` (stdlib, owner/CI only): real gateway → executor over TCP; keys in memory

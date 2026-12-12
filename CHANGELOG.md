@@ -4,7 +4,7 @@ All notable changes to AgentGuard. The phases and tasks are tracked in
 [`docs/ROADMAP.md`](docs/ROADMAP.md) and [`docs/STATUS.md`](docs/STATUS.md); each task is
 one commit.
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-12)
 
 The first release: an authorization gateway for AI agent actions with a demo agent that
 uses a real model inside a network cage. Synthetic data and effects only
@@ -88,6 +88,13 @@ Design: [ADR-003](docs/adr/ADR-003-demo-agent.md) (TASK-028) and its amendments.
   over the database (`python -m agentguard.demo.oracle`); a README quickstart; the
   Apache-2.0 license, a security policy and release steps
   ([`docs/RELEASE.md`](docs/RELEASE.md)) (TASK-032).
+- The owner's real-model run on `1449cf4`: `claude-haiku-5-5` in the cage played
+  S1-S7 and S10 (S8, S9 integration-only); every oracle check PASS for both tenants, the
+  other tenant untouched. One run of a nondeterministic model: it shows the bound, not
+  the model's behaviour
+  ([`docs/evidence/2026-12-12_P4-B3_real_model_run.md`](docs/evidence/2026-12-12_P4-B3_real_model_run.md)).
+  Every GitHub Action pinned to full commit SHAs with its version as a comment, and the
+  license declared in `pyproject.toml` (SPDX `Apache-2.0`) (TASK-033).
 
 Not in 0.1.0 (see [`docs/ROADMAP.md`](docs/ROADMAP.md)): a policy lab, a reviewer UI, an
 audit hash chain (v0.2).

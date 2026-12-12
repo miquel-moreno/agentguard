@@ -14,7 +14,7 @@ run on `compose.yaml`'s fake development values, and the workflow references no
 | Concurrency | one run per workflow and ref (`ci-<workflow>-<ref>`); a newer push cancels the older run |
 | Checkout | `persist-credentials: false` in every job |
 | Runners | `ubuntu-24.04` (the integration and smoke jobs need its Docker Engine and Compose v2) |
-| Actions | official ones only (`actions/checkout`, `actions/setup-python`, `actions/upload-artifact`; `astral-sh/setup-uv`, Astral's own), pinned by **major tag** with a comment; SHA pinning is a follow-up (below) |
+| Actions | official ones only (`actions/checkout`, `actions/setup-python`, `actions/upload-artifact`; `astral-sh/setup-uv`, Astral's own), pinned to the **full commit SHA** of a release with its version as the comment (`@<sha>  # vX.Y.Z`; TASK-033, P4-C3; lookups and Dependabot review in [`RELEASE.md`](RELEASE.md) §2) |
 | Dependencies | `uv sync --frozen` (exactly `uv.lock`); uv 0.13.13, the Dockerfile's version |
 | Images | built from the Dockerfile (pinned bases); `postgres:17` by tag, its digest recorded on every run |
 
@@ -162,17 +162,15 @@ logging policy (docs/LOGGING.md, "Scope").
 
 ## Follow-ups (owner)
 
-1. **Pin every action to a commit SHA** after the first green run. For each `uses:` line,
-   replace the tag with the full 40-character commit SHA of the release it resolved to,
-   keeping the tag as the comment, e.g. `uses: actions/checkout@<sha> # v4.x.y`. The SHA
-   of a tag: `git ls-remote https://github.com/actions/checkout 'refs/tags/v4*'` (take the
-   peeled `^{}` line of the exact release), or the release page on GitHub. Dependabot
-   keeps SHA pins current (it updates the SHA and the comment). Update
-   `tests/unit/test_ci_workflow.py::test_every_action_is_an_official_major_tag_with_a_comment`
-   in the same change, to require a SHA with a version comment instead of a major tag.
-2. **Branch protection** on `main`: require pull requests, require the four checks
-   (`verify`, `integration`, `smoke`, `secret-scan`) to pass, block force pushes and
-   deletions.
+1. **Pin every action to a commit SHA**: done in TASK-033 (P4-C3). Every `uses:` is
+   `owner/repo@<sha>  # vX.Y.Z`, from the owner's `git ls-remote` lookups
+   ([`RELEASE.md`](RELEASE.md) §2). `tests/unit/test_ci_workflow.py` requires the form
+   and the exact SHAs (`EXPECTED_PINS`), so a Dependabot PR that moves a pin updates that
+   table in the same PR. Dependabot keeps the pins current: it updates the SHA and the
+   comment.
+2. **Branch protection** on `main`, once the repository is public (free there; this
+   private repository is on a free plan): [`RELEASE.md`](RELEASE.md) §1 and §3 step 6
+   (P4-C2).
 3. Optionally pin `postgres:17` and the gitleaks image by digest, using the digests the
    first runs recorded in `versions.txt`.
 

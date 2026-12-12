@@ -175,6 +175,7 @@ def test_the_runtime_and_test_stages_are_unchanged() -> None:
         "COPY src ./src",
         "COPY alembic.ini ./",
         "COPY migrations ./migrations",
+        "COPY LICENSE NOTICE ./",  # TASK-033 build fix: pyproject.toml `license-files`
         "RUN uv sync --frozen --no-dev --no-editable",
         "USER app",
         "EXPOSE 8000",

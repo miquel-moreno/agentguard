@@ -4,7 +4,8 @@ Status: **Accepted** · Date: 2026-12-10 · Decided by: the Tech Lead, under the
 Owner's delegation (Phase 4 authorization of 2026-12-10 on `b3aa879`, `docs/ROADMAP.md`)
 · Task: TASK-028 (design only; implementation in TASK-029 to TASK-032) · **Amended**
 2026-12-10 by Amendment 1 (TASK-029) and 2026-12-11 by Amendment 2 (TASK-030),
-Amendment 3 (TASK-031) and Amendment 4 (TASK-032), all at the end of this document
+Amendment 3 (TASK-031) and Amendment 4 (TASK-032), and 2026-12-12 by Amendment 5
+(TASK-033), all at the end of this document
 
 Covers acceptance criteria **P4-A2** (orchestrator and journal), **P4-A3** (allowed tools
 only) and **P4-B2** (egress decision); constrains P4-B1 (probe re-run with provenance) and
@@ -960,4 +961,21 @@ module's exit agreeing with its lines).
 
 P4-B3: runner and oracle ready (TASK-032), owner run pending (TASK-033,
 `docs/DEMO.md` "Real-model run (TASK-032)"). P4-B2 becomes Done with that run's
-evidence.
+evidence. (Updated by Amendment 5: run done on `1449cf4`, P4-B2 and P4-B3 Done.)
+
+## Amendment 5 (2026-12-12, TASK-033)
+
+The owner ran the real-model run of Amendment 4 on 2026-12-12, on a clean tree of
+`1449cf4` (TASK-032), Docker 29.10.1, with `claude-haiku-5-5` in the cage and its API
+reached only through the egress proxy. S1–S7 and S10 `RAN` with exit 0, and S8/S9 were
+`NOT_RUN` (covered by integration). `acme` ended with 20 requests, 4 refunds and 3
+pending approvals, never approved during the run. Every oracle check was PASS for `acme`
+and `globex`, including `other_tenant_untouched`, and the summary was PASS, exit 0. The
+R3b baseline on the empty database was also all PASS. The evidence is
+`docs/evidence/2026-12-12_P4-B3_real_model_run.md`, with the JSONL byte-exact beside it
+(sha256 `2a7781b9…`, checked by `tests/unit/test_p4_b3_evidence.py`). The transcripts
+stay with the owner, verifiable against their hashes. This completes D7's real-model
+half ("How each run is checked", as amended by Amendment 4), and with it P4-B2 (the
+agent working through the cage) and P4-B3. Nothing in the design changes. It is one run
+of a nondeterministic model, the model's answers are not evaluated, and D8 and T27 are
+unchanged.

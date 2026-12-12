@@ -2,9 +2,9 @@
 # artifacts and what each proves. No repository secret is needed or referenced: the
 # integration suite and the smoke test run on compose.yaml's fake development values.
 #
-# Actions are official, pinned to a major tag. Pinning them to commit SHAs is an owner
-# follow-up after the first run (docs/CI.md); Dependabot (.github/dependabot.yml) keeps
-# them and the uv lockfile current. tests/unit/test_ci_workflow.py checks this file.
+# Actions are official, pinned to full commit SHAs with their version as a comment
+# (TASK-033, docs/RELEASE.md §2); Dependabot keeps them and the uv lockfile current.
+# tests/unit/test_ci_workflow.py checks this file.
 name: CI
 
 on:
@@ -41,17 +41,17 @@ jobs:
       UV_PYTHON_DOWNLOADS: never
     steps:
       - name: Check out
-        uses: actions/checkout@v4  # official; SHA pin after the first run (docs/CI.md)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           persist-credentials: false
 
       - name: Set up Python from .python-version
-        uses: actions/setup-python@v5  # official; SHA pin after the first run
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version-file: .python-version
 
       - name: Install uv (the Dockerfile's version)
-        uses: astral-sh/setup-uv@v6  # Astral's official uv action; SHA pin after the first run
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           # = the Dockerfile's COPY --from=ghcr.io/astral-sh/uv:0.13.13 (unit-tested)
           version: "0.13.13"
@@ -105,7 +105,7 @@ jobs:
 
       - name: Upload artifacts
         if: always()
-        uses: actions/upload-artifact@v4  # official; SHA pin after the first run
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: verify-${{ github.sha }}
           path: artifacts/
@@ -117,7 +117,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Check out
-        uses: actions/checkout@v4  # official; SHA pin after the first run (docs/CI.md)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           persist-credentials: false
 
@@ -193,7 +193,7 @@ jobs:
 
       - name: Upload artifacts
         if: always()
-        uses: actions/upload-artifact@v4  # official; SHA pin after the first run
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: integration-${{ github.sha }}
           path: artifacts/
@@ -209,7 +209,7 @@ jobs:
     timeout-minutes: 40
     steps:
       - name: Check out
-        uses: actions/checkout@v4  # official; SHA pin after the first run (docs/CI.md)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           persist-credentials: false
 
@@ -241,7 +241,7 @@ jobs:
 
       - name: Upload artifacts
         if: always()
-        uses: actions/upload-artifact@v4  # official; SHA pin after the first run
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: smoke-${{ github.sha }}
           path: artifacts/
@@ -257,7 +257,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Check out the full history
-        uses: actions/checkout@v4  # official; SHA pin after the first run (docs/CI.md)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -287,7 +287,7 @@ jobs:
 
       - name: Upload artifacts
         if: always()
-        uses: actions/upload-artifact@v4  # official; SHA pin after the first run
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: secret-scan-${{ github.sha }}
           path: artifacts/

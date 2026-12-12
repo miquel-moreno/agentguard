@@ -13,7 +13,9 @@ parsed with `yaml.safe_load`.
   `if: always()`;
 - `smoke` runs `python3 scripts/smoke --docker docker` and uploads its JSON lines;
 - `secret-scan` checks out with `fetch-depth: 0` and runs gitleaks with `.gitleaks.toml`;
-- no `secrets.` reference anywhere; every action is pinned to a major tag with a comment;
+- no `secrets.` reference anywhere; every action in every workflow is pinned to a full
+  commit SHA with its `# vX.Y.Z` comment, the four actions to the SHAs looked up by the
+  owner (TASK-033, P4-C3);
 - Dependabot: github-actions and uv, weekly;
 - exit status (TASK-025): see the section of that name below.
 """
@@ -103,16 +105,87 @@ def test_no_secret_is_referenced() -> None:
     assert "secrets[" not in _text()
 
 
-def test_every_action_is_an_official_major_tag_with_a_comment() -> None:
-    lines = [line for line in _text().splitlines() if re.search(r"\buses:", line)]
-    assert lines
-    for line in lines:
-        match = re.search(r"uses:\s*([\w.-]+/[\w.-]+)@(\S+)", line)
-        assert match, line
-        owner = match.group(1).split("/")[0]
-        assert owner in {"actions", "astral-sh"}, line
-        assert re.fullmatch(r"v[0-9]+", match.group(2)), line
-        assert "#" in line.split("@", 1)[1], line  # the comment on the same line
+# TASK-033 (P4-C3): every action pinned to the full commit SHA of a release, its version as
+# the comment (the form Dependabot keeps current). The SHAs are the owner's read-only
+# `git ls-remote` lookups of 2026-12-12 (docs/RELEASE.md §2), every tag lightweight, the
+# highest full version of each major; a wrong character fails CI with "action not found".
+PINNED_USES = re.compile(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}  # v\d+\.\d+\.\d+")
+EXPECTED_PINS = {
+    "actions/checkout": ("11d5960a326750d5838078e36cf38b85af677262", "v4.4.0"),
+    "actions/setup-python": ("a26af69be951a213d495a4c3e4e4022e16d87065", "v5.6.0"),
+    "astral-sh/setup-uv": ("d0cc045d04ccac9d8b7881df0226f9e82c39688e", "v6.8.0"),
+    "actions/upload-artifact": ("ea165f8d65b6e75b540449e92b4886f43607fa02", "v4.6.2"),
+}
+
+
+def _workflow_files() -> list[Path]:
+    files = sorted(WORKFLOW.parent.glob("*.y*ml"))
+    assert WORKFLOW in files
+    return files
+
+
+def _uses_values(text: str) -> list[str]:
+    """The raw text after `uses: ` on every line that has it (comment included)."""
+    values = []
+    for line in text.splitlines():
+        match = re.fullmatch(r"\s*(?:- )?uses:\s(.*)", line)
+        if match:
+            values.append(match.group(1))
+        else:
+            assert "uses:" not in line, line  # no other spelling slips past the check
+    return values
+
+
+def _is_pinned(value: str) -> bool:
+    return PINNED_USES.fullmatch(value) is not None
+
+
+def test_every_action_in_every_workflow_is_pinned_to_a_full_sha_with_its_version() -> None:
+    for path in _workflow_files():
+        values = _uses_values(path.read_text(encoding="utf-8"))
+        assert values, path.name
+        for value in values:
+            assert _is_pinned(value), f"{path.name}: {value}"
+            owner = value.split("/", 1)[0]
+            assert owner in {"actions", "astral-sh"}, value  # official actions only
+
+
+def test_the_four_actions_are_pinned_to_exactly_the_looked_up_shas() -> None:
+    seen: set[str] = set()
+    for path in _workflow_files():
+        for value in _uses_values(path.read_text(encoding="utf-8")):
+            action, rest = value.split("@", 1)
+            sha, version = rest.split("  # ", 1)
+            assert action in EXPECTED_PINS, value
+            assert (sha, version) == EXPECTED_PINS[action], value
+            seen.add(action)
+    assert seen == set(EXPECTED_PINS)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "actions/checkout@v4",
+        "actions/checkout@v4  # official",
+        "actions/checkout@v4.4.0  # v4.4.0",
+        "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+        "actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0",
+        "actions/checkout@11d5960a326750d5838078e36cf38b85af67726  # v4.4.0",
+        "actions/checkout@11D5960A326750D5838078E36CF38B85AF677262  # v4.4.0",
+        "actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4",
+        "actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0 official",
+        "checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0",
+    ],
+)
+def test_the_pin_checker_refuses_a_tag_or_a_malformed_pin(value: str) -> None:
+    assert not _is_pinned(value)
+    assert not _is_pinned(_uses_values(f"      - uses: {value}")[0])
+
+
+def test_the_pin_checker_accepts_the_pinned_form() -> None:
+    value = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0"
+    assert _is_pinned(value)
+    assert _uses_values(f"        uses: {value}") == [value]
 
 
 def test_checkout_never_persists_credentials() -> None:

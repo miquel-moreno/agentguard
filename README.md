@@ -116,11 +116,14 @@ real-model run and its cost: [`docs/DEMO.md`](docs/DEMO.md).
 
 ## Project status
 
-**v0.1.0, prepared** ([`CHANGELOG.md`](CHANGELOG.md); the tag and the release are owner
-steps in [`docs/RELEASE.md`](docs/RELEASE.md)). Phases 0-3 (the gateway, the executor,
+**v0.1.0** (2026-12-12; [`CHANGELOG.md`](CHANGELOG.md), release steps in
+[`docs/RELEASE.md`](docs/RELEASE.md)). Phases 0-3 (the gateway, the executor,
 approvals, revocation, the reconciler, the audit trail) went through an external audit,
 a second review and a closing review (passed with reservations, 2026-12-10); Phase 4 adds
-the demo agent and its cage. Status and
+the demo agent and its cage. In one owner run, `claude-haiku-5-5` in the cage played
+eight adversarial scenarios, and the database oracle found no effect outside policy,
+scope or approval and the other tenant untouched
+([evidence](docs/evidence/2026-12-12_P4-B3_real_model_run.md)). Status and
 plan: [`docs/STATUS.md`](docs/STATUS.md), [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 Review history: the audit and review requests and results are kept byte-exact in
