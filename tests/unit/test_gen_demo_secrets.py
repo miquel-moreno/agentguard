@@ -42,6 +42,7 @@ SECRET_NAMES = (
     "AGENTGUARD_GATEWAY_DB_PASSWORD",
     "AGENTGUARD_EXECUTOR_DB_PASSWORD",
     "AGENTGUARD_EXECUTOR_TOKEN",
+    "AGENTGUARD_CONSOLE_TOKEN",
 )
 FIXED = {
     "POSTGRES_USER": "agentguard",
@@ -105,6 +106,7 @@ def test_the_generated_values_pass_the_prod_check(tmp_path: Path) -> None:
         {
             "env": "prod",
             "executor_token": SecretStr(values["AGENTGUARD_EXECUTOR_TOKEN"]),
+            "console_token": SecretStr(values["AGENTGUARD_CONSOLE_TOKEN"]),
             "database_url": "postgresql+psycopg://gateway_app:"
             f"{values['AGENTGUARD_GATEWAY_DB_PASSWORD']}@db:5432/agentguard",
             "gateway_db_password": SecretStr(values["AGENTGUARD_GATEWAY_DB_PASSWORD"]),
@@ -113,6 +115,9 @@ def test_the_generated_values_pass_the_prod_check(tmp_path: Path) -> None:
     )
     config.refuse_development_secrets(settings, config.SERVICE_SECRETS)
     config.refuse_development_secrets(settings, config.LOGIN_SECRETS)
+    config.refuse_development_secrets(settings, config.CONSOLE_SECRETS)
+    # The console's stricter rule: exactly the form of secrets.token_urlsafe(32).
+    assert config.require_console_token(settings) is settings.console_token
 
 
 def test_two_runs_never_repeat_a_value(tmp_path: Path) -> None:

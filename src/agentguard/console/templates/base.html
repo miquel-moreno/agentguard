@@ -1,0 +1,22 @@
+<!doctype html>
+{# The document every page extends. The theme comes from the server: no attribute means
+   "system", and the CSS decides. No inline script or style, and no literal text: every
+   visible string is in agentguard.console.catalogue (tested). #}
+<html lang="{{ lang }}"{% if theme %} data-theme="{{ theme }}"{% endif %}>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}{% endblock %}</title>
+  <link rel="icon" href="{{ static('favicon.ico') }}" sizes="any">
+  <link rel="icon" href="{{ static('favicon-32.png') }}" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="{{ static('favicon-180.png') }}">
+  <link rel="stylesheet" href="{{ static('tokens.css') }}">
+  <link rel="stylesheet" href="{{ static('console.css') }}">
+</head>
+<body>
+  <div class="app">
+    <a class="skip" href="#content">{{ t.skip_to_content }}</a>
+    {% block body %}{% endblock %}
+  </div>
+</body>
+</html>

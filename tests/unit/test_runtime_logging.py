@@ -68,6 +68,8 @@ def test_server_config_uses_the_shared_config_without_uvicorns_access_log() -> N
     with preserved_logging():  # building a uvicorn.Config applies the dict config
         config = serve.server_config(FastAPI(), host="127.0.0.1", port=8000)
     assert config.access_log is False
+    # TASK-039: no service trusts a forwarded header.
+    assert config.proxy_headers is False and config.forwarded_allow_ips == ""
     assert config.log_config == logging_config()
     assert (config.host, config.port) == ("127.0.0.1", 8000)
 
@@ -102,14 +104,17 @@ def _service_block(compose: str, name: str) -> str:
     return match.group(1)
 
 
-def test_compose_runs_both_apps_through_the_launcher_with_debug_off() -> None:
+def test_compose_runs_every_app_through_the_launcher_with_debug_off() -> None:
     compose = (ROOT / "compose.yaml").read_text(encoding="utf-8")
     expected = {
         "app": '["python", "-m", "agentguard.serve", "gateway", "--host", "0.0.0.0", '
         '"--port", "8000"]',
         "executor": '["python", "-m", "agentguard.serve", "executor", "--host", "0.0.0.0", '
         '"--port", "8001"]',
+        "console": '["python", "-m", "agentguard.serve", "console", "--host", "0.0.0.0", '
+        '"--port", "8002"]',
     }
+    assert set(serve.APPS) == {"gateway", "executor", "console"}
     for name, command in expected.items():
         block = _service_block(compose, name)
         assert f"command: {command}" in block, name

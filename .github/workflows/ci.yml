@@ -188,7 +188,7 @@ jobs:
           # The application services only, named: never `db`. PostgreSQL server logs are
           # outside the C5 log-hygiene scope (they can carry failing rows and statements)
           # and are not exported (second external review R05; docs/LOGGING.md).
-          docker compose --profile test logs --no-color migrate executor app tests \
+          docker compose --profile test logs --no-color migrate executor app console tests \
             > artifacts/services.log 2>&1 || true
 
       - name: Upload artifacts

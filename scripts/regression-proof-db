@@ -23,7 +23,10 @@
 #            tests pytest -p no:cacheprovider -m integration <file>
 #        <docker> compose -p <project> --profile test down -v --remove-orphans
 #      (`migrate` is built too: `tests` depends on it, and building it here keeps the
-#      run from building it implicitly);
+#      run from building it implicitly). Since TASK-039 `tests` also depends on the
+#      console, hence on the gateway: at HEAD the run builds and starts them, and they
+#      publish 127.0.0.1:8000 and :8002, so stop any other stack of this repository first
+#      (`sudo docker compose down`), or the run fails on the taken port (exit 1);
 #   4. prints one line per test, `<test>  FAIL@<old>  PASS@HEAD`, then the exit codes,
 #      then both complete pytest outputs;
 #   5. a trap tears down both projects (`down -v`), removes both worktrees, prunes and
@@ -44,6 +47,7 @@ DEFAULT_FILE="tests/regressions_db/test_r01_reservation_cancel.py"
 COMPOSE_VARIABLES=(
   POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB
   AGENTGUARD_GATEWAY_DB_PASSWORD AGENTGUARD_EXECUTOR_DB_PASSWORD AGENTGUARD_EXECUTOR_TOKEN
+  AGENTGUARD_CONSOLE_TOKEN
 )
 
 OLD_COMMIT="$DEFAULT_OLD"

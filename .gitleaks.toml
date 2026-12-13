@@ -21,5 +21,6 @@ regexes = [
   '''^dev\-only\-not\-a\-secret\-gateway\-db$''',
   '''^dev\-only\-not\-a\-secret\-executor\-db$''',
   '''^dev\-only\-not\-a\-secret\-executor\-token\-0123456789$''',
+  '''^dev\-only\-not\-a\-secret\-console\-token\-0123456$''',
   '''^dev\-only\-[A-Za-z0-9._~-]+$''',
 ]

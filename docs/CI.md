@@ -60,7 +60,7 @@ gitleaks runs with `--redact`.
 | | `integration.log` | complete pytest output (one line per test with `-rA`, the summary line with the counts) |
 | | `integration-junit.xml` | per-test results and counts |
 | | `stress.json` | seed, iterations (requested, completed), operations per kind, outcome per kind (`completed`, `lock_timeout`, `deadlock`), SQLSTATEs seen with counts, final request states, duration, `passed` |
-| | `services.log` | the application services' logs, named explicitly (`migrate`, `executor`, `app`, `tests`; sanitized, docs/LOGGING.md). Never `db`: PostgreSQL server logs are outside the C5 scope and are not exported (TASK-022, second external review R05) |
+| | `services.log` | the application services' logs, named explicitly (`migrate`, `executor`, `app`, `console`, `tests`; sanitized, docs/LOGGING.md). Never `db`: PostgreSQL server logs are outside the C5 scope and are not exported (TASK-022, second external review R05) |
 | | `exit-codes.txt` | `integration exit=…` |
 | `smoke-<sha>` | `versions.txt` | commit, OS, Python 3, Docker, Compose |
 | | `smoke.jsonl` | one JSON line per step: `step`, `result`, `status` or `exit_code`, `state`, `duration_ms`, `reason`; then `summary` |

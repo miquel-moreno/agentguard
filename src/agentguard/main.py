@@ -10,11 +10,14 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from agentguard.api import actions, approvals, health, whoami
+from agentguard.api.console import mount_console_routes
 from agentguard.api.correlation import GuardedFastAPI
 from agentguard.api.problems import install_problem_handlers
 from agentguard.config import (
+    CONSOLE_SECRETS,
     SERVICE_SECRETS,
     Settings,
+    optional_console_token,
     refuse_debug_outside_dev_or_test,
     refuse_development_secrets,
     refuse_test_hooks_outside_test,
@@ -32,7 +35,9 @@ def create_app(
     resolved = settings if settings is not None else Settings()
     refuse_test_hooks_outside_test(resolved)  # pause points only ever in AGENTGUARD_ENV=test
     refuse_debug_outside_dev_or_test(resolved)  # debug only with AGENTGUARD_ENV=dev|test
-    refuse_development_secrets(resolved, SERVICE_SECRETS)  # prod: no development secret
+    # prod: no development secret
+    refuse_development_secrets(resolved, (*SERVICE_SECRETS, *CONSOLE_SECRETS))
+    console_token = optional_console_token(resolved)  # absent: no console route (ADR-004 §3)
     client: ExecutorClient = (
         executor_client
         if executor_client is not None
@@ -61,4 +66,5 @@ def create_app(
     app.include_router(whoami.router)
     app.include_router(actions.router)
     app.include_router(approvals.router)
+    mount_console_routes(app, console_token)
     return app

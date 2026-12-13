@@ -30,11 +30,20 @@ dev = [
     # adapter against it. Reached only through `dev`, which the runtime image never
     # installs (`--no-dev`); tests/unit/agent/test_agent_packaging.py pins this.
     { include-group = "agent" },
+    # The reviewer console's template engine (TASK-039), for the same reason: `make verify`
+    # type-checks and unit-tests the console.
+    { include-group = "console" },
 ]
 # The demo agent (examples/agent, ADR-003 D2, Amendment 2). Exact pin; Dependabot (uv)
 # proposes updates. Never in the gateway or executor runtime image.
 agent = [
     "anthropic==2.20.0",
+]
+# The reviewer console (src/agentguard/console, ADR-004 §3, TASK-039). Exact pin. Only the
+# `console` image installs it (`--no-dev --group console`); never the gateway, executor or
+# agent image. Form bodies are parsed with the standard library: no multipart package.
+console = [
+    "jinja2==3.1.6",
 ]
 
 [build-system]

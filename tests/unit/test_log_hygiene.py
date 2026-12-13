@@ -131,6 +131,8 @@ def test_module_never_logs_exception_text(path: Path) -> None:
 def test_the_scan_covers_the_package() -> None:
     names = {str(p.relative_to(SRC)) for p in MODULES}
     assert {"api/health.py", "api/correlation.py", "executor/main.py", "cli/keys.py"} <= names
+    # TASK-039: the shared outermost layer and the console.
+    assert {"asgi.py", "api/console.py", "console/app.py", "console/forms.py"} <= names
 
 
 # --- the guard itself ---------------------------------------------------------------------

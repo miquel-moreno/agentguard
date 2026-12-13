@@ -24,7 +24,7 @@ Owner-run only (Docker via sudo). Agents never run these commands, never run
 
 | | `compose.yaml` alone (dev) | with `compose.demo.yaml` (demo) |
 |---|---|---|
-| `AGENTGUARD_ENV` | `dev` (stated explicitly on app and executor) | `prod` on app, executor and migrate |
+| `AGENTGUARD_ENV` | `dev` (stated explicitly on app, executor and console) | `prod` on app, executor, console and migrate |
 | Secrets | `${VAR:-fake default}` | `${VAR:?missing}` from `.env.demo`: no default, Compose stops if one is missing or empty |
 | Development secrets | accepted | refused at startup by the gateway, the executor and `bootstrap-logins` (a compose.yaml default, a `dev-only-*` value, or shorter than 32 characters for the executor token / 16 for a database password; `agentguard.config.KNOWN_DEVELOPMENT_SECRETS`); since TASK-021 also the owner URL's password, by alembic, `bootstrap-logins`, the seed and every operator CLI (exit 2, `agentguard.config.ADMIN_SECRETS`) |
 | Debug | off | off |
@@ -41,6 +41,8 @@ Owner-run only (Docker via sudo). Agents never run these commands, never run
 | `frontend` | no | `app` only (publishes `127.0.0.1:8000`) |
 | `agent-net` | yes | `app`, `agent-sandbox`, `egress-proxy` |
 | `egress` | no | `egress-proxy` only |
+| `console-gw` (TASK-039) | yes | `app`, `console` (and `tests`, profile `test`) |
+| `console-front` (TASK-039) | no | `console` only (publishes `127.0.0.1:8002`) |
 
 An internal network has no route outside it. The agent is on `agent-net` only, so it can
 reach exactly two services: the gateway (`http://app:8000`) and the egress proxy
@@ -50,7 +52,8 @@ access (`egress`), and it opens a tunnel only to `api.anthropic.com:443`.
 | Service | Before TASK-031 | Demo profile now |
 |---|---|---|
 | `db`, `migrate`, `executor` | `backend` | `backend` |
-| `app` (gateway) | `backend`, `frontend` | `backend`, `frontend`, `agent-net` |
+| `app` (gateway) | `backend`, `frontend` | `backend`, `frontend`, `agent-net`; since TASK-039 also `console-gw` |
+| `console` (TASK-039) | — | `console-front`, `console-gw`; none in common with the agent, the executor or the database |
 | `agent-sandbox` | `frontend` | `agent-net` |
 | `egress-proxy` | — | `agent-net`, `egress` |
 
@@ -227,6 +230,9 @@ API (check r closes the tunnel after its status line).
 
 ```sh
 # 1. Generate the secrets (writes .env.demo, mode 0600; refuses to overwrite it).
+#    A .env.demo from before TASK-039 has no AGENTGUARD_CONSOLE_TOKEN and Compose stops
+#    with "missing": delete the old file and generate a new one (step 2 removes the old
+#    database, whose password changes with it).
 python3 scripts/gen-demo-secrets
 
 # 2. Remove any earlier stack of this project, its containers and volumes (the dev

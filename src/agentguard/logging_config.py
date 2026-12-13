@@ -1,13 +1,13 @@
-"""The one logging configuration of both apps (TASK-018, external audit M02).
+"""The one logging configuration of every service (TASK-018, external audit M02).
 
 `logging_config()` returns a `logging.config.dictConfig` dict, applied by the launcher
-(`python -m agentguard.serve`, through `uvicorn.Config(log_config=...)`) for the gateway
-and the executor alike:
+(`python -m agentguard.serve`, through `uvicorn.Config(log_config=...)`) for the gateway,
+the executor and the reviewer console (TASK-039) alike:
 
 - one handler, a plain stream to stderr, on the root logger (WARNING);
 - `agentguard` at INFO: fixed messages, the correlation id, exception type names only,
   and one access line per request on `agentguard.access` (written by
-  `agentguard.api.correlation.CorrelationIdMiddleware`);
+  `agentguard.asgi.RequestGuardMiddleware`);
 - `uvicorn` / `uvicorn.error` at WARNING: their messages at that level are fixed texts
   (e.g. "Invalid HTTP request received."); an unhandled exception never reaches them
   because the outermost middleware answers it;

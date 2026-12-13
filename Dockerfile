@@ -55,6 +55,19 @@ ENV PYTHONPATH="/app/examples/agent"
 USER app
 CMD ["python", "-m", "agentguard_agent"]
 
+# ---- console: the reviewer console (ADR-004 §3, TASK-039), non-root ----
+# The project's dependencies plus the uv group `console` (the template engine), never
+# `dev`. No migrations: the console is not an operator tool. Its templates and static
+# files are part of the installed package.
+FROM base AS console
+RUN uv sync --frozen --no-dev --group console --no-install-project
+COPY src ./src
+COPY LICENSE NOTICE ./
+RUN uv sync --frozen --no-dev --group console --no-editable
+USER app
+EXPOSE 8002
+CMD ["python", "-m", "agentguard.serve", "console", "--host", "0.0.0.0", "--port", "8002"]
+
 # ---- test: dev group included, runs integration tests against the db service ----
 FROM base AS test
 RUN uv sync --frozen --no-install-project

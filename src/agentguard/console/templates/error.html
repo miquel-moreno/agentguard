@@ -1,0 +1,10 @@
+{% extends "shell.html" %}
+{% block title %}{{ [error.title, t.brand] | join(" · ") }}{% endblock %}
+{% block main %}
+<div class="ph">
+  <h1>{{ error.title }}</h1>
+  <p>{{ error.message }}</p>
+</div>
+<p class="foot">{{ t.reference }} <span class="mono reference">{{ correlation_id }}</span></p>
+<div><a class="btn btn-primary" href="{{ sign_in_path }}">{{ t.go_to_sign_in }}</a></div>
+{% endblock %}

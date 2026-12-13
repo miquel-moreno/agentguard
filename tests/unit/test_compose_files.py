@@ -21,7 +21,11 @@ the agent's cage.
 - the overlay: every secret from `${VAR:?missing}`, no default anywhere, every secret
   the base defaults overridden, AGENTGUARD_ENV=prod on app, executor and migrate,
   debug off, no AGENTGUARD_TEST_HOOKS;
-- the base: AGENTGUARD_ENV=dev set explicitly on the runtime services (follow-up 4).
+- the base: AGENTGUARD_ENV=dev set explicitly on the runtime services (follow-up 4);
+- TASK-039 (ADR-004 §3, Amendment 1 DR-01 and DR-10): the reviewer console. Published on
+  exactly `127.0.0.1:8002`, hardened like the sandbox, on `console-front` (not internal, it
+  alone) and `console-gw` (internal, with the gateway and the test runner) and on nothing
+  else; no database URL and no executor token in its environment.
 """
 
 import functools
@@ -37,13 +41,17 @@ from agentguard.demo.isolation_probe import FORBIDDEN_ENV_NAMES, SANDBOX_ENV_NAM
 ROOT = Path(__file__).resolve().parents[2]
 SANDBOX = "agent-sandbox"
 PROXY = "egress-proxy"
+CONSOLE = "console"
 JOURNAL_VOLUME = "agent-journal"
-# The cage (TASK-031): network -> (internal, members in the merged demo configuration).
+# The cage (TASK-031) and the console (TASK-039): network -> (internal, members in the
+# merged demo configuration).
 DEMO_NETWORKS: dict[str, tuple[bool, set[str]]] = {
     "backend": (True, {"db", "migrate", "executor", "app", "tests"}),
     "frontend": (False, {"app"}),
     "agent-net": (True, {"app", SANDBOX, PROXY}),
     "egress": (False, {PROXY}),
+    "console-front": (False, {CONSOLE}),
+    "console-gw": (True, {CONSOLE, "app", "tests"}),
 }
 HARDENING_ABSENT = (
     "ports",
@@ -127,8 +135,12 @@ def test_base_networks() -> None:
     assert services["db"]["networks"] == ["backend"]
     assert services["migrate"]["networks"] == ["backend"]
     assert services["executor"]["networks"] == ["backend"]
-    assert services["app"]["networks"] == ["backend", "frontend"]
+    assert services["app"]["networks"] == ["backend", "frontend", "console-gw"]
+    assert services[CONSOLE]["networks"] == ["console-front", "console-gw"]
+    assert services["tests"]["networks"] == ["backend", "console-gw"]
+    assert services["tests"]["profiles"] == ["test"]  # never part of a running stack
     assert _base()["networks"]["backend"] == {"internal": True}
+    assert _base()["networks"]["console-gw"] == {"internal": True}
     on_frontend = {n for n, s in services.items() if "frontend" in s.get("networks", [])}
     assert on_frontend == {"app"}
 
@@ -136,7 +148,7 @@ def test_base_networks() -> None:
 def test_the_overlay_changes_only_the_cages_networks() -> None:
     services = _services(_demo())
     assert {n for n, s in services.items() if "networks" in s} == {"app", SANDBOX, PROXY}
-    assert services["app"]["networks"] == ["backend", "frontend", "agent-net"]
+    assert services["app"]["networks"] == ["backend", "frontend", "console-gw", "agent-net"]
     assert services[SANDBOX]["networks"] == ["agent-net"]
     assert services[PROXY]["networks"] == ["agent-net", "egress"]
     # The base's definitions stand; the overlay adds exactly the two cage networks.
@@ -165,15 +177,84 @@ def test_only_the_proxy_reaches_a_non_internal_network_besides_the_gateway() -> 
     """The sandbox has no network with internet access; only the proxy is on `egress`."""
     networks = {**_base()["networks"], **_demo()["networks"]}
     open_networks = {n for n, d in networks.items() if not (d or {}).get("internal", False)}
-    assert open_networks == {"frontend", "egress"}
+    assert open_networks == {"frontend", "egress", "console-front"}
     assert set(_merged(SANDBOX)["networks"]) & open_networks == set()
     assert set(_merged(PROXY)["networks"]) & open_networks == {"egress"}
 
 
-def test_nothing_publishes_a_port_but_the_gateway_on_loopback() -> None:
+def test_only_the_gateway_and_the_console_publish_a_port_each_on_loopback() -> None:
     names = set(_services(_base())) | set(_services(_demo()))
     published = {n: _merged(n)["ports"] for n in names if "ports" in _merged(n)}
-    assert published == {"app": ["127.0.0.1:8000:8000"]}
+    assert published == {
+        "app": ["127.0.0.1:8000:8000"],
+        CONSOLE: ["127.0.0.1:8002:8002"],  # DR-01: the host IP is part of the contract
+    }
+
+
+# --- the console (TASK-039) ---------------------------------------------------------------
+
+
+def test_the_console_hardening() -> None:
+    console = _merged(CONSOLE)
+    assert console["build"] == {"context": ".", "target": "console"}
+    assert console["user"] == "10001:10001"
+    assert console["read_only"] is True
+    assert console["tmpfs"] == ["/tmp"]  # noqa: S108 - the tmpfs mount under test
+    assert console["cap_drop"] == ["ALL"]
+    assert console["security_opt"] == ["no-new-privileges:true"]
+    assert "volumes" not in console
+    for absent in HARDENING_ABSENT:
+        if absent != "ports":
+            assert absent not in console, absent
+    assert console["command"] == [
+        *("python", "-m", "agentguard.serve", "console"),
+        *("--host", "0.0.0.0", "--port", "8002"),  # noqa: S104 - inside the container
+    ]
+
+
+def test_the_console_is_on_no_network_of_the_agent_the_executor_or_the_database() -> None:
+    networks = set(_merged(CONSOLE)["networks"])
+    assert networks == {"console-front", "console-gw"}
+    for other in ("db", "executor", "migrate", SANDBOX, PROXY):
+        assert networks.isdisjoint(_merged(other)["networks"]), other
+
+
+def test_the_console_environment_is_exactly_its_own_settings() -> None:
+    environment = _merged(CONSOLE)["environment"]
+    assert environment == {
+        "AGENTGUARD_CONSOLE_ORIGIN": "http://127.0.0.1:8002",  # the published address
+        "AGENTGUARD_CONSOLE_TOKEN": "${AGENTGUARD_CONSOLE_TOKEN:?missing}",
+        "AGENTGUARD_CONSOLE_GATEWAY_URL": "http://app:8000",
+        "AGENTGUARD_CONSOLE_TIMEZONE": "Europe/Madrid",
+        "AGENTGUARD_DEBUG": "false",
+        "AGENTGUARD_ENV": "prod",
+    }
+    assert set(_services(_base())[CONSOLE]["environment"]) == set(environment)
+
+
+def test_the_console_and_the_gateway_share_the_token() -> None:
+    for document in (_base(), _demo()):
+        services = _services(document)
+        token = services["app"]["environment"]["AGENTGUARD_CONSOLE_TOKEN"]
+        assert services[CONSOLE]["environment"]["AGENTGUARD_CONSOLE_TOKEN"] == token
+        holders = {
+            name
+            for name, service in services.items()
+            if "AGENTGUARD_CONSOLE_TOKEN" in service.get("environment", {})
+        }
+        assert holders == {"app", CONSOLE}
+
+
+def test_the_console_healthcheck_is_liveness_with_the_configured_host() -> None:
+    test = _merged(CONSOLE)["healthcheck"]["test"]
+    assert test[:3] == ["CMD", "python", "-c"]
+    [code] = test[3:]
+    assert "http://127.0.0.1:8002/healthz" in code
+    assert "AGENTGUARD_CONSOLE_ORIGIN" in code and "'Host'" in code
+
+
+def test_the_test_runner_waits_for_the_console() -> None:
+    assert _services(_base())["tests"]["depends_on"][CONSOLE] == {"condition": "service_healthy"}
 
 
 # --- the sandbox --------------------------------------------------------------------------
@@ -292,6 +373,7 @@ def test_every_reference_in_the_overlay_is_required() -> None:
         "AGENTGUARD_GATEWAY_DB_PASSWORD",
         "AGENTGUARD_EXECUTOR_DB_PASSWORD",
         "AGENTGUARD_EXECUTOR_TOKEN",
+        "AGENTGUARD_CONSOLE_TOKEN",
         "AGENTGUARD_AGENT_KEY",
         "ANTHROPIC_API_KEY",
     ],
@@ -300,7 +382,7 @@ def test_every_secret_comes_from_the_env_file(variable: str) -> None:
     assert f"${{{variable}:?missing}}" in _demo_text()
 
 
-@pytest.mark.parametrize("name", ["db", "migrate", "executor", "app"])
+@pytest.mark.parametrize("name", ["db", "migrate", "executor", "app", "console"])
 def test_no_base_secret_default_survives_the_merge(name: str) -> None:
     merged = _merged(name)
     for value in _strings(merged.get("environment", {})):
@@ -313,17 +395,17 @@ def test_no_base_secret_default_survives_the_merge(name: str) -> None:
 # --- environment --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("name", ["app", "executor", "migrate"])
+@pytest.mark.parametrize("name", ["app", "executor", "migrate", "console"])
 def test_the_overlay_runs_prod(name: str) -> None:
     assert _services(_demo())[name]["environment"]["AGENTGUARD_ENV"] == "prod"
 
 
-@pytest.mark.parametrize("name", ["app", "executor"])
+@pytest.mark.parametrize("name", ["app", "executor", "console"])
 def test_the_overlay_keeps_debug_off(name: str) -> None:
     assert _merged(name)["environment"]["AGENTGUARD_DEBUG"] == "false"
 
 
-@pytest.mark.parametrize("name", ["app", "executor"])
+@pytest.mark.parametrize("name", ["app", "executor", "console"])
 def test_the_base_runtime_services_run_dev_explicitly(name: str) -> None:
     assert _services(_base())[name]["environment"]["AGENTGUARD_ENV"] == "dev"
 

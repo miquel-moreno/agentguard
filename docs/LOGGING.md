@@ -1,24 +1,27 @@
 # Logging and error bodies
 
-Updated: 2026-12-11 (TASK-018, external audit finding **M02**, gate C5; TASK-031, the
-demo's egress proxy).
+Updated: 2026-12-13 (TASK-018, external audit finding **M02**, gate C5; TASK-031, the
+demo's egress proxy; TASK-039, the reviewer console).
 
-Both services (gateway and executor) log through one configuration and answer every
-error with a fixed `application/problem+json` body. This page says what is logged, what
+Every service (gateway, executor and the v0.2 reviewer console) logs through one
+configuration. The gateway and the executor answer every error with a fixed
+`application/problem+json` body, the console with a fixed page. This page says what is logged, what
 never is, and the operator rules that go with it.
 
 ## Runtime
 
-Both services start through the launcher, never through the `uvicorn` CLI:
+Every service starts through the launcher, never through the `uvicorn` CLI:
 
 ```sh
 python -m agentguard.serve gateway  --host 0.0.0.0 --port 8000   # compose `app`, Dockerfile CMD
 python -m agentguard.serve executor --host 0.0.0.0 --port 8001   # compose `executor`
+python -m agentguard.serve console  --host 0.0.0.0 --port 8002   # compose `console`
 ```
 
 `agentguard.serve` builds the app, then runs Uvicorn with
 `agentguard.logging_config.logging_config()` (a `dictConfig` dict in code) and
-`access_log=False`. A configuration the app refuses exits with code 2 and one line on
+`access_log=False`, and with proxy-header handling off (no service trusts a forwarded
+header). A configuration the app refuses exits with code 2 and one line on
 stderr: the fixed `ConfigurationError` message, or the *names* of invalid settings,
 never their values and never a traceback.
 
@@ -31,6 +34,15 @@ never their values and never a traceback.
 | `uvicorn.access` | sink | NullHandler, no propagation; Uvicorn's access log is off anyway |
 | `httpx`, `httpcore`, `sqlalchemy` | WARNING | they would print URLs (with query) or SQL at INFO |
 | `httpx2`, `httpcore2` | WARNING | TASK-030: the demo agent's SDK installs them in dev (never in the runtime image) and Starlette's TestClient then uses `httpx2`, which logs URLs at INFO |
+
+### The reviewer console (TASK-039)
+
+The same configuration, access line and rules. Its own log lines are
+`readiness check failed: <TypeName>` or `status <n>`, and `error page failed: <TypeName>`.
+A refused request (wrong `Host` or `Origin`, unknown path) leaves only its access line.
+Besides the list below, it never logs a password, a session or form token, a cookie or a
+typed login name. The "Reference" on an error page is the request's correlation id: it is
+how a person's report is matched to the log.
 
 ### The demo's egress proxy (TASK-031)
 
@@ -47,7 +59,7 @@ sets the SDK's and the HTTP libraries' loggers to WARNING.
 ## The access line
 
 Uvicorn's access log prints the raw path and query, so it is **replaced, not filtered**.
-The outermost layer of each app (`agentguard.api.correlation.CorrelationIdMiddleware`)
+The outermost layer of each app (`agentguard.asgi.RequestGuardMiddleware`)
 writes exactly one INFO record per HTTP request on `agentguard.access`:
 
 ```
@@ -97,7 +109,9 @@ synthetic markers, before real data reaches it. Do not enable verbose SQL loggin
   never re-raised, so Uvicorn never logs "Exception in ASGI application" with a
   traceback. `GuardedFastAPI` makes this layer the outermost one and removes
   Starlette's `ServerErrorMiddleware` (its plain-text or debug traceback page).
-- Framework errors are fixed problems: unrouted path → 404 `NOT_FOUND` ("No such
+- The console answers the same exception with its fixed 500 page (a plain-text line if the
+  page itself fails), with the security headers and the reference.
+- Framework errors are fixed problems (in the console, the fixed page of the status): unrouted path → 404 `NOT_FOUND` ("No such
   resource."), wrong method → 405 `METHOD_NOT_ALLOWED` with `Allow` kept, FastAPI's
   `RequestValidationError` → 422 `INVALID_REQUEST` without the error list (it quotes the
   input), any other framework `HTTPException` → its status with a fixed text.

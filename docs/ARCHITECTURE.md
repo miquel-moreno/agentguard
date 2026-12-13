@@ -31,7 +31,7 @@ flowchart LR
 | PostgreSQL | Source of truth; enforces immutability, uniqueness and role privileges | — |
 | operator CLI | Minimal admin actions in v0.1: service logins (`agentguard.cli.db bootstrap-logins`), API key issue/revoke (`agentguard.cli.keys`), audit trace (`agentguard.cli.audit trace`, read-only), reconciliation (`agentguard.cli.reconcile run`, TASK-011), policy/action revocation (`agentguard.cli.revoke`, TASK-012) | the migration owner's connection (`AGENTGUARD_ADMIN_DATABASE_URL`); every CLI transaction except bootstrap-logins (and migrations, seed) starts with `SET LOCAL ROLE` to its operator role (TASK-020, table under "Database roles"); separate operator logins are a production follow-up |
 
-The gateway and executor share one codebase and image (modular monolith) but run as separate processes with separate database logins (`AGENTGUARD_DATABASE_URL` is each service's own login; migrations, seed and operator CLIs use `AGENTGUARD_ADMIN_DATABASE_URL`). The executor publishes no port and sits only on the internal Compose network `backend` (`internal: true`); only the gateway also joins `frontend` to publish `127.0.0.1:8000`. The executor's protection is its service token (checked with `hmac.compare_digest`, the app refuses to start without one of at least 32 characters) plus the validity of the grant it is given; the network isolation is defence in depth and is not relied on. In the demo profile (`compose.demo.yaml`, TASK-020) the agent runs in `agent-sandbox`, the only other member of `frontend`: it reaches the gateway and nothing on `backend` (`docs/DEMO.md`).
+The gateway and executor share one codebase and image (modular monolith) but run as separate processes with separate database logins (`AGENTGUARD_DATABASE_URL` is each service's own login; migrations, seed and operator CLIs use `AGENTGUARD_ADMIN_DATABASE_URL`). The executor publishes no port and sits only on the internal Compose network `backend` (`internal: true`); of the two, only the gateway also joins `frontend` to publish `127.0.0.1:8000` (and `console-gw`, for the v0.2 console). The executor's protection is its service token (checked with `hmac.compare_digest`, the app refuses to start without one of at least 32 characters) plus the validity of the grant it is given; the network isolation is defence in depth and is not relied on. In the demo profile (`compose.demo.yaml`, TASK-020) the agent runs in `agent-sandbox`, the only other member of `frontend`: it reaches the gateway and nothing on `backend` (`docs/DEMO.md`).
 
 Reviewer API (gateway, reviewer API keys only; agent keys get 403, missing/invalid keys 401):
 - `GET /v1/approvals?status=PENDING&limit=20&after=<approval id>`: the reviewer's tenant and permitted tools (`reviewer_tool_permissions`) only, oldest first, keyset pagination by `(created_at, id)` (`next_cursor` is the next page's `after`), `limit` 1–100 (default 20), `status` default `PENDING`; a `PENDING` approval past its deadline is not listed.
@@ -39,7 +39,7 @@ Reviewer API (gateway, reviewer API keys only; agent keys get 403, missing/inval
 - `POST /v1/approvals/{id}/approve` and `/reject`: body empty or `{}` (anything else 400), optional `X-Correlation-Id`. 200 `{approval_id, approval_status, request_id, state, reason_code}`; an approve is executed before the response (T3 + executor), so `state` is the final state (`SUCCEEDED`, `FAILED`, `EXPIRED`, `REVOKED`, `UNKNOWN`). 409 problem with `code` `APPROVAL_NOT_PENDING` (nothing changed), `APPROVAL_EXPIRED` or `POLICY_REVOKED` (both committed), plus the current `approval_status` and `state`.
 - Another tenant's approval, an unknown or malformed id, and an approval for a tool the reviewer may not review: one identical 404. Reviewers cannot attach free text.
 
-Correlation (TASK-010): every gateway response, errors included, carries `X-Correlation-Id`: the action request's stored correlation id on `POST`/`GET /v1/actions` and on approval decisions (also on their 409s), otherwise the inbound header if it is exactly one hyphenated UUID, else a generated UUID4 (an invalid inbound value is never echoed). A pure ASGI middleware (`agentguard.api.correlation`) sets it and keeps the id in a context variable that the gateway's and executor's log lines carry (`[correlation_id=…]` prefix, `record.correlation_id`); an exception escaping a route becomes a fixed 500 problem+json (`INTERNAL_ERROR`) that still carries the header.
+Correlation (TASK-010): every gateway response, errors included, carries `X-Correlation-Id`: the action request's stored correlation id on `POST`/`GET /v1/actions` and on approval decisions (also on their 409s), otherwise the inbound header if it is exactly one hyphenated UUID, else a generated UUID4 (an invalid inbound value is never echoed). A pure ASGI middleware (`agentguard.asgi`, bound to the API's errors in `agentguard.api.correlation`) sets it and keeps the id in a context variable that the gateway's and executor's log lines carry (`[correlation_id=…]` prefix, `record.correlation_id`); an exception escaping a route becomes a fixed 500 problem+json (`INTERNAL_ERROR`) that still carries the header.
 
 Logging and errors (TASK-018, audit finding M02; details in [`LOGGING.md`](LOGGING.md)): both services start through `python -m agentguard.serve` with one dict log configuration and Uvicorn's access log off. That middleware is the outermost layer of both apps (`GuardedFastAPI`, which drops Starlette's `ServerErrorMiddleware`): it never re-raises, logs an unhandled exception as one fixed line with its type name, and writes one access line per request (method, route template, status, duration, correlation id; never the raw path, query, headers or body). 404/405/422 from the framework are fixed problem+json bodies (405 keeps `Allow`). Debug is refused outside an explicit `AGENTGUARD_ENV=dev|test`. The gateway sends the request's correlation id to the executor as `X-Correlation-Id`; the executor logs it and decides from the grant alone.
 
@@ -54,6 +54,7 @@ src/agentguard/
   persistence/  SQLAlchemy models, repositories, transactions
   executor/     executor service entrypoint and refund handler
   cli/          operator commands
+  console/      reviewer console (v0.2, in progress): pages, templates, static files
   testing/      pause points for deterministic race tests (inert unless env=test + hooks)
 ```
 Pure domain code has no I/O and is unit-tested without a database.
@@ -223,20 +224,47 @@ The full statement (G1–G8: wording, scope, evidence; deferred hardening with r
 - The audit trail is append-only against the application roles and accidental owner writes, and verifiable per request for completeness and consistency with the rows (`verify_chain`, `verify_request_evidence`); append-only does not stop a role with `INSERT` from adding false events, the verifier cannot tell a forged consistent chain from a real one, and the trail is not tamper-evident against a database superuser until the v0.2 hash chain.
 - SHA-256 (request fingerprint, policy hash) binds data and detects a change between stored copies; it does not authenticate who wrote them.
 
-## Planned in v0.2
-Nothing here exists yet. The design is [ADR-004](adr/ADR-004-reviewer-console.md) (accepted
-with Amendment 1, TASK-037 and TASK-038); the plan and gates are in [`ROADMAP.md`](ROADMAP.md), "Phase 5 — v0.2".
-- **Reviewer console**: a separate process `console` for people, with its own accounts,
-  sessions, database role and networks. It decides nothing: approve and reject go through
-  the gateway's existing T2 and dispatch, and the gateway derives the reviewer from the
-  live session.
+## v0.2 (in progress)
+The design is [ADR-004](adr/ADR-004-reviewer-console.md) (accepted, with Amendments 1 and 2);
+the plan and gates are in [`ROADMAP.md`](ROADMAP.md), "Phase 5 — v0.2".
+
+### The reviewer console: what exists (TASK-039)
+A third process, `console` (`src/agentguard/console/`, `python -m agentguard.serve console`,
+Dockerfile target `console`). It is a skeleton: the sign-in page as a visual shell, the
+language and theme selectors, the fixed error pages, static files, `/healthz` and `/readyz`.
+It has **no accounts, no sessions, no data and no database access**, and the gateway has no
+console route yet.
+
+| Property | Value |
+|---|---|
+| Address | `http://127.0.0.1:8002`, published on `127.0.0.1` only. `AGENTGUARD_CONSOLE_ORIGIN` must be `http://127.0.0.1:<port>` or `http://localhost:<port>`; anything else, HTTPS included, exits 2 |
+| Networks | `console-front` (not internal, console only, to publish the port) and `console-gw` (internal: the console, the gateway and, under the profile `test`, the test runner). Never `backend`, `frontend`, `agent-net` or `egress` |
+| Credentials | `AGENTGUARD_CONSOLE_TOKEN` only, shared with the gateway: 256 random bits (`secrets.token_urlsafe(32)`). No call uses it yet. No database URL, no executor token |
+| Container | uid 10001, read-only root, tmpfs `/tmp`, no capabilities, `no-new-privileges`, no volume |
+| Code | May import `agentguard.domain`, some names of `agentguard.config`, and the logging, correlation and ASGI helpers; never `persistence`, `executor`, `api` or `db` (AST guard, and a check of the modules a fresh process loads) |
+| Request checks | Exact `Host`; exact `Origin` on every `POST`; then the route matrix (`routes_matrix.py`), which is the run-time allowlist. Forwarded headers are never read |
+
+Every service now runs Uvicorn with proxy-header handling off. The layer that sets the
+correlation id, catches unhandled exceptions and writes the access line is `agentguard.asgi`,
+shared by the three services; each brings its own fixed 500.
+
+**Residual: the console can open outbound connections (DR-10).** A container on internal
+networks only cannot publish a port, so `console-front` is not internal, and nothing
+constrains what the console sends out through it. Today it holds no data, and its one secret
+is the service token. The console shares no network with the database, the executor, the agent
+or the egress proxy; the reachability test by real address, with positive controls, is
+TASK-049's.
+
+### Planned
+- **Reviewer console**: its accounts, sessions and database role. It decides nothing: approve
+  and reject go through the gateway's existing T2 and dispatch, and the gateway derives the
+  reviewer from the live session.
 - **Sealed audit trail**: an operator-run sealer chains committed audit events outside the
   core transactions, and an offline verifier checks them against signed checkpoints.
 - **Policy Lab**: a read-only comparison of a draft policy with the published one, on
   synthetic cases.
-- **Local profile and verification record** (Amendment 1): the console starts only on a
-  loopback `http://` origin, and its Audit page shows the operator's record of the last offline
-  verification (`audit_verifications`), not a check of its own.
+- **Verification record** (Amendment 1): the console's Audit page will show the operator's
+  record of the last offline verification (`audit_verifications`), not a check of its own.
 
 T1–T4, R, the reconciler, revocation and their lock order do not change.
 

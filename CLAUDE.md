@@ -143,9 +143,21 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   Public name Actarven at the v0.2 publication (brand only). The evidence clarification
   `docs/evidence/2026-12-12_P4-B3_clarification.md`. v0.1.1 = `c4d301a` (TASK-036).
 
-## v0.2 rules (TASK-037, TASK-038; `docs/adr/ADR-004-reviewer-console.md`, Accepted with Amendment 1)
-Checkpoint 1 held 2026-12-13 on `51c8fe7` (APTO CON CORRECCIONES); code starts with TASK-039,
-once the TASK-038 commit exists. Plan TASK-039 to TASK-052, checkpoint 2 after TASK-044 and 3
+## v0.2 rules (TASK-037 on; `docs/adr/ADR-004-reviewer-console.md`, Accepted with Amendments 1 and 2)
+**Console skeleton (TASK-039)**, `src/agentguard/console/`: `python -m agentguard.serve console
+--host 0.0.0.0 --port 8002` (compose service `console`, image target `console`, uv group
+`console`; `http://127.0.0.1:8002/` after `sudo docker compose up -d`, owner). No accounts, data
+or database yet; the sign-in `POST` is a 405 until TASK-042. A route exists only if
+`routes_matrix.ROUTE_MATRIX` has its row as `implemented` **and** it is mounted in `app.py` (a
+test compares both, and the ADR's table). The gateway's console routes go on the `router` of
+`agentguard/api/console.py`. The shared outermost layer is `agentguard.asgi`. Visible text only
+in `catalogue.py`; `static/css/tokens.css` is a byte copy of the approved file, changes go in
+`console.css`; never edit the fonts or the brand files. Settings `AGENTGUARD_CONSOLE_TOKEN`
+(43 characters, `secrets.token_urlsafe(32)`; optional in the gateway), `_ORIGIN`, `_TIMEZONE`,
+`_GATEWAY_URL`. Tests `tests/unit/console/`, integration `tests/integration/test_console_stack.py`.
+History has the state filter and cursor only (Amendment 2).
+
+Checkpoint 1 held 2026-12-13 on `51c8fe7` (APTO CON CORRECCIONES). Plan TASK-039 to TASK-052, checkpoint 2 after TASK-044 and 3
 after TASK-051 (`docs/ROADMAP.md`, "Phase 5 — v0.2"; the review result cites the old numbers: add
 one). Each task meets its rows of "Checkpoint 1 conditions by task" there. A deviation from the
 ADR is an amendment to it, never a silent change. The implementer keeps:
@@ -156,7 +168,7 @@ ADR is an amendment to it, never a silent change. The implementer keeps:
 - T1–T4, R, the reconciler, revocation and their lock order do not change (only the additive
   `channel` audit key on console decisions). The sealer stays outside those transactions, and
   finds events by anti-join, never by `id > last`.
-- **No inline script or style**, no CDN, no third-party request; every task works without
+- **No inline script or style in templates** (enforced by `test_console_templates.py`), no CDN, no third-party request; every task works without
   JavaScript. No `GET` makes a decision or changes a request, approval, account or policy (a
   user-initiated one may slide the idle expiry); every `POST` checks the exact `Origin` and, with
   a session, the form token.

@@ -1,6 +1,6 @@
 """The correlation id of the HTTP request being handled, and logs that carry it.
 
-`agentguard.api.correlation.CorrelationIdMiddleware` starts a cell for every request
+`agentguard.asgi.RequestGuardMiddleware` starts a cell for every request
 (the inbound `X-Correlation-Id` if it is exactly one hyphenated UUID, else a fresh
 UUID4) in a context variable. A route that learns the id of the chain it is working on
 (an action request's stored correlation id) rebinds the cell with `bind_correlation`;

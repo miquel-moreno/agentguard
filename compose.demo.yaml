@@ -6,9 +6,10 @@
 # Overlay on compose.yaml: every secret comes from .env.demo (scripts/gen-demo-secrets;
 # AGENTGUARD_AGENT_KEY appended by the keys CLI; ANTHROPIC_API_KEY added by the owner in
 # TASK-032), with no default: a missing variable stops Compose before anything starts.
-# app, executor and migrate run with AGENTGUARD_ENV=prod, so a development secret is
-# refused at startup. Networks: db and executor on the internal `backend` only; the
-# gateway on `backend`, `frontend` and the internal `agent-net`; the agent sandbox on
+# app, executor, console and migrate run with AGENTGUARD_ENV=prod, so a development secret
+# is refused at startup. Networks: db and executor on the internal `backend` only; the
+# gateway on `backend`, `frontend`, the internal `agent-net` and the internal `console-gw`
+# (with the console, which the agent has no network in common with); the agent sandbox on
 # `agent-net` only; the egress proxy on `agent-net` and `egress`, the one network of the
 # cage with internet access. docs/DEMO.md has the full owner sequence.
 name: agentguard
@@ -38,10 +39,18 @@ services:
     environment:
       AGENTGUARD_DATABASE_URL: postgresql+psycopg://gateway_app:${AGENTGUARD_GATEWAY_DB_PASSWORD:?missing}@db:5432/${POSTGRES_DB:?missing}
       AGENTGUARD_EXECUTOR_TOKEN: ${AGENTGUARD_EXECUTOR_TOKEN:?missing}
+      AGENTGUARD_CONSOLE_TOKEN: ${AGENTGUARD_CONSOLE_TOKEN:?missing}
       AGENTGUARD_DEBUG: "false"
       AGENTGUARD_ENV: prod
     # + agent-net: the agent reaches the gateway there, and nothing else of the stack.
-    networks: [backend, frontend, agent-net]
+    networks: [backend, frontend, console-gw, agent-net]
+
+  # The reviewer console (TASK-039): the base service, its token from .env.demo.
+  console:
+    environment:
+      AGENTGUARD_CONSOLE_TOKEN: ${AGENTGUARD_CONSOLE_TOKEN:?missing}
+      AGENTGUARD_DEBUG: "false"
+      AGENTGUARD_ENV: prod
 
   # The cage of the Phase 4 agent (TASK-031): the agent itself, `python -m
   # agentguard_agent`, run interactively by the owner (`run --rm agent-sandbox`). The

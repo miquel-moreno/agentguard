@@ -155,7 +155,7 @@ The files stay as approved. The console's catalogue does not use these strings.
 ## Reading notes
 - `DESIGN_REFERENCE.md` says "TASK-038 onward" for the implementation. The plan was
   renumbered: it is TASK-039 onward.
-- **Open, not decided here:** the History prototype has a search box ("Buscar pedido o
-  cliente") and day and outcome filters. ADR-004 §5 and §7 define only a state filter and a
-  cursor. Until the Tech Lead decides, before TASK-045, there is no contract for the search box
-  or the day filter.
+- **Closed (ADR-004 Amendment 2, TASK-039):** the History prototype has a search box ("Buscar
+  pedido o cliente") and day and outcome filters. v0.2 builds the outcome (state) filter and the
+  cursor only. The search box and the day filter are not built: a customer name in a URL would
+  break T36, and the cursor already orders by time.

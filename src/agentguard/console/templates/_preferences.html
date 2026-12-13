@@ -1,0 +1,27 @@
+{# Language: links to the same page. Theme: a form (ADR-004 Amendment 1, DR-06). Both work
+   without JavaScript. #}
+<div class="preferences">
+  <nav class="seg" aria-label="{{ t.language }}">
+    {% for link in languages %}
+    <a href="{{ link.href }}" lang="{{ link.code }}" hreflang="{{ link.code }}" aria-label="{{ link.name }}"{% if link.current %} aria-current="true"{% endif %}>{{ link.label }}</a>
+    {% endfor %}
+  </nav>
+  <form class="seg" method="post" action="{{ theme_action }}" aria-label="{{ t.theme }}">
+    <input type="hidden" name="next" value="{{ next_path }}">
+    {% for choice in themes %}
+    <button type="submit" name="theme" value="{{ choice.value }}" title="{{ choice.label }}" aria-label="{{ choice.label }}" aria-pressed="{{ 'true' if choice.current else 'false' }}">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+        {% if choice.value == "system" %}
+        <rect x="2.5" y="2.5" width="11" height="8.5" rx="1.5"></rect>
+        <path d="M6 13.5h4"></path>
+        {% elif choice.value == "light" %}
+        <circle cx="8" cy="8" r="2.75"></circle>
+        <path d="M8 1.5v1.25M8 13.25v1.25M1.5 8h1.25M13.25 8h1.25M3.4 3.4l.9.9M11.7 11.7l.9.9M3.4 12.6l.9-.9M11.7 4.3l.9-.9"></path>
+        {% else %}
+        <path d="M13.25 9.6A5.5 5.5 0 0 1 6.4 2.75a5.5 5.5 0 1 0 6.85 6.85z"></path>
+        {% endif %}
+      </svg>
+    </button>
+    {% endfor %}
+  </form>
+</div>

@@ -11,6 +11,7 @@ value or one too short) is refused at startup (`refuse_development_secrets`, TAS
 the owner URL's password included (TASK-021).
 """
 
+import re
 from collections.abc import Iterable
 from typing import Final, Literal
 
@@ -35,6 +36,9 @@ from agentguard.domain.reconcile import (
 _PLACEHOLDER_URL = "postgresql+psycopg://agentguard:not-a-real-password@localhost:5432/agentguard"
 
 MIN_EXECUTOR_TOKEN_LENGTH: Final = 32
+# The form of `secrets.token_urlsafe(32)`: 256 random bits (ADR-004 Amendment 1, DR-10).
+CONSOLE_TOKEN_LENGTH: Final = 43
+_CONSOLE_TOKEN = re.compile(f"[A-Za-z0-9_-]{{{CONSOLE_TOKEN_LENGTH}}}")
 
 
 class Settings(BaseSettings):
@@ -76,6 +80,15 @@ class Settings(BaseSettings):
     # Read only by `python -m agentguard.cli.db bootstrap-logins`.
     gateway_db_password: SecretStr | None = None
     executor_db_password: SecretStr | None = None
+
+    # Reviewer console (ADR-004 §3, TASK-039). The token is the console's service token
+    # towards the gateway: required by the console, optional in the gateway, which mounts
+    # no console route without it. The other three are read by the console only and
+    # validated in `agentguard.console.settings`.
+    console_token: SecretStr | None = None
+    console_origin: str | None = None
+    console_timezone: str = "Europe/Madrid"
+    console_gateway_url: str = "http://app:8000"
 
     # Deployment environment. Only `test` may enable the test pause points.
     env: Literal["dev", "test", "prod"] = "dev"
@@ -127,7 +140,7 @@ def refuse_debug_outside_dev_or_test(settings: Settings) -> None:
 # --- development secrets outside dev/test (TASK-020, external audit M08) -----------------
 
 # The single list of the development values shipped in compose.yaml (its `${VAR:-…}`
-# defaults of POSTGRES_PASSWORD, the two login passwords and the executor token).
+# defaults of POSTGRES_PASSWORD, the two login passwords and the two service tokens).
 # tests/unit/test_development_secrets.py parses compose.yaml and keeps both equal.
 KNOWN_DEVELOPMENT_SECRETS: Final = frozenset(
     {
@@ -135,6 +148,7 @@ KNOWN_DEVELOPMENT_SECRETS: Final = frozenset(
         "dev-only-not-a-secret-gateway-db",
         "dev-only-not-a-secret-executor-db",
         "dev-only-not-a-secret-executor-token-0123456789",
+        "dev-only-not-a-secret-console-token-0123456",
     }
 )
 # Every development value is marked with this prefix (the convention of compose.yaml).
@@ -142,16 +156,19 @@ DEVELOPMENT_SECRET_PREFIX: Final = "dev-only-"  # noqa: S105 - a marker, not a s
 # bootstrap-logins' own minimum for the login passwords (`agentguard.cli.db`).
 MIN_DB_PASSWORD_LENGTH: Final = 16
 
-# What each process checks: the apps their token and their own database URL's password,
+# What each process checks: the gateway and the executor their token and their own database
+# URL's password, the console and the gateway the console token (TASK-039),
 # bootstrap-logins the two login passwords it sets, and everything that connects as the
 # migration owner (alembic, bootstrap-logins, the seed, every operator CLI) the owner
 # URL's password (TASK-021, TASK-020 review leftover).
 SERVICE_SECRETS: Final = ("AGENTGUARD_EXECUTOR_TOKEN", "AGENTGUARD_DATABASE_URL")
 LOGIN_SECRETS: Final = ("AGENTGUARD_GATEWAY_DB_PASSWORD", "AGENTGUARD_EXECUTOR_DB_PASSWORD")
 ADMIN_SECRETS: Final = ("AGENTGUARD_ADMIN_DATABASE_URL",)
+CONSOLE_SECRETS: Final = ("AGENTGUARD_CONSOLE_TOKEN",)
 
 _SECRET_MINIMUMS: Final = {
     "AGENTGUARD_EXECUTOR_TOKEN": MIN_EXECUTOR_TOKEN_LENGTH,
+    "AGENTGUARD_CONSOLE_TOKEN": CONSOLE_TOKEN_LENGTH,
     "AGENTGUARD_DATABASE_URL": MIN_DB_PASSWORD_LENGTH,
     "AGENTGUARD_ADMIN_DATABASE_URL": MIN_DB_PASSWORD_LENGTH,
     "AGENTGUARD_GATEWAY_DB_PASSWORD": MIN_DB_PASSWORD_LENGTH,
@@ -200,6 +217,7 @@ def _secret_value(settings: Settings, name: str) -> str | None:
         return "" if password is None else str(password)
     secret = {
         "AGENTGUARD_EXECUTOR_TOKEN": settings.executor_token,
+        "AGENTGUARD_CONSOLE_TOKEN": settings.console_token,
         "AGENTGUARD_GATEWAY_DB_PASSWORD": settings.gateway_db_password,
         "AGENTGUARD_EXECUTOR_DB_PASSWORD": settings.executor_db_password,
     }[name]
@@ -208,7 +226,8 @@ def _secret_value(settings: Settings, name: str) -> str | None:
 
 def refuse_development_secrets(settings: Settings, names: Iterable[str]) -> None:
     """ConfigurationError (fixed message, never the value) if AGENTGUARD_ENV=prod and one
-    of `names` (SERVICE_SECRETS, LOGIN_SECRETS, ADMIN_SECRETS) holds a development value.
+    of `names` (SERVICE_SECRETS, LOGIN_SECRETS, ADMIN_SECRETS, CONSOLE_SECRETS) holds a
+    development value.
     `dev` and `test` accept anything: their fake values are the point of those
     environments.
 
@@ -232,4 +251,27 @@ def require_executor_token(settings: Settings) -> SecretStr:
             f"AGENTGUARD_EXECUTOR_TOKEN must be set to at least "
             f"{MIN_EXECUTOR_TOKEN_LENGTH} characters"
         )
+    return token
+
+
+CONSOLE_TOKEN_MESSAGE: Final = (
+    "AGENTGUARD_CONSOLE_TOKEN must have the form of secrets.token_urlsafe(32): exactly "
+    f"{CONSOLE_TOKEN_LENGTH} characters of [A-Za-z0-9_-]"
+)
+
+
+def optional_console_token(settings: Settings) -> SecretStr | None:
+    """The console service token, None if it is not set, or ConfigurationError if it is
+    set to anything but the generated form (an empty value included)."""
+    token = settings.console_token
+    if token is not None and _CONSOLE_TOKEN.fullmatch(token.get_secret_value()) is None:
+        raise ConfigurationError(CONSOLE_TOKEN_MESSAGE)
+    return token
+
+
+def require_console_token(settings: Settings) -> SecretStr:
+    """The console service token, or ConfigurationError if absent or malformed."""
+    token = optional_console_token(settings)
+    if token is None:
+        raise ConfigurationError(CONSOLE_TOKEN_MESSAGE)
     return token

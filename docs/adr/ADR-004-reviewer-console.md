@@ -1,12 +1,13 @@
 # ADR-004: v0.2 — the reviewer console, audit sealing and the Policy Lab
 
-Status: **Accepted (with Amendment 1)** · Date: 2026-12-13 · Proposed by: the Tech Lead's
+Status: **Accepted (with Amendments 1 and 2)** · Date: 2026-12-13 · Proposed by: the Tech Lead's
 brief (TASK-037) and the implementer's analysis · Base: `c4d301a` (`v0.1.1`) · Reviewed at
 checkpoint 1 on `51c8fe7`: **APTO CON CORRECCIONES**
 ([result](../audits/2026-12-13_v0.2_design_review_result.md)). Amendment 1 (TASK-038)
 writes the blocking corrections DR-01 to DR-06 into the sections they change; each changed
 paragraph is marked `(Amendment 1, DR-xx)`. DR-07 to DR-14 are acceptance criteria of the
 tasks that implement them (`docs/ROADMAP.md`, "Checkpoint 1 conditions by task").
+Amendment 2 (TASK-039) closes the question of the History filters.
 
 Inputs: the external reviewer's vision
 ([`2026-12-12_v0.2_product_vision.md`](../audits/2026-12-12_v0.2_product_vision.md), an
@@ -15,7 +16,8 @@ input and not a decision), the post-release review
 §3: the UI is a new trust boundary and inherits no approval from the core), the Product
 Owner's decisions of 2026-12-12/13, ADR-001, ADR-002 and ADR-003.
 
-Everything below is **planned**. Names of tables, routes, roles and modules are the
+Everything below is **planned**, except what `docs/STATUS.md` records as done (the console
+skeleton, TASK-039). Names of tables, routes, roles and modules are the
 contract the implementing tasks follow; a deviation is an amendment to this ADR.
 
 ## 1. Context
@@ -1079,6 +1081,17 @@ They do not block coding. They are acceptance criteria per task in `docs/ROADMAP
 corrected and marked: the queue order and the revoked state (DR-08), exit 0 (DR-09), the Policy
 Lab's no-effect test (DR-11) and the actors of the `channel` events (DR-12). The design's
 changes (DR-13) are in [`AMENDMENTS.md`](../design/v0.2/AMENDMENTS.md).
+
+## Amendment 2 (TASK-039)
+
+Decided by the Tech Lead on 2026-12-13, in the TASK-039 brief.
+
+- **History has the outcome (state) filter and the cursor, nothing else.** The prototype's
+  search box and day filter are not in v0.2. A customer name typed into a search would end up
+  in a URL, and so in the browser history, which breaks T36; and the cursor already orders the
+  list by time. §5 and §7 do not change: they never had either.
+- **`GET /` without a session goes to `/{lang}/sign-in`.** The `/{lang}/` of §7 is the target
+  once a session exists (TASK-042).
 
 ## Sources
 Read on 2026-12-13: NIST SP 800-63B-4 (§3.1.1.2 passwords, §3.2.2 rate limiting); RFC 9106

@@ -140,9 +140,9 @@ def _project_sync_stages(text: str) -> list[str]:
 
 def test_every_stage_that_builds_the_project_copies_the_license_files_first() -> None:
     dockerfile = _text("Dockerfile")
-    # Not vacuous: the three stages that build the project, two of them --no-editable.
-    assert _project_sync_stages(dockerfile) == ["runtime", "agent", "test"]
-    assert len(re.findall(r"^RUN uv sync .*--no-editable$", dockerfile, re.MULTILINE)) == 2
+    # Not vacuous: the four stages that build the project, three of them --no-editable.
+    assert _project_sync_stages(dockerfile) == ["runtime", "agent", "console", "test"]
+    assert len(re.findall(r"^RUN uv sync .*--no-editable$", dockerfile, re.MULTILINE)) == 3
     assert _project_syncs_missing_license_files(dockerfile) == []
 
 

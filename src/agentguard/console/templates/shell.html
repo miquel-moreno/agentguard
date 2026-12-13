@@ -1,0 +1,18 @@
+{# The page with the console's header. There is no navigation, tenant or account menu yet:
+   they belong to a session (TASK-042, TASK-043). #}
+{% extends "base.html" %}
+{% block body %}
+<header class="hdr hdr-anonymous">
+  <a class="brand" href="{{ sign_in_path }}">
+    <img class="logo-light" src="{{ static('actarven-wordmark-original.png') }}" width="102" height="26" alt="{{ t.brand }}">
+    <img class="logo-dark" src="{{ static('actarven-wordmark-original-on-dark.png') }}" width="102" height="26" alt="{{ t.brand }}">
+  </a>
+  <div class="util">
+    <span class="pill">{{ t.demo_pill }}</span>
+    {% include "_preferences.html" %}
+  </div>
+</header>
+<main id="content" class="main" tabindex="-1">
+  {% block main %}{% endblock %}
+</main>
+{% endblock %}

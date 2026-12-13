@@ -240,7 +240,7 @@ def test_integration_never_exports_the_database_server_logs() -> None:
     assert command[0] == "--no-color"
     services = command[1:]
     assert services and "db" not in services
-    assert set(services) <= {"migrate", "executor", "app", "tests"}
+    assert set(services) <= {"migrate", "executor", "app", "console", "tests"}
     assert "services.log" in _runs("integration")
 
 

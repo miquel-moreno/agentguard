@@ -30,7 +30,6 @@ request's correlation id) is put in the executor's logs by CorrelationIdMiddlewa
 nowhere else: T4 decides from the grant alone and audits with the request's stored id.
 """
 
-import hmac
 import re
 import uuid
 from collections.abc import AsyncIterator
@@ -43,6 +42,7 @@ from sqlalchemy import Engine
 
 from agentguard.api.correlation import GuardedFastAPI
 from agentguard.api.problems import ProblemError, install_problem_handlers, problem_response
+from agentguard.auth.service_token import token_matches
 from agentguard.config import (
     SERVICE_SECRETS,
     Settings,
@@ -100,18 +100,6 @@ async def _handle_invariant_violation(_request: Request, exc: Exception) -> Resp
     # Only the type is logged: the message may name ids.
     logger.error("execution invariant violated: %s", type(exc).__name__)
     return problem_response(execution_not_confirmed())
-
-
-def token_matches(header_values: list[str], expected: bytes) -> bool:
-    """True iff there is exactly one `Bearer <token>` header and the token equals
-    `expected`. Always runs one constant-time comparison."""
-    provided = b""
-    if len(header_values) == 1:
-        scheme, separator, token = header_values[0].partition(" ")
-        if separator and scheme.lower() == "bearer":
-            provided = token.encode("utf-8", errors="replace")
-    # An empty provided token never matches: `expected` has at least 32 characters.
-    return hmac.compare_digest(provided, expected) and bool(provided)
 
 
 def require_service_token(request: Request) -> None:
