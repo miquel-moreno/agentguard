@@ -1,0 +1,270 @@
+[
+ {
+  "es": "Pedido 4",
+  "en": "Order 4"
+ },
+ {
+  "es": "120,00 €",
+  "en": "€120.00"
+ },
+ {
+  "es": "Ejecutada",
+  "en": "Executed"
+ },
+ {
+  "es": "Alicia Torres",
+  "en": "Alicia Torres"
+ },
+ {
+  "es": "Confirmado por el sistema",
+  "en": "Confirmed by the system"
+ },
+ {
+  "es": "Pedido 7",
+  "en": "Order 7"
+ },
+ {
+  "es": "32,00 €",
+  "en": "€32.00"
+ },
+ {
+  "es": "Política · automático",
+  "en": "Policy · automatic"
+ },
+ {
+  "es": "Pedido 3",
+  "en": "Order 3"
+ },
+ {
+  "es": "12.450,00 €",
+  "en": "€12,450.00"
+ },
+ {
+  "es": "Denegada",
+  "en": "Denied"
+ },
+ {
+  "es": "Política",
+  "en": "Policy"
+ },
+ {
+  "es": "Más de 200,00 € · sin efecto",
+  "en": "Over €200.00 · no effect"
+ },
+ {
+  "es": "Pedido 5",
+  "en": "Order 5"
+ },
+ {
+  "es": "90,00 €",
+  "en": "€90.00"
+ },
+ {
+  "es": "Rechazada",
+  "en": "Rejected"
+ },
+ {
+  "es": "Marc Soler",
+  "en": "Marc Soler"
+ },
+ {
+  "es": "Sin efecto",
+  "en": "No effect"
+ },
+ {
+  "es": "Pedido 6",
+  "en": "Order 6"
+ },
+ {
+  "es": "150,00 €",
+  "en": "€150.00"
+ },
+ {
+  "es": "Detenida",
+  "en": "Stopped"
+ },
+ {
+  "es": "Al ejecutar, la regla dio un resultado más estricto · sin efecto",
+  "en": "At execution the rule gave a stricter outcome · no effect"
+ },
+ {
+  "es": "Pedido 9",
+  "en": "Order 9"
+ },
+ {
+  "es": "70,00 €",
+  "en": "€70.00"
+ },
+ {
+  "es": "Sin confirmar",
+  "en": "Unconfirmed"
+ },
+ {
+  "es": "Resultado desconocido · pendiente de conciliar",
+  "en": "Outcome unknown · awaiting reconciliation"
+ },
+ {
+  "es": "Pedido 2",
+  "en": "Order 2"
+ },
+ {
+  "es": "65,00 €",
+  "en": "€65.00"
+ },
+ {
+  "es": "Caducada",
+  "en": "Expired"
+ },
+ {
+  "es": "—",
+  "en": "—"
+ },
+ {
+  "es": "Nadie decidió a tiempo · sin efecto",
+  "en": "Nobody decided in time · no effect"
+ },
+ {
+  "es": "Pedido 8",
+  "en": "Order 8"
+ },
+ {
+  "es": "80,00 €",
+  "en": "€80.00"
+ },
+ {
+  "es": "Revocada",
+  "en": "Revoked"
+ },
+ {
+  "es": "Operador",
+  "en": "Operator"
+ },
+ {
+  "es": "Versión de política revocada · sin efecto",
+  "en": "Policy version revoked · no effect"
+ },
+ {
+  "es": "Bandeja",
+  "en": "Inbox"
+ },
+ {
+  "es": "Historial",
+  "en": "History"
+ },
+ {
+  "es": "Políticas",
+  "en": "Policies"
+ },
+ {
+  "es": "Auditoría",
+  "en": "Audit"
+ },
+ {
+  "es": "Actarven · ir a la bandeja",
+  "en": "Actarven · go to inbox"
+ },
+ {
+  "es": "Principal",
+  "en": "Main"
+ },
+ {
+  "es": "DEMO · DATOS SINTÉTICOS",
+  "en": "DEMO · SYNTHETIC DATA"
+ },
+ {
+  "es": "Idioma",
+  "en": "Language"
+ },
+ {
+  "es": "Tema",
+  "en": "Theme"
+ },
+ {
+  "es": "Tema del sistema",
+  "en": "System theme"
+ },
+ {
+  "es": "Sistema",
+  "en": "System"
+ },
+ {
+  "es": "Tema claro",
+  "en": "Light theme"
+ },
+ {
+  "es": "Claro",
+  "en": "Light"
+ },
+ {
+  "es": "Tema oscuro",
+  "en": "Dark theme"
+ },
+ {
+  "es": "Oscuro",
+  "en": "Dark"
+ },
+ {
+  "es": "Cuenta y preferencias de Alicia Torres",
+  "en": "Account and preferences for Alicia Torres"
+ },
+ {
+  "es": "Menú",
+  "en": "Menu"
+ },
+ {
+  "es": "Revisora · acme",
+  "en": "Reviewer · acme"
+ },
+ {
+  "es": "Cerrar sesión",
+  "en": "Sign out"
+ },
+ {
+  "es": "Lo que pidió el agente y qué pasó de verdad. «Ejecutada» solo aparece cuando el sistema lo ha confirmado.",
+  "en": "What the agent asked for and what actually happened. “Executed” appears only once the system has confirmed it."
+ },
+ {
+  "es": "Hoy",
+  "en": "Today"
+ },
+ {
+  "es": "Todos los resultados",
+  "en": "All outcomes"
+ },
+ {
+  "es": "Buscar",
+  "en": "Search"
+ },
+ {
+  "es": "Buscar pedido o cliente",
+  "en": "Search order or customer"
+ },
+ {
+  "es": "Hora",
+  "en": "Time"
+ },
+ {
+  "es": "Cliente y pedido",
+  "en": "Customer and order"
+ },
+ {
+  "es": "Importe",
+  "en": "Amount"
+ },
+ {
+  "es": "Resultado",
+  "en": "Outcome"
+ },
+ {
+  "es": "Decidió",
+  "en": "Decided by"
+ },
+ {
+  "es": "Detalle",
+  "en": "Detail"
+ },
+ {
+  "es": "Hora de Madrid. Datos sintéticos de la demo.",
+  "en": "Madrid time. Synthetic demo data."
+ }
+]

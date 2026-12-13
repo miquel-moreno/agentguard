@@ -224,8 +224,8 @@ The full statement (G1–G8: wording, scope, evidence; deferred hardening with r
 - SHA-256 (request fingerprint, policy hash) binds data and detects a change between stored copies; it does not authenticate who wrote them.
 
 ## Planned in v0.2
-Nothing here exists yet. The design is [ADR-004](adr/ADR-004-reviewer-console.md) (status
-Proposed, TASK-037); the plan and gates are in [`ROADMAP.md`](ROADMAP.md), "Phase 5 — v0.2".
+Nothing here exists yet. The design is [ADR-004](adr/ADR-004-reviewer-console.md) (accepted
+with Amendment 1, TASK-037 and TASK-038); the plan and gates are in [`ROADMAP.md`](ROADMAP.md), "Phase 5 — v0.2".
 - **Reviewer console**: a separate process `console` for people, with its own accounts,
   sessions, database role and networks. It decides nothing: approve and reject go through
   the gateway's existing T2 and dispatch, and the gateway derives the reviewer from the
@@ -234,6 +234,9 @@ Proposed, TASK-037); the plan and gates are in [`ROADMAP.md`](ROADMAP.md), "Phas
   core transactions, and an offline verifier checks them against signed checkpoints.
 - **Policy Lab**: a read-only comparison of a draft policy with the published one, on
   synthetic cases.
+- **Local profile and verification record** (Amendment 1): the console starts only on a
+  loopback `http://` origin, and its Audit page shows the operator's record of the last offline
+  verification (`audit_verifications`), not a check of its own.
 
 T1–T4, R, the reconciler, revocation and their lock order do not change.
 

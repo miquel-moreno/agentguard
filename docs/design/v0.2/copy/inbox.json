@@ -1,0 +1,254 @@
+[
+ {
+  "es": "Bandeja",
+  "en": "Inbox"
+ },
+ {
+  "es": "Historial",
+  "en": "History"
+ },
+ {
+  "es": "Políticas",
+  "en": "Policies"
+ },
+ {
+  "es": "Auditoría",
+  "en": "Audit"
+ },
+ {
+  "es": "Actarven · ir a la bandeja",
+  "en": "Actarven · go to inbox"
+ },
+ {
+  "es": "Principal",
+  "en": "Main"
+ },
+ {
+  "es": "DEMO · DATOS SINTÉTICOS",
+  "en": "DEMO · SYNTHETIC DATA"
+ },
+ {
+  "es": "Idioma",
+  "en": "Language"
+ },
+ {
+  "es": "Tema",
+  "en": "Theme"
+ },
+ {
+  "es": "Tema del sistema",
+  "en": "System theme"
+ },
+ {
+  "es": "Sistema",
+  "en": "System"
+ },
+ {
+  "es": "Tema claro",
+  "en": "Light theme"
+ },
+ {
+  "es": "Claro",
+  "en": "Light"
+ },
+ {
+  "es": "Tema oscuro",
+  "en": "Dark theme"
+ },
+ {
+  "es": "Oscuro",
+  "en": "Dark"
+ },
+ {
+  "es": "Cuenta y preferencias de Alicia Torres",
+  "en": "Account and preferences for Alicia Torres"
+ },
+ {
+  "es": "Menú",
+  "en": "Menu"
+ },
+ {
+  "es": "Revisora · acme",
+  "en": "Reviewer · acme"
+ },
+ {
+  "es": "Cerrar sesión",
+  "en": "Sign out"
+ },
+ {
+  "es": "Pendientes",
+  "en": "Pending"
+ },
+ {
+  "es": "Por caducidad",
+  "en": "By expiry"
+ },
+ {
+  "es": "Hasta 50,00 € por pedido, la política decide sola. Aquí solo llega lo que necesita a una persona.",
+  "en": "Up to €50.00 per order, the policy decides on its own. Only what needs a person comes here."
+ },
+ {
+  "es": "Estado de la petición",
+  "en": "Request status"
+ },
+ {
+  "es": "Comprobado por Actarven",
+  "en": "Checked by Actarven"
+ },
+ {
+  "es": "Cliente",
+  "en": "Customer"
+ },
+ {
+  "es": "Asignado a este agente",
+  "en": "Assigned to this agent"
+ },
+ {
+  "es": "Pedido",
+  "en": "Order"
+ },
+ {
+  "es": "Regla aplicada",
+  "en": "Rule applied"
+ },
+ {
+  "es": "De 50 a 200 € decide una persona",
+  "en": "From €50 to €200 a person decides"
+ },
+ {
+  "es": "Política acme · versión 3",
+  "en": "acme policy · version 3"
+ },
+ {
+  "es": "de 200,00 €",
+  "en": "of €200.00"
+ },
+ {
+  "es": "50 € · automático",
+  "en": "€50 · automatic"
+ },
+ {
+  "es": "Ya devuelto",
+  "en": "Already refunded"
+ },
+ {
+  "es": "Reservado por otras peticiones",
+  "en": "Reserved by other requests"
+ },
+ {
+  "es": "Esta petición",
+  "en": "This request"
+ },
+ {
+  "es": "Lo que dice el agente · sin verificar",
+  "en": "What the agent says · unverified"
+ },
+ {
+  "es": "Texto escrito por la IA. Actarven no lo comprueba ni lo usa para decidir.",
+  "en": "Written by the AI. Actarven does not check it or use it to decide."
+ },
+ {
+  "es": "Qué pasa si apruebas",
+  "en": "What happens if you approve"
+ },
+ {
+  "es": "Autorizas solo esto",
+  "en": "You authorise only this"
+ },
+ {
+  "es": "Este reembolso, con este importe y para este pedido.",
+  "en": "This refund, for this amount, on this order."
+ },
+ {
+  "es": "Actarven vuelve a comprobar",
+  "en": "Actarven checks again"
+ },
+ {
+  "es": "Plazo, política, acumulado y saldo, justo antes de ejecutar.",
+  "en": "Deadline, policy, cumulative and balance, right before executing."
+ },
+ {
+  "es": "Como mucho, una vez",
+  "en": "At most once"
+ },
+ {
+  "es": "Si algo ha cambiado, se detiene sin mover dinero y verás por qué.",
+  "en": "If anything changed, it stops without moving money and shows why."
+ },
+ {
+  "es": "Rechazar…",
+  "en": "Reject…"
+ },
+ {
+  "es": "Volver",
+  "en": "Go back"
+ },
+ {
+  "es": "Sin atajos de teclado: cada decisión pide confirmación.",
+  "en": "No keyboard shortcuts: every decision asks for confirmation."
+ },
+ {
+  "es": "Registro de auditoría de esta petición",
+  "en": "Audit log for this request"
+ },
+ {
+  "es": "Integridad del registro",
+  "en": "Log integrity"
+ },
+ {
+  "es": "Detalles técnicos",
+  "en": "Technical details"
+ },
+ {
+  "es": "Petición",
+  "en": "Request"
+ },
+ {
+  "es": "Herramienta",
+  "en": "Tool"
+ },
+ {
+  "es": "Agente",
+  "en": "Agent"
+ },
+ {
+  "es": "Versión de política",
+  "en": "Policy version"
+ },
+ {
+  "es": "Huella de argumentos",
+  "en": "Argument fingerprint"
+ },
+ {
+  "es": "Plazo de aprobación",
+  "en": "Approval deadline"
+ },
+ {
+  "es": "15 min desde la solicitud",
+  "en": "15 min from the request"
+ },
+ {
+  "es": "Necesita tu decisión",
+  "en": "Needs your decision"
+ },
+ {
+  "es": "Aprobada · ejecutando",
+  "en": "Approved · executing"
+ },
+ {
+  "es": "Ejecutada",
+  "en": "Executed"
+ },
+ {
+  "es": "Rechazada",
+  "en": "Rejected"
+ },
+ {
+  "es": "Tu decisión",
+  "en": "Your decision"
+ },
+ {
+  "es": "Decisión registrada",
+  "en": "Decision recorded"
+ }
+]

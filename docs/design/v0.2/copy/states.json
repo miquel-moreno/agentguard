@@ -1,0 +1,186 @@
+[
+ {
+  "es": "Bandeja",
+  "en": "Inbox"
+ },
+ {
+  "es": "Historial",
+  "en": "History"
+ },
+ {
+  "es": "Políticas",
+  "en": "Policies"
+ },
+ {
+  "es": "Auditoría",
+  "en": "Audit"
+ },
+ {
+  "es": "Actarven · ir a la bandeja",
+  "en": "Actarven · go to inbox"
+ },
+ {
+  "es": "Principal",
+  "en": "Main"
+ },
+ {
+  "es": "DEMO · DATOS SINTÉTICOS",
+  "en": "DEMO · SYNTHETIC DATA"
+ },
+ {
+  "es": "Idioma",
+  "en": "Language"
+ },
+ {
+  "es": "Tema",
+  "en": "Theme"
+ },
+ {
+  "es": "Tema del sistema",
+  "en": "System theme"
+ },
+ {
+  "es": "Sistema",
+  "en": "System"
+ },
+ {
+  "es": "Tema claro",
+  "en": "Light theme"
+ },
+ {
+  "es": "Claro",
+  "en": "Light"
+ },
+ {
+  "es": "Tema oscuro",
+  "en": "Dark theme"
+ },
+ {
+  "es": "Oscuro",
+  "en": "Dark"
+ },
+ {
+  "es": "Cuenta y preferencias de Alicia Torres",
+  "en": "Account and preferences for Alicia Torres"
+ },
+ {
+  "es": "Menú",
+  "en": "Menu"
+ },
+ {
+  "es": "Revisora · acme",
+  "en": "Reviewer · acme"
+ },
+ {
+  "es": "Cerrar sesión",
+  "en": "Sign out"
+ },
+ {
+  "es": "Estados",
+  "en": "States"
+ },
+ {
+  "es": "Cada estado dice solo lo que el sistema sabe. Aprobar no es autorizar, autorizar no es ejecutar, y nada se da por ejecutado sin confirmación.",
+  "en": "Each state says only what the system knows. Approving is not authorising, authorising is not executing, and nothing counts as executed until confirmed."
+ },
+ {
+  "es": "…",
+  "en": "…"
+ },
+ {
+  "es": "Cargando",
+  "en": "Loading"
+ },
+ {
+  "es": "Consultando la bandeja. No se muestran importes antiguos mientras tanto.",
+  "en": "Fetching the inbox. Old amounts are not shown meanwhile."
+ },
+ {
+  "es": "0 pendientes",
+  "en": "0 pending"
+ },
+ {
+  "es": "Bandeja vacía",
+  "en": "Empty inbox"
+ },
+ {
+  "es": "No hay nada esperando tu decisión. Lo que la política decide sola está en el historial.",
+  "en": "Nothing is waiting for your decision. What the policy decides on its own is in History."
+ },
+ {
+  "es": "Caducada",
+  "en": "Expired"
+ },
+ {
+  "es": "Nadie decidió en los 15 minutos del plazo. Ya no se puede aprobar y no se ha movido dinero.",
+  "en": "Nobody decided within the 15-minute window. It can no longer be approved and no money moved."
+ },
+ {
+  "es": "Ya decidida",
+  "en": "Already decided"
+ },
+ {
+  "es": "Decidida por otra persona",
+  "en": "Decided by someone else"
+ },
+ {
+  "es": "Marc Soler la aprobó a las 13:29 mientras la mirabas. Tu decisión no se ha aplicado.",
+  "en": "Marc Soler approved it at 13:29 while you were viewing it. Your decision was not applied."
+ },
+ {
+  "es": "Detenida",
+  "en": "Stopped"
+ },
+ {
+  "es": "Detenida al ejecutar",
+  "en": "Stopped at execution"
+ },
+ {
+  "es": "La aprobaste, pero en la comprobación final la misma versión de la política dio un resultado más estricto para el acumulado del pedido. No se ha movido dinero.",
+  "en": "You approved it, but at the final check the same policy version gave a stricter outcome for the order cumulative. No money moved."
+ },
+ {
+  "es": "Revocada",
+  "en": "Revoked"
+ },
+ {
+  "es": "Un operador revocó la versión de la política con la que se decidió antes de que se ejecutara. No se ha movido dinero.",
+  "en": "An operator revoked the policy version it was decided under before it executed. No money moved."
+ },
+ {
+  "es": "Sin confirmar",
+  "en": "Unconfirmed"
+ },
+ {
+  "es": "Resultado sin confirmar",
+  "en": "Outcome unconfirmed"
+ },
+ {
+  "es": "Se intentó ejecutar, pero no llegó confirmación. No es un éxito ni un fallo: no se reintenta y no hay que crear otra petición. Un operador lo concilia.",
+  "en": "Execution was attempted but no confirmation arrived. It is neither success nor failure: it is not retried and no new request should be created. An operator reconciles it."
+ },
+ {
+  "es": "Sesión",
+  "en": "Session"
+ },
+ {
+  "es": "Sesión caducada",
+  "en": "Session expired"
+ },
+ {
+  "es": "Tu sesión ha caducado. Si estabas decidiendo una petición, comprueba su estado en el historial antes de repetir la decisión.",
+  "en": "Your session expired. If you were deciding a request, check its status in History before deciding again."
+ },
+ {
+  "es": "Atención",
+  "en": "Attention"
+ },
+ {
+  "es": "Error de integridad",
+  "en": "Integrity error"
+ },
+ {
+  "es": "El servidor no ha podido comprobar la cadena de auditoría a partir del punto #41. Avisa a tu operador.",
+  "en": "The server could not check the audit chain from checkpoint #41 onwards. Tell your operator."
+ }
+]

@@ -1,0 +1,86 @@
+[
+ {
+  "es": "Idioma",
+  "en": "Language"
+ },
+ {
+  "es": "Tema",
+  "en": "Theme"
+ },
+ {
+  "es": "Tema del sistema",
+  "en": "System theme"
+ },
+ {
+  "es": "Sistema",
+  "en": "System"
+ },
+ {
+  "es": "Tema claro",
+  "en": "Light theme"
+ },
+ {
+  "es": "Claro",
+  "en": "Light"
+ },
+ {
+  "es": "Tema oscuro",
+  "en": "Dark theme"
+ },
+ {
+  "es": "Oscuro",
+  "en": "Dark"
+ },
+ {
+  "es": "Consola de revisión",
+  "en": "Review console"
+ },
+ {
+  "es": "Entra con la cuenta que te dio tu operador.",
+  "en": "Use the account your operator gave you."
+ },
+ {
+  "es": "Usuario",
+  "en": "Username"
+ },
+ {
+  "es": "Escribe tu usuario.",
+  "en": "Enter your username."
+ },
+ {
+  "es": "Contraseña",
+  "en": "Password"
+ },
+ {
+  "es": "Escribe tu contraseña.",
+  "en": "Enter your password."
+ },
+ {
+  "es": "DEMO · DATOS SINTÉTICOS",
+  "en": "DEMO · SYNTHETIC DATA"
+ },
+ {
+  "es": "Solo para revisores. Las cuentas las crea un operador.",
+  "en": "Reviewers only. Accounts are created by an operator."
+ },
+ {
+  "es": "No se ha podido iniciar sesión. Revisa el usuario y la contraseña.",
+  "en": "Could not sign you in. Check your username and password."
+ },
+ {
+  "es": "Demasiados intentos fallidos. Espera unos minutos y vuelve a intentarlo.",
+  "en": "Too many failed attempts. Wait a few minutes and try again."
+ },
+ {
+  "es": "Tu sesión ha caducado. Si estabas decidiendo una petición, comprueba su estado en el historial antes de repetir la decisión.",
+  "en": "Your session expired. If you were deciding a request, check its status in History before deciding again."
+ },
+ {
+  "es": "Entrar",
+  "en": "Sign in"
+ },
+ {
+  "es": "Entrando…",
+  "en": "Signing in…"
+ }
+]

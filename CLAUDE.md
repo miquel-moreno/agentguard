@@ -143,10 +143,12 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   Public name Actarven at the v0.2 publication (brand only). The evidence clarification
   `docs/evidence/2026-12-12_P4-B3_clarification.md`. v0.1.1 = `c4d301a` (TASK-036).
 
-## v0.2 rules (TASK-037; `docs/adr/ADR-004-reviewer-console.md`, Proposed)
-Design only so far: **no v0.2 code before the external design review is recorded in
-`docs/ROADMAP.md`** ("Phase 5 — v0.2": gates V2-*, checkpoints, TASK-038 to TASK-051). A
-deviation from the ADR is an amendment to it, never a silent change. The implementer then keeps:
+## v0.2 rules (TASK-037, TASK-038; `docs/adr/ADR-004-reviewer-console.md`, Accepted with Amendment 1)
+Checkpoint 1 held 2026-12-13 on `51c8fe7` (APTO CON CORRECCIONES); code starts with TASK-039,
+once the TASK-038 commit exists. Plan TASK-039 to TASK-052, checkpoint 2 after TASK-044 and 3
+after TASK-051 (`docs/ROADMAP.md`, "Phase 5 — v0.2"; the review result cites the old numbers: add
+one). Each task meets its rows of "Checkpoint 1 conditions by task" there. A deviation from the
+ADR is an amendment to it, never a silent change. The implementer keeps:
 - **The console decides nothing.** Approve/reject only through the gateway's existing T2 and
   dispatch; the gateway derives reviewer and tenant from the live session, and no request has an
   identity field. The console has no grant on core tables, no executor token, and never imports
@@ -155,7 +157,27 @@ deviation from the ADR is an amendment to it, never a silent change. The impleme
   `channel` audit key on console decisions). The sealer stays outside those transactions, and
   finds events by anti-join, never by `id > last`.
 - **No inline script or style**, no CDN, no third-party request; every task works without
-  JavaScript. No `GET` changes anything; every `POST` checks the exact `Origin` and the form token.
+  JavaScript. No `GET` makes a decision or changes a request, approval, account or policy (a
+  user-initiated one may slide the idle expiry); every `POST` checks the exact `Origin` and, with
+  a session, the form token.
+- **Local only** (DR-01): the origin is `http://127.0.0.1:<port>` or `http://localhost:<port>`;
+  anything else, HTTPS included, refuses to start (exit 2); published on `127.0.0.1` only. Every
+  listener on that host name, on any port, is trusted: never claim isolation from it.
+- **Cookie** `ag_console`: host-only, `Path=/`, `HttpOnly`, `SameSite=Strict`, no `Secure`, cleared
+  with the same attributes; **duplicate cookie = no session**; exact `Host`; forwarded headers
+  never trusted. Theme: `POST` + cookie `ag_theme`; no `localStorage`.
+- **Credential generation** (DR-02): reset, disable and password change bump
+  `accounts.credential_generation` and revoke every session in one transaction under the account
+  row lock; a session is valid only for its own generation. Verify passwords outside locks, then
+  re-check under the lock. Lock order account → sessions; **no account or session lock across T2
+  or the dispatch**.
+- **Confirmation token** (DR-03): HMAC bound to session, account, approval, request, fingerprint and
+  verb, 10 minutes; the gateway body is exactly `{request_id, args_fingerprint}`, checked before T2
+  (409 `REVIEW_MISMATCH`).
+- **Audit page** (DR-04): the gateway's summary has counts and the operator's verification record
+  only, never payloads; never "intact" or green because of a seal or a record.
+- **Visual contract**: `docs/design/v0.2/DESIGN_REFERENCE.md` as amended by `AMENDMENTS.md` there;
+  never edit the owner copies in that folder.
 - **Every string is untrusted and escaped**: autoescape on, no `safe`, no `Markup`, no HTML in
   translations.
 - **Both languages (es, en) in every UI test**; same keys in both catalogues; every reason code

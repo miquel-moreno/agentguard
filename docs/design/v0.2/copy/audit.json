@@ -1,0 +1,170 @@
+[
+ {
+  "es": "1.252 – 1.284",
+  "en": "1,252 – 1,284"
+ },
+ {
+  "es": "Firma válida",
+  "en": "Valid signature"
+ },
+ {
+  "es": "Comprobado por el servidor",
+  "en": "Checked by the server"
+ },
+ {
+  "es": "1.219 – 1.251",
+  "en": "1,219 – 1,251"
+ },
+ {
+  "es": "1.181 – 1.218",
+  "en": "1,181 – 1,218"
+ },
+ {
+  "es": "1.150 – 1.180",
+  "en": "1,150 – 1,180"
+ },
+ {
+  "es": "Bandeja",
+  "en": "Inbox"
+ },
+ {
+  "es": "Historial",
+  "en": "History"
+ },
+ {
+  "es": "Políticas",
+  "en": "Policies"
+ },
+ {
+  "es": "Auditoría",
+  "en": "Audit"
+ },
+ {
+  "es": "Actarven · ir a la bandeja",
+  "en": "Actarven · go to inbox"
+ },
+ {
+  "es": "Principal",
+  "en": "Main"
+ },
+ {
+  "es": "DEMO · DATOS SINTÉTICOS",
+  "en": "DEMO · SYNTHETIC DATA"
+ },
+ {
+  "es": "Idioma",
+  "en": "Language"
+ },
+ {
+  "es": "Tema",
+  "en": "Theme"
+ },
+ {
+  "es": "Tema del sistema",
+  "en": "System theme"
+ },
+ {
+  "es": "Sistema",
+  "en": "System"
+ },
+ {
+  "es": "Tema claro",
+  "en": "Light theme"
+ },
+ {
+  "es": "Claro",
+  "en": "Light"
+ },
+ {
+  "es": "Tema oscuro",
+  "en": "Dark theme"
+ },
+ {
+  "es": "Oscuro",
+  "en": "Dark"
+ },
+ {
+  "es": "Cuenta y preferencias de Alicia Torres",
+  "en": "Account and preferences for Alicia Torres"
+ },
+ {
+  "es": "Menú",
+  "en": "Menu"
+ },
+ {
+  "es": "Revisora · acme",
+  "en": "Reviewer · acme"
+ },
+ {
+  "es": "Cerrar sesión",
+  "en": "Sign out"
+ },
+ {
+  "es": "Integridad de la auditoría",
+  "en": "Audit integrity"
+ },
+ {
+  "es": "Cada evento queda encadenado al anterior y, cada cierto tiempo, se firma un punto de control. Aquí solo aparece lo que el servidor ha comprobado.",
+  "en": "Each event is chained to the previous one and, every so often, a checkpoint is signed. Only what the server has checked appears here."
+ },
+ {
+  "es": "Hasta el punto #41",
+  "en": "Up to checkpoint #41"
+ },
+ {
+  "es": "Cadena íntegra",
+  "en": "Chain intact"
+ },
+ {
+  "es": "1.284 eventos · comprobado por el servidor a las 13:31:10",
+  "en": "1,284 events · checked by the server at 13:31:10"
+ },
+ {
+  "es": "Aún sin sellar",
+  "en": "Not sealed yet"
+ },
+ {
+  "es": "7 eventos",
+  "en": "7 events"
+ },
+ {
+  "es": "Encadenados desde las 13:30:00, todavía sin firma. Entrarán en el próximo punto de control.",
+  "en": "Chained since 13:30:00, not signed yet. They go into the next checkpoint."
+ },
+ {
+  "es": "Comprobación independiente",
+  "en": "Independent check"
+ },
+ {
+  "es": "Con una exportación del registro, el verificador sin conexión y la clave pública de acme, cualquiera puede comprobarlo sin fiarse de esta pantalla.",
+  "en": "With an export of the log, the offline verifier and acme’s public key, anyone can check it without trusting this screen."
+ },
+ {
+  "es": "Puntos de control firmados",
+  "en": "Signed checkpoints"
+ },
+ {
+  "es": "Punto",
+  "en": "Checkpoint"
+ },
+ {
+  "es": "Sellado",
+  "en": "Sealed"
+ },
+ {
+  "es": "Eventos",
+  "en": "Events"
+ },
+ {
+  "es": "Firma Ed25519",
+  "en": "Ed25519 signature"
+ },
+ {
+  "es": "Comprobación",
+  "en": "Check"
+ },
+ {
+  "es": "Si el servidor no puede comprobar la cadena, esta página lo dice en rojo y no muestra «Cadena íntegra».",
+  "en": "If the server cannot check the chain, this page says so in red and does not show “Chain intact”."
+ }
+]

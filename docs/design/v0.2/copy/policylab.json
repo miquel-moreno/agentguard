@@ -1,0 +1,190 @@
+[
+ {
+  "es": "Igual",
+  "en": "Same"
+ },
+ {
+  "es": "Reembolso de 40,00 € · pedido sin devoluciones",
+  "en": "€40.00 refund · order with no refunds"
+ },
+ {
+  "es": "Permitir",
+  "en": "Allow"
+ },
+ {
+  "es": "Reembolso de 60,00 € · pedido sin devoluciones",
+  "en": "€60.00 refund · order with no refunds"
+ },
+ {
+  "es": "Una persona",
+  "en": "A person"
+ },
+ {
+  "es": "Reembolso de 30,00 € · ya devueltos 30,00 €",
+  "en": "€30.00 refund · €30.00 already refunded"
+ },
+ {
+  "es": "Más estricta",
+  "en": "Stricter"
+ },
+ {
+  "es": "Reembolso de 180,00 € · pedido sin devoluciones",
+  "en": "€180.00 refund · order with no refunds"
+ },
+ {
+  "es": "Denegar",
+  "en": "Deny"
+ },
+ {
+  "es": "Reembolso de 120,00 € · cliente de otro agente",
+  "en": "€120.00 refund · another agent’s customer"
+ },
+ {
+  "es": "Reembolso de 250,00 € · pedido sin devoluciones",
+  "en": "€250.00 refund · order with no refunds"
+ },
+ {
+  "es": "Bandeja",
+  "en": "Inbox"
+ },
+ {
+  "es": "Historial",
+  "en": "History"
+ },
+ {
+  "es": "Políticas",
+  "en": "Policies"
+ },
+ {
+  "es": "Auditoría",
+  "en": "Audit"
+ },
+ {
+  "es": "Actarven · ir a la bandeja",
+  "en": "Actarven · go to inbox"
+ },
+ {
+  "es": "Principal",
+  "en": "Main"
+ },
+ {
+  "es": "DEMO · DATOS SINTÉTICOS",
+  "en": "DEMO · SYNTHETIC DATA"
+ },
+ {
+  "es": "Idioma",
+  "en": "Language"
+ },
+ {
+  "es": "Tema",
+  "en": "Theme"
+ },
+ {
+  "es": "Tema del sistema",
+  "en": "System theme"
+ },
+ {
+  "es": "Sistema",
+  "en": "System"
+ },
+ {
+  "es": "Tema claro",
+  "en": "Light theme"
+ },
+ {
+  "es": "Claro",
+  "en": "Light"
+ },
+ {
+  "es": "Tema oscuro",
+  "en": "Dark theme"
+ },
+ {
+  "es": "Oscuro",
+  "en": "Dark"
+ },
+ {
+  "es": "Cuenta y preferencias de Alicia Torres",
+  "en": "Account and preferences for Alicia Torres"
+ },
+ {
+  "es": "Menú",
+  "en": "Menu"
+ },
+ {
+  "es": "Revisora · acme",
+  "en": "Reviewer · acme"
+ },
+ {
+  "es": "Cerrar sesión",
+  "en": "Sign out"
+ },
+ {
+  "es": "Laboratorio de políticas",
+  "en": "Policy lab"
+ },
+ {
+  "es": "Compara un borrador con la política publicada usando casos inventados. Aquí no se publica nada ni se toca ningún pedido real.",
+  "en": "Compare a draft with the published policy on made-up cases. Nothing is published here and no real order is touched."
+ },
+ {
+  "es": "Publicada",
+  "en": "Published"
+ },
+ {
+  "es": "Hasta 50,00 € por pedido: automático",
+  "en": "Up to €50.00 per order: automatic"
+ },
+ {
+  "es": "De 50,00 a 200,00 €: decide una persona",
+  "en": "From €50.00 to €200.00: a person decides"
+ },
+ {
+  "es": "Más de 200,00 €: se deniega",
+  "en": "Over €200.00: denied"
+ },
+ {
+  "es": "Borrador",
+  "en": "Draft"
+ },
+ {
+  "es": "De 50,00 a 150,00 €: decide una persona",
+  "en": "From €50.00 to €150.00: a person decides"
+ },
+ {
+  "es": "Más de 150,00 €: se deniega",
+  "en": "Over €150.00: denied"
+ },
+ {
+  "es": "6 casos · 1 cambia",
+  "en": "6 cases · 1 changes"
+ },
+ {
+  "es": "Importes acumulados por pedido, como en la política real.",
+  "en": "Cumulative amounts per order, as in the real policy."
+ },
+ {
+  "es": "Caso inventado",
+  "en": "Made-up case"
+ },
+ {
+  "es": "Publicada · v3",
+  "en": "Published · v3"
+ },
+ {
+  "es": "Borrador · v4",
+  "en": "Draft · v4"
+ },
+ {
+  "es": "Diferencia",
+  "en": "Difference"
+ },
+ {
+  "es": "Si algún día se publica la v4",
+  "en": "If v4 is ever published"
+ },
+ {
+  "es": "La consola no publica políticas. Solo puede haber una versión publicada: para publicar la v4, un operador revoca antes la v3, y las peticiones aún abiertas que se decidieron con la v3 se cancelan sin efecto. Las ya ejecutadas no cambian.",
+  "en": "The console does not publish policies. Only one version can be published: to publish v4, an operator first revokes v3, and requests still open that were decided under v3 are cancelled with no effect. Executed ones do not change."
+ }
+]

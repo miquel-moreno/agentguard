@@ -1,9 +1,12 @@
 # ADR-004: v0.2 — the reviewer console, audit sealing and the Policy Lab
 
-Status: **Proposed** · Date: 2026-12-13 · Proposed by: the Tech Lead's brief (TASK-037) and
-the implementer's analysis · Base: `c4d301a` (`v0.1.1`) · Becomes **Accepted** after the
-external design review (checkpoint 1 in `docs/ROADMAP.md`, "Phase 5 — v0.2"). **No code
-is written before that.**
+Status: **Accepted (with Amendment 1)** · Date: 2026-12-13 · Proposed by: the Tech Lead's
+brief (TASK-037) and the implementer's analysis · Base: `c4d301a` (`v0.1.1`) · Reviewed at
+checkpoint 1 on `51c8fe7`: **APTO CON CORRECCIONES**
+([result](../audits/2026-12-13_v0.2_design_review_result.md)). Amendment 1 (TASK-038)
+writes the blocking corrections DR-01 to DR-06 into the sections they change; each changed
+paragraph is marked `(Amendment 1, DR-xx)`. DR-07 to DR-14 are acceptance criteria of the
+tasks that implement them (`docs/ROADMAP.md`, "Checkpoint 1 conditions by task").
 
 Inputs: the external reviewer's vision
 ([`2026-12-12_v0.2_product_vision.md`](../audits/2026-12-12_v0.2_product_vision.md), an
@@ -32,7 +35,22 @@ audit trail was not edited afterwards.
    publication, to the repository and the README brand only. Packages, environment
    variables, database roles and migrations keep their names. This ADR renames nothing.
 6. The visual direction comes from the Tech Lead's prototypes and the Product Owner's
-   choice. This ADR fixes structure, states and contracts, not colours.
+   choice. This ADR fixes structure, states and contracts, not colours. Chosen and closed on
+   2026-12-13: **Ledger + Brief**,
+   [`DESIGN_REFERENCE.md`](../design/v0.2/DESIGN_REFERENCE.md) as amended by
+   [`AMENDMENTS.md`](../design/v0.2/AMENDMENTS.md).
+
+Decided by the Product Owner on 2026-12-13, as recorded in the checkpoint 1 result, §0
+(Amendment 1):
+
+7. One-hour approval window **in the demo only**, as configuration; the default of 900
+   seconds remains. Notifications are deferred until after v0.2. A longer demo deadline
+   changes no T4 timing semantics.
+8. Spanish uses the informal `tú`, and Spanish is the fallback language.
+9. Rejection without a reason.
+10. Tenant-wide refund history, including automatic decisions and synthetic customer names,
+    **subject to reviewer tool permission**.
+11. Local-only demonstration, with a recorded walkthrough in the README.
 
 ### Facts in the code that shape the design
 1. **Today's reviewer API cannot fill the screen P6 asks for.** `GET /v1/approvals/{id}`
@@ -50,7 +68,7 @@ audit trail was not edited afterwards.
    commit, so a lower id can appear after a higher one. A sealer that remembers "the last
    id I saw" would miss events for ever (section 12).
 5. **An approval lives 15 minutes by default** (`AGENTGUARD_APPROVAL_TTL_SECONDS`, 900),
-   and v0.2 sends no notification. See the open question in section 18.
+   and v0.2 sends no notification. The demo configures one hour (decision 7).
 
 ## 2. Decisions
 
@@ -95,8 +113,9 @@ Three options were compared.
 | Decision paths to audit | One | One | Two |
 
 **Chosen: A+.** Every call carries the console's service token
-(`Authorization: Bearer <AGENTGUARD_CONSOLE_TOKEN>`, at least 32 characters, compared in
-constant time, like the executor's) and the session token (`X-Console-Session`). The
+(`Authorization: Bearer <AGENTGUARD_CONSOLE_TOKEN>`, generated from 256 random bits
+(Amendment 1, DR-10), at least 32 characters, compared in constant time, like the
+executor's) and the session token (`X-Console-Session`). The
 gateway hashes the session token, reads the session, account, reviewer and tenant in one
 query, and builds the same `Principal` object the API-key path builds. From there the
 code is the existing one: `ApprovalStore.review` (T2) and `Dispatcher.run` (T3, executor).
@@ -116,16 +135,19 @@ approve twice, approve after the deadline, change arguments, bypass T4, read the
 token or write a core table. v0.2 does not claim "what you see is what you sign" against
 a compromised console.
 
-**Where the check runs.** In the authentication dependency, before T2, exactly like an API
-key today. A sign-out or a disabled account that commits after the check does not cancel a
-T2 already running (the semantics of T19 for keys). T2 itself re-checks, under its locks,
-that the reviewer is active and permitted for the tool.
+**Admission** (Amendment 1, DR-02). The gateway's session check (section 6, "Credential
+lifecycle") runs in the authentication dependency, before T2, exactly like an API key today,
+and it is the **admission point** of a decision. A sign-out, reset or disabled account that
+commits after it does not cancel an admitted T2 (the semantics of T19 for keys). No account
+or session lock is held across T2 or the dispatch. T2 and T4 keep their own checks: T2
+re-checks, under its locks, that the reviewer is active and permitted for the tool.
 
-**Alternative left for the external reviewer.** The console routes live in the gateway
-process, whose port is also reachable from `agent-net`. An agent can therefore *send* to
-them and gets 401 (256-bit token). A separate `review-gateway` process on its own network
-would remove that reachability, at the price of a second process with the same database
-role and executor token. Not chosen: it moves the powers instead of reducing them.
+**Alternative not chosen.** The console routes live in the gateway process, whose port is
+also reachable from `agent-net`. An agent can therefore *send* to them and gets 401 (256-bit
+token). A separate `review-gateway` process on its own network would remove that
+reachability, at the price of a second process with the same database role and executor
+token: it would move the powers instead of reducing them. Checkpoint 1 agreed with A+, with
+conditions (DR-01 to DR-03, DR-10).
 
 ### P3 to P6
 Sections 6 (accounts and sessions), 12 (sealing), 13 (Policy Lab) and 8 (states).
@@ -162,6 +184,19 @@ Sections 6 (accounts and sessions), 12 (sealing), 13 (Policy Lab) and 8 (states)
 | `db` | unpublished | `backend`, plus `console-db` | — |
 | `console-admin` (one-shot, profile `tools`) | none | `console-db` | owner URL, then `SET LOCAL ROLE agentguard_console_admin` |
 
+- **v0.2 supports only the local profile** (Amendment 1, DR-01). `AGENTGUARD_CONSOLE_ORIGIN`
+  must be `http://127.0.0.1:<port>` or `http://localhost:<port>`. Any other value, **HTTPS
+  included**, refuses to start (exit 2, fixed line). A non-loopback deployment is not
+  authorized in v0.2. The published port is bound to `127.0.0.1` only, and a test pins it.
+- **The trust boundary of that profile** (Amendment 1, DR-01). Cookies are scoped by host,
+  not by port. So **every listener on the console's host name, on any port, is trusted**: if
+  the browser visited it, it would receive the session cookie and could replay it to the
+  console from a plain HTTP client, which no Origin rule constrains. The Origin and CSRF
+  checks stop cross-site *writes*; they do not stop that disclosure. We claim no isolation
+  from hostile same-host listeners, and a dedicated port or host name alone is not claimed
+  as protection. The README and `DEMO.md` will tell the owner to use a dedicated browser
+  profile for the console, and not to browse other local services on `127.0.0.1` or
+  `localhost` during a session.
 - The console is **never** on `agent-net`, `egress`, `frontend` or `backend`, so it has no
   route to the executor and the agent has none to the console.
 - Its container follows the sandbox's hardening: uid 10001, read-only root, tmpfs `/tmp`,
@@ -186,9 +221,9 @@ Migration `0015_console` creates schema `console`, its tables and two roles.
 
 | Role | Grants (complete list) | Deliberately absent |
 |---|---|---|
-| `agentguard_console` (the running console) | `USAGE` on schema `console`; `accounts`: `SELECT` of every column, `UPDATE (password_hash, must_change_password, initial_password_expires_at, password_changed_at)`; `sessions`: `SELECT`, `INSERT`, `UPDATE (idle_expires_at, revoked_at, revoke_reason)`; `sign_in_throttle`: `SELECT`, `INSERT`, `UPDATE`; `security_events`: `INSERT`, `USAGE` on its sequence | **Any privilege on any table in `public`**; creating, disabling or re-binding an account; any `DELETE`; reading or changing `security_events` |
-| `agentguard_gateway` (added) | `USAGE` on schema `console`; `SELECT (id, tenant_id, reviewer_id, status, must_change_password)` on `accounts`; `SELECT (id, account_id, token_hash, idle_expires_at, absolute_expires_at, revoked_at)` on `sessions`; `SELECT (tenant_id, seq, event_id)` on `audit_seals` (0016) | The password hash; any write in schema `console` |
-| `agentguard_console_admin` (account CLI) | `USAGE` on both schemas; `SELECT` on `tenants`, `reviewer_principals`; `accounts`: `INSERT`, `SELECT` of every column but the hash, `UPDATE` of status and password columns; `sessions`: `SELECT (id, account_id, revoked_at)`, `UPDATE (revoked_at, revoke_reason)`, `DELETE` of expired rows; `sign_in_throttle`: `SELECT`, `UPDATE`, `DELETE`; `INSERT` on `audit_events` and its sequence | Reading a hash back; reviewer permissions; anything on requests, approvals, orders |
+| `agentguard_console` (the running console) | `USAGE` on schema `console`; `accounts`: `SELECT` of every column, `UPDATE (password_hash, must_change_password, initial_password_expires_at, password_changed_at, credential_generation)` (the last one for the password change; Amendment 1, DR-02); `sessions`: `SELECT`, `INSERT`, `UPDATE (idle_expires_at, revoked_at, revoke_reason)`; `sign_in_throttle`: `SELECT`, `INSERT`, `UPDATE`; `security_events`: `INSERT`, `USAGE` on its sequence | **Any privilege on any table in `public`**; creating, disabling or re-binding an account; any `DELETE`; reading or changing `security_events` |
+| `agentguard_gateway` (added) | `USAGE` on schema `console`; `SELECT (id, tenant_id, reviewer_id, status, must_change_password, credential_generation)` on `accounts`; `SELECT (id, account_id, token_hash, kind, credential_generation, idle_expires_at, absolute_expires_at, revoked_at)` on `sessions` (Amendment 1, DR-02); with 0016, `SELECT (tenant_id, seq, event_id, sealed_at)` on `audit_seals` and `SELECT` on `audit_verifications` (Amendment 1, DR-04) | The password hash; any write in schema `console`; the seals' digests; any write on `audit_seals` or `audit_verifications` |
+| `agentguard_console_admin` (account CLI) | `USAGE` on both schemas; `SELECT` on `tenants`, `reviewer_principals`; `accounts`: `INSERT`, `SELECT` of every column but the hash, `UPDATE` of status, password columns and `credential_generation` (Amendment 1, DR-02); `sessions`: `SELECT (id, account_id, revoked_at)`, `UPDATE (revoked_at, revoke_reason)`, `DELETE` of expired rows; `sign_in_throttle`: `SELECT`, `UPDATE`, `DELETE`; `INSERT` on `audit_events` and its sequence | Reading a hash back; reviewer permissions; anything on requests, approvals, orders |
 
 The gateway's new reads are column-level, so a hash cannot reach its process by mistake.
 The two capabilities that give a compromised console its power are visible in the table:
@@ -200,13 +235,14 @@ PostgreSQL cannot express "only the signed-in account" without per-request conte
 
 | Table | Columns |
 |---|---|
-| `accounts` | `id uuid` PK; `tenant_id uuid`, `reviewer_id uuid` (composite FK to `reviewer_principals(tenant_id, id)`, **unique**: one account per reviewer); `login_name text` (`^[a-z0-9][a-z0-9._-]{2,63}$`, unique across tenants); `password_hash text` (Argon2id PHC string); `status text` (`active`/`disabled`); `must_change_password boolean`; `initial_password_expires_at timestamptz null`; `created_at`, `password_changed_at` |
-| `sessions` | `id uuid` PK; `account_id uuid` FK; `token_hash char(64)` unique (SHA-256 of the 256-bit token); `created_at`; `idle_expires_at`; `absolute_expires_at`; `revoked_at null`; `revoke_reason text null` (`SIGN_OUT`, `ROTATED`, `PASSWORD_CHANGED`, `ACCOUNT_DISABLED`, `ACCOUNT_RESET`) |
+| `accounts` | `id uuid` PK; `tenant_id uuid`, `reviewer_id uuid` (composite FK to `reviewer_principals(tenant_id, id)`, **unique**: one account per reviewer); `login_name text` (`^[a-z0-9][a-z0-9._-]{2,63}$`, unique across tenants); `password_hash text` (Argon2id PHC string); `status text` (`active`/`disabled`); `must_change_password boolean`; `initial_password_expires_at timestamptz null`; `credential_generation bigint NOT NULL DEFAULT 1` (Amendment 1, DR-02); `created_at`, `password_changed_at` |
+| `sessions` | `id uuid` PK; `account_id uuid` FK; `token_hash char(64)` unique (SHA-256 of the 256-bit token); `kind text` (`full`/`password_change`) and `credential_generation bigint NOT NULL`, the account's generation when the session was issued (Amendment 1, DR-02); `created_at`; `idle_expires_at`; `absolute_expires_at`; `revoked_at null`; `revoke_reason text null` (`SIGN_OUT`, `ROTATED`, `PASSWORD_CHANGED`, `ACCOUNT_DISABLED`, `ACCOUNT_RESET`) |
 | `sign_in_throttle` | `kind text` (`account`/`source`), `key_hash char(64)`, PK both; `consecutive_failures int`; `blocked_until timestamptz null`; `updated_at` |
 | `security_events` | `id bigserial` PK; `occurred_at`; `event_type`; `account_id uuid null`; `tenant_id uuid null`; `reason_code`; `correlation_id uuid`. Append-only by the same triggers as 0008. The login name that was typed is **never** stored (people type passwords into the wrong field) |
 
 A trigger keeps `accounts.tenant_id`, `reviewer_id` and `login_name` immutable: an account
-is never re-bound to another person.
+is never re-bound to another person. `audit_seals` and `audit_verifications` (migration
+0016) are in section 12.
 
 ## 5. The console ↔ gateway contract
 
@@ -216,12 +252,13 @@ All routes are under `/internal/v1/console`, JSON, with the two credentials of P
 |---|---|---|
 | `GET /session` | Who is signed in: tenant name, reviewer name, permitted tools | Called right after sign-in; a disabled reviewer fails here |
 | `GET /overview` | Counts: pending, decided in the last 24 h by state, needing an operator | Same tenant and tool filter as the lists |
-| `GET /approvals?status&after&limit` | The queue | Same query rules as `/v1/approvals` |
+| `GET /approvals?status&after&limit` | The queue | Same filters as `/v1/approvals`, but ordered by `(expires_at, id)` with a scoped keyset cursor (Amendment 1, DR-08). `/v1/approvals` keeps its own order |
 | `GET /approvals/{id}` | The decision screen's data (below) | One `REPEATABLE READ, READ ONLY` transaction |
-| `POST /approvals/{id}/approve`, `/reject` | The existing T2, then the existing dispatch | Body exactly `{"args_fingerprint": "<64 hex>"}` |
+| `POST /approvals/{id}/approve`, `/reject` | The existing T2, then the existing dispatch | Body exactly `{"request_id": "<uuid>", "args_fingerprint": "<64 hex>"}` (Amendment 1, DR-03) |
 | `GET /requests?state&after&limit` | History: every request of the tenant for the reviewer's permitted tools | **New visibility** for reviewers: also requests that were allowed or denied automatically |
 | `GET /requests/{id}` | One request, its timeline and the verifier's verdict | `verify_chain` and `verify_request_evidence`, run by the gateway |
 | `GET /policy` | The published policy version: number, sha256, document | For the Policy Lab |
+| `GET /audit/summary` | Seal counts and the latest operator verification record of the session's tenant (section 12, "The audit read model") | Counts and numbers only, **never event payloads** (Amendment 1, DR-04) |
 
 `GET /approvals/{id}` returns, besides today's fields:
 
@@ -249,11 +286,33 @@ All routes are under `/internal/v1/console`, JSON, with the two credentials of P
 - `decided` is `{reviewer_name, is_me, channel, decided_at}` once decided.
 - `outcome_reason_code` is read from the terminal audit event (context, fact 3).
 
-**Review binding.** The confirmation form carries the `args_fingerprint` of the object its
-page was rendered from, and the gateway compares it with the stored one before T2
-(mismatch: 409 `REVIEW_MISMATCH`, nothing changed). Arguments are immutable, so this does
-not protect against a change; it catches a console defect that shows one request and
-submits another. It is not a defence against a compromised console.
+**Review binding** (Amendment 1, DR-03). An argument fingerprint is not a request identity:
+two requests can have identical arguments. A decision is therefore bound to the exact
+approval, request, arguments, verb and session that the reviewer confirmed.
+
+1. **The confirmation page** (`GET …/approve` or `…/reject`) issues a confirmation token:
+
+   ```
+   HMAC-SHA256(session token, "ag-console-confirm-v1\n" ‖ JCS{account_id, approval_id,
+               request_id, args_fingerprint, action, issued_at})
+   ```
+
+   `issued_at` is the database clock. The prefix keeps it apart from the CSRF token. It is
+   valid for 10 minutes, and never past the approval deadline or the session.
+2. **The `POST`** carries the token and its fields. Before forwarding anything, the console
+   checks that `action` equals the route's verb, that the ids equal the path's approval and
+   its request, that the HMAC verifies (constant time) and that the token is fresh. Any
+   failure is a fixed 400 page, and nothing is sent.
+3. **The gateway** receives exactly `{"request_id", "args_fingerprint"}`. It scopes the
+   approval by the session's tenant and permitted tools, then checks that both values match
+   the stored ones, before T2. A mismatch is 409 `REVIEW_MISMATCH` and nothing changes.
+   There are still no reviewer or tenant fields.
+4. **Replaying** the exact confirmation reaches the existing one-shot T2, which refuses it.
+
+The session bound holds because the key is the session token and the session is checked
+first. The deadline bound holds because T2 judges the deadline under its locks: a fresh
+token gives no right to decide after it, and the reviewer then sees "Expired". This defends
+against form and route mix-ups, **not** against a compromised console.
 
 **Errors.** Bad or missing service token: 401 `UNAUTHORIZED`. Valid token, but no live
 session: 401 `SESSION_INVALID`. Another tenant, unpermitted tool, unknown id: the
@@ -262,8 +321,12 @@ existing identical 404. The rest is today's problem+json.
 **The one change next to T2.** The audit payload of a decision taken through the console
 gains one key: `channel: "console"`, set by the gateway. It is a new catalogued shape
 (`_T2` plus `channel`) for `action.approved`, `action.rejected`, `action.approval_expired`
-and `action.revoked`. The actor stays the human reviewer. API-key decisions keep today's
-exact shape, so old chains verify unchanged. No lock, check, order or state changes.
+and `action.revoked`, on the reviewer T2 branch only. Each event keeps the actor the
+catalogue gives it today: the human reviewer for `action.approved` and `action.rejected`,
+the service `gateway` for `action.approval_expired` and `action.revoked`, where `channel`
+records the channel of the attempt and not a successful approval (Amendment 1, DR-12).
+API-key decisions keep today's exact shape, so old chains verify unchanged. No lock, check,
+order or state changes.
 
 ## 6. Accounts and sessions
 
@@ -274,11 +337,13 @@ exact shape, so old chains verify unchanged. No lock, check, order or state chan
 - `create --tenant acme --reviewer reviewer-alice --login alice --operator <name>` binds
   one login to one existing reviewer. It prints a random one-time password **once, on
   stdout**, never through logging. It expires after 24 hours.
-- The first sign-in leads only to the "choose your password" page: the gateway refuses the
-  session of an account with `must_change_password`.
+- The first sign-in leads only to the "choose your password" page, with a
+  `password_change` session that the gateway refuses on every route ("Credential lifecycle"
+  below; Amendment 1, DR-02).
 - `reset` issues a new one-time password, re-activates a disabled account, clears its
-  throttle and revokes its sessions. `disable` blocks sign-in and revokes every session
-  in the same transaction.
+  throttle and revokes its sessions. `disable` blocks sign-in and revokes every session.
+  Each also increments the account's `credential_generation` in the same transaction
+  (Amendment 1, DR-02).
 - Each writes one `audit_events` row (`console_account.created`, `.disabled`, `.reset`;
   actor `operator-cli`; `{account_id, reviewer_id}`), which is then sealed like any other.
 - Disabling an account does **not** revoke that reviewer's API key, or the reverse. The
@@ -310,62 +375,122 @@ attempts. Try again in a few minutes".
 |---|---|
 | Sign-in | A new 256-bit token is always created; a token presented before sign-in is never adopted (no fixation); an older session in that browser is revoked as `ROTATED` |
 | Every request | The console checks the session; the gateway checks it again, independently, for every data call |
-| Activity | `idle_expires_at` moves to now + 30 min, written at most once a minute, never past the absolute limit |
-| Warning | Every page states when the session ends; with JavaScript, a notice 2 minutes before offers "Stay signed in" (WCAG 2.2.1) |
+| Activity | On an authenticated, user-initiated request, `idle_expires_at` moves to now + 30 min, at most once a minute, never past the absolute limit and never backwards (Amendment 1, DR-02) |
+| Warning | Every page states when the session ends; with JavaScript, a notice 2 minutes before offers "Stay signed in", which is `POST /{lang}/session/extend` (WCAG 2.2.1; Amendment 1, DR-06) |
 | Absolute limit | 8 hours after sign-in, whatever the activity |
-| Password change | Every session of the account is revoked, then a new one is created |
-| Sign-out | `POST`; the row is revoked, the cookie cleared; the back button shows no data (`no-store`) |
+| Password change | The generation is incremented, every session of the account is revoked and a new full one is created, in one transaction (Amendment 1, DR-02) |
+| Sign-out | `POST`; the row is revoked, the cookie cleared; the back button shows no data (`no-store`). With an expired session the cookie is cleared and the sign-in page shown. Neither cancels an admitted T2 (Amendment 1, DR-06) |
 
-The browser holds only the opaque token, in a cookie. Nothing is kept in `localStorage`.
-All expiry is judged by the database clock.
+The browser holds only the opaque token, in a cookie, and the theme choice (section 7).
+Nothing is kept in `localStorage`. All expiry is judged by the database clock.
 
-**Cookie and transport.** `AGENTGUARD_CONSOLE_ORIGIN` is the one exact origin.
-- `https://…`: cookie `__Host-ag_console`, `Secure; HttpOnly; SameSite=Strict; Path=/`, plus
-  HSTS. TLS is terminated by the operator's own proxy.
-- `http://127.0.0.1:<port>` or `http://localhost:<port>`: cookie `ag_console` without
-  `Secure`, for the local demo only. (MDN documents that a browser may accept `Secure` on
-  `localhost`; we do not depend on it, since support differs between browsers.)
-- Any other `http://` origin: the console **refuses to start**.
+### Credential lifecycle (Amendment 1, DR-02)
+
+**Generation.** `accounts.credential_generation` is incremented by `reset` (which is also the
+only way to re-enable an account), `disable` and a password change, each under the account
+row lock and in the same transaction that revokes every session of the account. A session
+records the generation it was issued for, so re-enabling an account never revives an old one.
+
+**The gateway accepts a session** only if all of these hold, judged by the database clock:
+- the session's generation equals the account's;
+- the session is not revoked, and past neither its idle nor its absolute expiry;
+- it is a `full` session, the account is active and is not in password-change state;
+- the reviewer principal exists, is active and belongs to the account's tenant.
+
+**Sign-in.**
+1. Read `(account id, password_hash, credential_generation, status)`.
+2. Verify the password **outside any lock**.
+3. In one short transaction: `SELECT … FOR UPDATE` the account; require that the generation
+   and the hash are unchanged, the status is active, the initial password has not expired
+   and the throttle is not blocked; insert the session; commit.
+4. If anything changed, the sign-in fails with the generic message.
+5. A rehash on success is `UPDATE … WHERE id = $1 AND password_hash = $verified_hash`, with
+   no generation change.
+
+**Lock order**, everywhere: account row → session rows. A transaction locks at most one
+account row. No account or session lock is held across T2 or the dispatch.
+
+**Idle extension** is one conditional statement, by the database clock:
+- `SET idle_expires_at = least(now() + idle, absolute_expires_at)`;
+- `WHERE` the session is not revoked and not expired (idle or absolute), the account is
+  active, the generation matches, and the new value is greater than the old one;
+- at most once a minute;
+- only on authenticated, user-initiated requests: never on static files, health or
+  automatic polling.
+
+**Password-change sessions.** A session created while `must_change_password` is set is of
+kind `password_change`. It reaches only the password page, sign-out, the theme and static
+files; the gateway refuses it on every route. Changing the password increments the
+generation, revokes it and issues a new `full` session.
+
+### Cookie and transport (Amendment 1, DR-01)
+`AGENTGUARD_CONSOLE_ORIGIN` is the one exact origin, and it is a loopback `http://` origin
+(section 3). The session cookie:
+- is named `ag_console`; host-only (no `Domain`); `Path=/`; `HttpOnly`; `SameSite=Strict`;
+  no `Secure`, because the local profile is plain HTTP;
+- is cleared with the same attributes;
+- must be unique: **more than one `ag_console` cookie in a request means no session** (fail
+  closed), and the cookie is cleared.
+
+`Host` must equal the configured host and port. Forwarded headers are never trusted.
 
 ## 7. Route and role matrix
 
 Console routes. `{lang}` is `es` or `en`. **Tenant** is always derived from the session's
-account, never from the URL, a form or a header. "Session" means a live session whose
-password has been changed; there is one role, reviewer. Every `POST` requires the exact
-`Origin`, and, with a session, the CSRF token.
+account, never from the URL, a form or a header. There is one role, reviewer. Every `POST`
+requires the exact `Origin`, and, with a session, the CSRF token.
+
+The "Auth" column has four categories (Amendment 1, DR-06): **none**; **session**, a live
+`full` session; **password-change session**, which reaches only the rows marked "any session",
+"none" or "any"; and **any session**, either kind. "Any" means with or without a session.
 
 | Method and path | Purpose | Auth | CSRF | Idempotency of writes | Gateway call | Event produced |
 |---|---|---|---|---|---|---|
 | `GET /` | Redirect to `/{lang}/` by `Accept-Language` | none | — | — | — | — |
 | `GET /{lang}/sign-in` | Form | none | — | — | — | — |
-| `POST /{lang}/sign-in` | Sign in | none | Origin | Each success makes a new session | `GET /session` | `security_events`: `sign_in.succeeded`, `.failed` or `.throttled` |
+| `POST /{lang}/sign-in` | Sign in | none | Origin | Each success makes a new session | `GET /session`, only for a `full` session: the gateway refuses a password-change one (Amendment 1, DR-02) | `security_events`: `sign_in.succeeded`, `.failed` or `.throttled` |
 | `POST /{lang}/sign-out` | Sign out | any session | yes | Repeating is harmless | — | `session.revoked` |
 | `GET /{lang}/password` | Form | any session | — | — | — | — |
 | `POST /{lang}/password` | Change own password (current one required) | any session | yes | A repeat fails on the old password | — | `password.changed` |
+| `POST /{lang}/session/extend` | "Stay signed in" (Amendment 1, DR-06) | session | yes | Slides the idle expiry by the rule of section 6; repeating is harmless | — | — |
+| `POST /{lang}/theme` | Set the theme: `system`, `light` or `dark` (Amendment 1, DR-06) | any | Origin; with a session, also the token | Sets one cookie; repeating is harmless | — | — |
 | `GET /{lang}/` | Overview | session | — | — | `GET /overview` | — |
 | `GET /{lang}/approvals` | Queue; filter by status | session | — | — | `GET /approvals` | — |
 | `GET /{lang}/approvals/{id}` | Decision screen, or its result | session | — | — | `GET /approvals/{id}` | — |
-| `GET /{lang}/approvals/{id}/approve`, `…/reject` | Confirmation page; changes nothing | session | — | — | `GET /approvals/{id}` | — |
-| `POST /{lang}/approvals/{id}/approve` | Approve | session | yes | One-shot transition on the approval; a repeat is 409 and shows the stored state | `POST …/approve` | `audit_events`: `action.approved` (or `.approval_expired`, `.revoked`), then T3 and T4's |
-| `POST /{lang}/approvals/{id}/reject` | Reject | session | yes | As above | `POST …/reject` | `action.rejected` (or `.approval_expired`) |
+| `GET /{lang}/approvals/{id}/approve`, `…/reject` | Confirmation page, with a confirmation token (section 5; Amendment 1, DR-03); decides nothing | session | — | — | `GET /approvals/{id}` | — |
+| `POST /{lang}/approvals/{id}/approve` | Approve | session | yes, and the confirmation token | One-shot transition on the approval; a repeat is 409 and shows the stored state | `POST …/approve` | `audit_events`: `action.approved` (or `.approval_expired`, `.revoked`), then T3 and T4's |
+| `POST /{lang}/approvals/{id}/reject` | Reject | session | yes, and the confirmation token | As above | `POST …/reject` | `action.rejected` (or `.approval_expired`) |
 | `GET /{lang}/requests` | History | session | — | — | `GET /requests` | — |
 | `GET /{lang}/requests/{id}` | Request and timeline | session | — | — | `GET /requests/{id}` | — |
+| `GET /{lang}/audit` | Audit status (section 12, "The audit read model"; Amendment 1, DR-04) | session | — | — | `GET /audit/summary` | — |
 | `GET /{lang}/policy-lab` | Form | session | — | — | `GET /policy` | — |
 | `POST /{lang}/policy-lab` | Compare a draft | session | yes | Writes nothing | `GET /policy` | none |
 | `GET /static/{digest}/{name}` | CSS, JavaScript, icons | none | — | — | — | — |
 | `GET /healthz`, `GET /readyz` | Liveness; database and gateway reachable | none | — | — | `GET /healthz` | — |
 
 - Anything else is a fixed 404 page. Another tenant's id, an unknown id and a malformed id
-  give the same page. No `GET` changes anything.
+  give the same page.
+- **No `GET` makes a decision or changes any request, approval, account or policy.** An
+  authenticated, user-initiated `GET` may slide the session's idle expiry (DR-02); static
+  files, health and polling never do (Amendment 1, DR-06).
+- **Theme** (Amendment 1, DR-06). The `POST` sets the cookie `ag_theme` (host-only,
+  `SameSite=Strict`, one year, not a secret) and redirects to `next`, which must be a local
+  path that matches a `GET` row of this matrix (no scheme, no `//`, no backslash); otherwise
+  to `/{lang}/`. The theme is applied by the server as `<html data-theme>` from the cookie,
+  else by system CSS (`prefers-color-scheme`). There is no inline script and no
+  `localStorage`.
 - Agents have no account and no session. An API key sent to the console is ignored.
 - Operators use the CLIs. An operator who needs the console uses a reviewer's account
   bound to their own reviewer principal.
 - The matrix is kept as data in a test: a route that is not in it, or whose
-  authentication differs, fails `make verify`.
+  authentication differs, fails `make verify`. It is the executable allowlist, and each
+  route task adds its rows' tests (Amendment 1, DR-06).
 
 ### CSRF and cross-origin rules
 Cookies are not isolated by port and `SameSite` ignores ports, so another local service on
-`127.0.0.1` counts as "same site". The controls that matter are therefore:
+`127.0.0.1` counts as "same site". These controls stop cross-site *writes*; they do not stop
+such a service from receiving the cookie, which is why it is trusted (section 3; Amendment 1,
+DR-01). The controls that matter for writes are:
 1. the `Origin` of every `POST` equals the configured origin, port included; a missing or
    `null` origin is refused;
 2. a per-session token in every form: `HMAC-SHA256(session token, "ag-console-csrf-v1")`,
@@ -376,10 +501,11 @@ Cookies are not isolated by port and `SameSite` ignores ports, so another local 
 ## 8. Screens and their states
 
 A decision takes three steps: the queue, the decision screen, and a confirmation page that
-repeats the amount, the order, the customer and the consequence (WCAG 3.3.4, for approve
-and reject alike). After the `POST` the browser is redirected to the decision screen,
-which **reads the result from the gateway**. A result is never taken from the URL, the
-form or the `POST` answer.
+repeats the amount, the currency, the customer, the order, the action and its consequence
+(WCAG 3.3.4, for approve and reject alike). No button is preselected there, and no reason
+field is required (Amendment 1, DR-03). After the `POST` the browser is redirected to the
+decision screen, which **reads the result from the gateway**. A result is never taken from
+the URL, the form or the `POST` answer.
 
 ### Before deciding, the reviewer sees
 1. **What**: "Refund 60.00 €", the currency code, the order id and total, the customer.
@@ -407,7 +533,7 @@ Keyed by the stored pair (approval status, request state).
 | `APPROVED`, `UNKNOWN` | **Result unknown. Do not request it again.** An operator must check it | Refresh |
 | `REJECTED`, `REJECTED` | Rejected (who, when). Nothing was refunded | — |
 | `EXPIRED`, `EXPIRED` | Expired. Nothing was refunded | — |
-| `REVOKED`, `REVOKED` | Withdrawn by an operator or a policy change. Nothing was refunded | — |
+| `REVOKED`, `REVOKED` | Withdrawn by an operator or a policy revocation. Nothing was refunded. If it had been approved before, that decision stays shown (Amendment 1, DR-08) | — |
 | any other pair | "Inconsistent record. An operator must check it." | — |
 
 "Nothing was refunded" is written only where the state machine guarantees it, never for
@@ -416,8 +542,13 @@ Keyed by the stored pair (approval status, request state).
 Every list and screen also defines: **empty** ("Nothing is waiting for you", with the time
 of the last read), **loading** (with JavaScript the button is disabled and says
 "Sending…"; without it, the browser's own indicator), **gateway unavailable** (no stale
-data shown), **session ended** (sign in again; nothing was sent), and **not found**. Error
-pages carry the correlation id as a "Reference".
+data shown), **session ended** (below), and **not found**. Error pages carry the correlation
+id as a "Reference".
+
+**Session ended** (Amendment 1, DR-06): "Your session ended. If you were deciding a request,
+check its status in History before deciding again; if you cannot see it, its outcome is
+unknown: tell your operator." An outcome is never inferred from a `POST` status or a stale
+page.
 
 ### Races
 The gateway's transactions settle every case; the console only reports.
@@ -429,7 +560,8 @@ The gateway's transactions settle every case; the console only reports.
 | Approve against a policy or action revocation | The policy advisory lock and the request lock | Withdrawn; or the final result, if the execution committed first |
 | Double click or double submit | The same T2 rule | The second answer is a 409 whose stored decision is the reviewer's own, shown as "You approved this", not as an error |
 | The answer to an approve is lost | Nothing to settle: T2 and T4 committed or not | **"We could not confirm the result"**, and a link that reads the stored state. The console never re-sends a decision |
-| Sign-out or disabling during an approve | The check happens before T2 | The decision stands and is audited |
+| Sign-out, reset or disabling during an approve | The gateway's session check is the admission point, before T2 (Amendment 1, DR-02) | If admitted, the decision stands and is audited; if not, "session ended" |
+| A stale or mixed-up confirmation: expired token, other ids, the opposite verb, another session | The confirmation token, then the gateway's match before T2 (Amendment 1, DR-03) | A fixed page: nothing was sent; open the request again |
 | The total on the order changes after the page was read | T4 | Approved, not carried out (`CUMULATIVE_LIMIT_EXCEEDED`, `POLICY_STRICTER_AT_EXECUTION` or the balance) |
 
 The console waits 20 s for a decision. That covers the gateway's 5 s executor timeout and
@@ -501,7 +633,8 @@ correlation id). The AST guard is extended to `src/agentguard/console/`.
 
 - The language is in the path (`/es/…`, `/en/…`), so it needs no cookie, no write and no
   JavaScript, and any page can be opened in either language. The switch is a link to the
-  same page. `GET /` picks by `Accept-Language`, else Spanish (an open question).
+  same page. `GET /` picks by `Accept-Language`, else Spanish (decision 8). Spanish copy uses
+  `tú`.
 - Strings live in one typed catalogue per language, in code. A test requires the same keys
   and placeholders in both, and no literal text in the templates.
 - **Reason codes.** Every code in the code's own enums (reviews, execution, grants,
@@ -545,23 +678,42 @@ stated below and shown in the console.
 `python -m agentguard.cli.seal run [--tenant acme] [--batch N] [--dry-run]`: one
 idempotent pass, operator-run like the reconciler, in the `migrate` container, as the new
 role `agentguard_sealer`. That role has `SELECT` on `tenants` and `audit_events`, and
-`SELECT, INSERT` on `audit_seals`. Nothing else writes `audit_seals`.
+`SELECT, INSERT` on `audit_seals` and `audit_verifications` (Amendment 1, DR-04). Nothing else
+writes those two tables.
 
-For each tenant, in short transactions of at most 500 events:
+For each tenant, in short `READ COMMITTED` transactions of at most 500 events (Amendment 1,
+DR-05):
 1. take the sealer's own advisory lock for the tenant (a new namespace; a second sealer
-   exits with `LOCKED`). No core transaction ever takes it;
-2. read the head: the last `(seq, digest)` of the tenant;
+   exits with `LOCKED`), **before any read**. No core transaction ever takes it;
+2. read the head: the last `(seq, digest)` of the tenant. Each statement has a fresh
+   snapshot, so the head is never a stale repeatable-read one;
 3. select the tenant's events **that have no seal**, ordered by `id`;
-4. append one seal per event with `seq = head + 1, …` and commit.
+4. append one seal per event with `seq = head + 1, …` and commit. `event_id` is unique.
 
 Step 3 is the correction to the usual design. Because ids can commit out of order (context,
 fact 4), `WHERE id > last` would skip an event for ever. With the anti-join a late event is
-sealed by the next pass, with a higher `seq` than a neighbour with a higher `id`. Order
-**within one request** is preserved: a request's events are written by transactions
-serialized on its row lock. The implementing task proves this with a concurrency test.
+sealed by the next pass, with a higher `seq` than a neighbour with a higher `id`. Seals
+already written are never reordered.
 
-The sealer takes no row lock and only reads core data, so it can neither block nor
-deadlock a core transaction.
+**What the order means** (Amendment 1, DR-05). It is a conditional statement. Under the
+documented writers:
+- T1 inserts the request and its first events atomically;
+- every later state change holds the request lock;
+- ids come from the sequence at insert, with `CACHE 1`, and are never reused;
+
+a later event of the same request cannot commit before its predecessor. Ordering by `id`
+among the visible unsealed events therefore preserves each request's causal order, across
+batches too. This is a **premise to prove in the sealer task** (TASK-046), with an inventory
+of every `audit_events` writer: T1–T4, R, the dispatch's `UNKNOWN`, refusals, the
+reconciler, both revocations, the key CLI and the account CLI. If any writer breaks the
+premise, the promise is narrowed to the state-changing events of serialized requests. No
+global, commit or wall-clock order is promised.
+
+**Effect on the core** (Amendment 1, DR-05). The sealer takes no conflicting core row or
+advisory lock in the planned normal path. Its reads still use resources and take relation
+locks, and DDL or operational contention remains possible. Progress is made in bounded
+batches, and nothing assumes that the sealer is scheduled continuously: a backlog only
+grows the unsealed count.
 
 ### Data model (migration `0016_audit_seals`)
 
@@ -569,6 +721,13 @@ deadlock a core transaction.
 `event_digest char(64)`; `prev_digest char(64)`; `digest char(64)`; `encoding smallint`;
 `sealed_at timestamptz`. Append-only through the same two triggers as `audit_events`.
 There is no foreign key to `audit_events`, on purpose: a seal must outlive a deleted event.
+
+`audit_verifications` (Amendment 1, DR-04), the operator's verification records: `id bigint`
+PK; `tenant_id uuid`; `verified_head_seq bigint`; `head_digest char(64)`;
+`checkpoint_seq bigint`, `checkpoint_head_digest char(64)` and `public_key_fingerprint`, null
+when `result` is `unanchored`; `result text` (`valid`/`invalid`/`unanchored`);
+`verifier_version text`; `verified_at`, `recorded_at timestamptz`. Append-only through the
+same triggers.
 
 Encoding 1, with SHA-256 and the existing RFC 8785 canonical JSON:
 
@@ -609,29 +768,40 @@ Ed25519 signature over the prefixed canonical form of the other fields.
 no database, no network. Exit 0: valid and anchored. 3: violations, each with a fixed code
 and a `seq` or event id. 2: invalid input. 4: the chain is consistent but **unanchored**
 (no trusted checkpoint). It always prints how many events are anchored, sealed after the
-last checkpoint, and not sealed.
+last checkpoint, and not sealed. Exit 0 vouches for the anchored prefix only; the encoding,
+export and trust-root rules are DR-09 (TASK-046, TASK-047).
 
 ### What each piece proves
+Rewritten by Amendment 1, DR-05. The **anchored prefix** is the seals up to the `seq` of a
+checkpoint that was retained independently. What is detectable is a change to the
+**membership, content or order of the seals within that prefix**, compared with the retained
+head.
 
 | Situation | Detected? |
 |---|---|
-| An event changed, deleted, or moved, at or before the last retained checkpoint | **Yes** |
-| An event inserted between sealed ones | **Yes**: seals cannot be renumbered. Left unsealed, it is listed as such; sealed later, it gets a late `seq`, and an old time or id is reported as a warning |
-| Seals and events both rewritten consistently, checkpoint retained and key safe | **Yes**: the head at the checkpoint's `seq` differs |
-| The end of the chain cut off, before the last checkpoint | **Yes** |
-| The end cut off, or events changed and re-sealed, **after** the last checkpoint | **No** |
-| An event changed or deleted **before it was sealed** | **Not by the seals**. `verify_chain` may notice a gap |
+| An event in the anchored prefix changed or deleted, or its seal changed, removed, added or moved | **Yes** |
+| Seals and events of the anchored prefix rewritten consistently, with the checkpoint retained and the key safe | **Yes**: the head at the checkpoint's `seq` differs |
+| The chain cut off below the checkpoint's `seq` | **Yes** |
+| An event added outside the anchored prefix | It is reported as unsealed, or as sealed after the checkpoint. That **proves nothing** about when it was inserted, or about misconduct |
+| An event with a lower `id` sealed later than one with a higher `id` | Normal: a late commit (context, fact 4) |
+| A suffix that no checkpoint covers, rewritten, re-sealed or cut off | **No** |
+| An event changed **before it was sealed** | **No** |
+| An event deleted that was never sealed | **Not by the seals**. `verify_chain` may notice a gap |
 | A full rewrite by someone who holds the data, the key **and** every retained checkpoint | **No** |
-| A false but well-formed event inserted by a compromised service, then sealed | **No**. Sealing proves that nothing changed *since* it was sealed, not that it was true |
+| A false but well-formed event inserted by a compromised service, then sealed | **No**. Sealing shows that nothing changed *since* it was anchored, not that it was true |
 | A gap in `audit_events.id` | Means nothing: rolled-back transactions leave gaps |
+
+The physical order of rows in SQL, and the order of lines in an export, are not integrity
+properties.
 
 **Events from before 0016** are sealed on the first run, in id order. From the first
 checkpoint on, the chain vouches that they have not changed *since then*; it says nothing
 about the time before.
 
 **Coexistence.** The append-only triggers prevent ordinary writes, `verify_chain` and
-`verify_request_evidence` check meaning, and the seals check that nothing changed. All
-three stay, and none replaces another.
+`verify_request_evidence` check meaning, and the seals, compared with a retained checkpoint,
+show changes in the anchored prefix (Amendment 1, DR-05). All three stay, and none replaces
+another.
 
 **Failure modes.**
 
@@ -640,13 +810,53 @@ three stay, and none replaces another.
 | The sealer does not run | The window grows; nothing else is affected. The console and the verifier show it |
 | It crashes in a batch | That transaction rolls back; the next pass continues |
 | Two sealers | The second stops with `LOCKED` |
-| The seal role is stolen | It can append wrong seals, which the verifier reports. It cannot change events or hide a change |
+| The seal role is stolen | It can append wrong seals, which the verifier reports, and false verification records, which only running the verifier again shows (Amendment 1, DR-04). It cannot change events or hide a change |
 | The key is lost | Make a new one; old checkpoints stay verifiable with the old public key |
 | The key is stolen | The thief can sign false checkpoints; the retained ones still contradict a rewrite |
 
-**In the console** the timeline shows "Sealed, no. 42" or "Not sealed yet" beside each
-event, with a short explanation. It is information, not proof: the proof is the offline
-verifier, because the console reads the same database that would have been altered.
+### The audit read model (Amendment 1, DR-04)
+**The operator records a verification.** After running the offline verifier, the owner runs
+`python -m agentguard.cli.seal record-verification` in the `migrate` container, as
+`agentguard_sealer`. It reads the verifier's JSON report from standard input (compose has no
+bind mounts), validates it strictly and appends one row to `audit_verifications`. The row is
+the operator's statement, not a proof: the CLI does not repeat the verification, and whoever
+can write as the owner can write a false row.
+
+**The gateway reads it.** `GET /internal/v1/console/audit/summary` returns, for the session's
+tenant, counts and numbers only:
+
+```json
+{
+  "sealed_events": 1284, "unsealed_events": 7, "head_seq": 1284, "last_sealed_at": "…",
+  "verification": {"result": "valid", "verified_head_seq": 1284, "checkpoint_seq": 1251,
+                   "public_key_fingerprint": "…", "verifier_version": "…",
+                   "verified_at": "…", "recorded_at": "…"}
+}
+```
+
+`verification` is the tenant's latest record, or `null`. The numbers cover the whole tenant,
+tools outside the reviewer's permission included: that metadata is authorized here for every
+signed-in reviewer of the tenant, and nothing else about those events is returned. The
+request timeline stays scoped.
+
+**The Audit page** distinguishes, in words:
+
+| State | Shown as |
+|---|---|
+| A seal exists | "Sealed in the database (seal no. N)" |
+| No seal | "Not sealed yet", with the count |
+| Latest record `valid` | "Verified by the operator up to seal no. N at hh:mm against checkpoint no. C, key fingerprint F", with its source (the operator's verification record). If N is above C, the seals after C are stated as not anchored |
+| Latest record `unanchored` | "The operator checked the chain without a trusted checkpoint": not presented as verified |
+| No record | "No verification recorded" |
+| A record older than the configured age X | The record, and "verification older than X" |
+| Latest record `invalid` | "Verification failed" (danger). An earlier valid record does not hide it |
+
+It **never shows "intact" or green** because a seal exists or because a record was returned.
+The page states that it reads the same database it describes, and that the independent proof
+is the offline verifier with the retained checkpoint.
+
+**The request timeline** shows "Sealed, no. 42" or "Not sealed yet" beside each event, as
+information.
 
 ## 13. The Policy Lab
 
@@ -665,7 +875,8 @@ and once with the published version read from the gateway.
 - **Limits:** 64 KiB per draft; the model's own 100 rules and 20 conditions per rule.
 - **It cannot have an effect.** It runs in the console process, which has no grant on core
   tables. The draft is not sent to the gateway, stored or logged. A test runs the Lab and
-  compares row counts of every table before and after.
+  compares the **contents and digests** of the relevant core tables before and after; row
+  counts alone would miss an update (Amendment 1, DR-11).
 - **It is not publishing.** Publishing stays with the operator's lifecycle. The page says:
   "This is a simulation with invented cases. It changes nothing."
 
@@ -709,7 +920,8 @@ making it a required check is an owner step.
 
 Covered in a real browser, in both languages, at desktop and phone width: sign-in,
 forced password change, fixation, sign-out and the back button, idle and absolute expiry;
-CSRF from another port and with a `null` origin; markup in a customer name; framing; a CSP
+CSRF from another port and with a `null` origin; a second local port that records whether it
+receives the session cookie (Amendment 1, DR-01); markup in a customer name; framing; a CSP
 violation listener that must stay silent; another tenant's ids; every row of the state
 matrix; the races; double submit; a lost answer; the whole approve path by keyboard and
 with JavaScript off; automated accessibility checks.
@@ -728,7 +940,7 @@ Tenant `acme`, seeded synthetic data, a fresh stack, real recorded results and n
 | Time | Screen | What happens |
 |---|---|---|
 | 0–10 s | Terminal, then the queue | The agent asks for 40.00 € on order-4 (done automatically) and 60.00 € on order-2 (held). The queue shows one request |
-| 10–35 s | Decision, confirmation (Spanish, phone width) | Alice reads amount, customer, reason, the total on the order and the deadline, and approves. The screen shows "Approved and refunded" |
+| 10–35 s | Decision, confirmation (Spanish, phone width) | Alice reads amount, customer, the policy's reason code in plain language, the total on the order and the deadline, and approves. The screen shows "Approved and refunded" |
 | 35–45 s | History | 300.00 € on order-4 was denied by the policy; a repeated request with the same key is one entry, not two |
 | 45–60 s | Timeline (English), then the terminal | Asked, held, approved by Alice, carried out; the sealed numbers; the offline verifier exits 0 |
 
@@ -740,8 +952,11 @@ else, approved but not carried out, and result unknown.
 - Not production-ready, not certified, not for real money or real personal data.
 - Not safe against a compromised console: it can act as reviewers who have accounts and
   can mislead them. It is bounded, not prevented (P2).
+- Not safe from other programs that listen on the console's host name: on any port, they are
+  trusted in the local profile (section 3; Amendment 1, DR-01).
 - Not "immutable" audit. Changes are detected up to the last retained checkpoint, with the
-  exceptions of section 12. Nothing is prevented, and no event is proven true.
+  exceptions of section 12. Nothing is prevented, and no event is proven true. The Audit page
+  repeats the operator's record; it is not an independent proof (Amendment 1, DR-04).
 - Not multi-factor, not single sign-on; no self-service recovery.
 - No protection against a reviewer who decides badly, or against stolen credentials used
   within the reviewer's permissions.
@@ -749,14 +964,13 @@ else, approved but not carried out, and result unknown.
 - WCAG 2.2 AA is a target. Docker, the host, PostgreSQL and the operator are still trusted.
 - G1–G8 are unchanged: the console adds no guarantee to the core and removes none.
 
-## 18. Open questions
+## 18. Questions answered at checkpoint 1
 
-For the Product Owner (recommendations in `REPORT_TASK-037.md`): the approval time limit
-given that nothing notifies the reviewer; the Spanish form of address and default
-language; whether a rejection needs a reason; reviewers seeing the tenant's whole refund
-history; local demo only, or a hosted one.
+None is open. The Product Owner's five questions are answered by decisions 7 to 11 (section
+1). The external reviewer answered the five below in the
+[result](../audits/2026-12-13_v0.2_design_review_result.md), §2: agreed, with conditions that
+are Amendment 1 and the acceptance criteria in `docs/ROADMAP.md`.
 
-For the external reviewer:
 1. Is the session-bound derivation (A+) sufficient, and is it acceptable that the console
    routes share the gateway process, whose port the agent can reach (P2)?
 2. Is the additional `channel` key, in a new shape beside `_T2`, acceptable as the only
@@ -780,9 +994,95 @@ For the external reviewer:
 - If time runs short, the Policy Lab goes first, then the checkpoint automation. The
   security gates `V2-I2` and `V2-I3` are not negotiable.
 
+## Amendment 1 (TASK-038, checkpoint 1)
+
+2026-12-13. Checkpoint 1 was held on `51c8fe7`
+([request](../audits/2026-12-13_v0.2_design_review_request.md),
+[result](../audits/2026-12-13_v0.2_design_review_result.md)): **APTO CON CORRECCIONES**. The
+Product Owner accepted the result and authorized continuing Phase 5 once this amendment is
+committed. The sections above already contain the amended contract; this section records
+what changed, why, and the planned tests. Nothing here is implemented.
+
+The result refers to the task numbering before this amendment (TASK-038…051); add one to
+each number it cites.
+
+### DR-01 — The local trust boundary
+*Sections 3, 6 (cookie and transport), 7 (CSRF), 17; T29, T30, T35.*
+
+The earlier text offered an `https://` deployment and treated another local port only as a
+CSRF source. The same fact, that cookies ignore ports, also discloses the cookie. Now: the
+loopback origin only, an exact cookie contract with duplicates refused, and every listener on
+the console's host name stated as trusted.
+
+**Planned tests:** every non-loopback or `https://` origin refused at start; the published
+bind; cookie attributes when set and cleared; two `ag_console` cookies; a wrong `Host`;
+forwarded headers ignored. In the browser, **a second port on the same host** that
+distinguishes two things: the form it posts is rejected (CSRF), and whether it received the
+cookie (disclosure). If the cookie is sent, the test records that exact residual and asserts
+nothing more. The cookie must not be sent to a different host. No real session secret is
+kept in an artifact.
+
+### DR-02 — The credential lifecycle
+*Sections 2 (admission), 4 (grants, tables), 6; T28, T29.*
+
+A sign-in that had verified an old password could insert a session after a reset, and a late
+renewal could revive an expired session. Now a generation number, one lock order and
+conditional updates decide those races, and the gateway's check is the admission point.
+
+**Planned race tests** (TASK-042, with pause points): old password verified → reset → session
+insert; reset against password change, and against rehash; sign-in against disable;
+concurrent refresh against sign-out, and against expiry; force-change bypass; disabled
+reviewer; tool permission removed.
+
+### DR-03 — Confirm exactly what was seen
+*Sections 5 (review binding), 7, 8; T37.*
+
+The fingerprint alone did not catch a swap between two requests with identical arguments, or
+between the two verbs.
+
+**Planned tests:** two requests with identical arguments; swapped ids; the opposite verb; a
+stale page; an expired token; another session's token.
+
+### DR-04 — The audit read model
+*Sections 4, 5, 7, 12 (data model, the audit read model), 17; the design's Audit screen.*
+
+The design's Audit screen claimed a verified chain, but no route, grant or trusted source
+could support it. Now the page shows seal counts and the operator's own verification record,
+each with its source.
+
+**Planned negative tests:** an absent, a stale, an unanchored and a failed record; another
+tenant's record; an unsealed suffix; no event payload in the summary.
+
+### DR-05 — Sealing order and what it proves
+*Section 12 (the sealer, what each piece proves, coexistence); T38.*
+
+The order claim was unconditional and the detection table claimed too much. Now the claim is
+conditional on a writer inventory, and the table speaks only of the anchored prefix.
+
+**Planned tests** (TASK-046): inverted id visibility across two requests; several events in
+one transaction; rollbacks; several batches; every writer family, refusals included;
+concurrent sealers.
+
+### DR-06 — The route and state matrix becomes executable
+*Sections 6 (sessions), 7, 8; the design reconciliation.*
+
+Added: the theme, session-extension and audit rows, the password-change session category and
+the safe `next`. Replaced: "no `GET` changes anything" and "nothing was sent".
+
+**Planned tests:** every row for route, method, authentication, CSRF, absence of business
+effects and headers, error paths included; each theme value and an unknown one; hostile
+`next` values (a scheme, `//`, a backslash, a path outside the matrix).
+
+### DR-07 to DR-14
+They do not block coding. They are acceptance criteria per task in `docs/ROADMAP.md`,
+"Checkpoint 1 conditions by task". Where the text above contradicted one of them, it was
+corrected and marked: the queue order and the revoked state (DR-08), exit 0 (DR-09), the Policy
+Lab's no-effect test (DR-11) and the actors of the `channel` events (DR-12). The design's
+changes (DR-13) are in [`AMENDMENTS.md`](../design/v0.2/AMENDMENTS.md).
+
 ## Sources
 Read on 2026-12-13: NIST SP 800-63B-4 (§3.1.1.2 passwords, §3.2.2 rate limiting); RFC 9106
 §4; the WHATWG Fetch standard ("append a request `Origin` header"); argon2-cffi's API page;
 MDN `Set-Cookie`; WCAG 2.2 (2.2.1, 2.5.8, 3.3.4, 3.3.8). Not verified, and to be checked in
-the implementing tasks: the licences and current versions of the new dependencies, and the
-behaviour of `Secure` cookies on loopback in each browser.
+the implementing tasks: the licences and current versions of the new dependencies. The
+behaviour of `Secure` cookies on loopback no longer matters (Amendment 1, DR-01).
