@@ -1,0 +1,33 @@
+{# The account panel: a native <details>, so it opens without JavaScript. Its name is read
+   aloud in full; what is drawn is the initials, or "Menu" on a narrow screen. Everything in
+   it that says who is signed in came from the gateway. #}
+<details class="account">
+  <summary>
+    <span class="avatar wide" aria-hidden="true">{{ account.initials }}</span>
+    <span class="iconbtn menu-btn">{{ t.menu }}</span>
+    <span class="visually-hidden">{{ account.label }}</span>
+  </summary>
+  <div class="panel">
+    <section>
+      <div class="who-am-i">
+        <strong>{{ account.name }}</strong>
+        <span class="muted">{{ account.role }}</span>
+      </div>
+    </section>
+    <section>
+      <div class="prow"><span>{{ t.language }}</span>{% include "_language.html" %}</div>
+      <div class="prow"><span>{{ t.theme }}</span>{% include "_theme.html" %}</div>
+    </section>
+    <section>
+      <form method="post" action="{{ extend_action }}">
+        {% include "_csrf.html" %}
+        <input type="hidden" name="next" value="{{ next_path }}">
+        <button class="signout" type="submit">{{ t.stay_signed_in }}</button>
+      </form>
+      <form method="post" action="{{ sign_out_action }}">
+        {% include "_csrf.html" %}
+        <button class="signout" type="submit">{{ t.sign_out }}</button>
+      </form>
+    </section>
+  </div>
+</details>

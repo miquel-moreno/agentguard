@@ -101,9 +101,10 @@ def test_a_post_without_an_origin_or_with_two_is_refused(app: ConsoleApp) -> Non
 
 
 def test_every_post_needs_the_origin_before_anything_else(app: ConsoleApp) -> None:
-    for target in (SIGN_IN, "/no-such-page", "/healthz"):
+    posts = ("sign-in", "sign-out", "password", "session/extend", "theme")
+    for target in (*(f"/es/{path}" for path in posts), "/no-such-page", "/healthz"):
         assert call(app, "POST", target).status == 403
-        assert call(app, "POST", target, [("origin", ORIGIN)]).status in (404, 405)
+        assert call(app, "POST", target, [("origin", ORIGIN)]).status in (303, 404, 405, 415)
 
 
 def test_a_get_needs_no_origin(app: ConsoleApp) -> None:
@@ -111,7 +112,7 @@ def test_a_get_needs_no_origin(app: ConsoleApp) -> None:
     assert call(app, "GET", SIGN_IN, [("origin", "http://evil.example")]).status == 200
 
 
-# --- the session cookie's contract (for TASK-042) -----------------------------------------
+# --- the session cookie's contract --------------------------------------------------------
 
 
 def _attributes(value: str) -> tuple[str, set[str]]:
@@ -189,7 +190,24 @@ def test_an_immutable_static_file_never_carries_a_cookie(app: ConsoleApp) -> Non
     assert call(app, "GET", app.static_files.url("tokens.css"), TWO).all("set-cookie") == []
 
 
-def test_one_cookie_changes_nothing_yet(app: ConsoleApp) -> None:
-    """No session exists in TASK-039: a single cookie is neither used nor cleared."""
+def test_the_sign_in_page_neither_uses_nor_clears_a_cookie(app: ConsoleApp) -> None:
     one = [("cookie", f"ag_console={secrets.token_urlsafe(32)}")]
     assert call(app, "GET", SIGN_IN, one).all("set-cookie") == []
+
+
+def test_the_first_page_depends_on_the_cookies_form_only(app: ConsoleApp) -> None:
+    """`/` reads no session: with a token it leads to the page that checks it."""
+    one = [("cookie", f"ag_console={secrets.token_urlsafe(32)}")]
+    assert call(app, "GET", "/", one).one("location") == "/es/"
+    for other in ([], [("cookie", "ag_console=short")], TWO):
+        assert call(app, "GET", "/", other).one("location") == SIGN_IN
+
+
+def test_every_token_a_request_carries_is_presented() -> None:
+    first, second = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    raw = [
+        (b"cookie", f"ag_console={first}; ag_console={second}; ag_console=short".encode()),
+        (b"cookie", f"ag_console={first}; ag_theme=dark".encode()),
+    ]
+    assert cookies.presented_tokens(Headers(raw=raw)) == [first, second]
+    assert cookies.presented_tokens(Headers(raw=[])) == []

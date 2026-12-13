@@ -1,5 +1,5 @@
-"""Helpers for the console's unit tests (TASK-039): no network and no database (the store is
-replaced by a fake; TASK-041).
+"""Helpers for the console's unit tests (TASK-039): no network and no database (the store and
+the gateway are replaced by fakes; TASK-041, TASK-042).
 
 `call` drives the ASGI app directly, so a test controls every header byte: a missing or
 repeated `Host`, two `Cookie` headers, the body kept for `HEAD`. Tokens are generated when
@@ -17,7 +17,12 @@ from starlette.types import ASGIApp, Message, Scope
 
 from agentguard.config import Settings
 from agentguard.console.app import ConsoleApp, create_app
-from agentguard.console.session import SessionLookup, no_session
+from tests.unit.console.fakes import (
+    CountingHasher,
+    FakeGateway,
+    MemoryDatabase,
+    fake_passwords,
+)
 
 HOST = "127.0.0.1:8002"
 ORIGIN = f"http://{HOST}"
@@ -35,10 +40,6 @@ class FakeGatewayProbe:
         if self.error is not None:
             raise self.error
         return self.up
-
-
-class FakeDatabase(FakeGatewayProbe):
-    """The console's store, as far as `/readyz` uses it."""
 
 
 def database_url(login: str = "console_app") -> SecretStr:
@@ -60,14 +61,16 @@ def settings(**changes: object) -> Settings:
 def console(
     *,
     probe: FakeGatewayProbe | None = None,
-    database: FakeDatabase | None = None,
-    session_lookup: SessionLookup = no_session,
+    database: MemoryDatabase | None = None,
+    gateway: FakeGateway | None = None,
+    hasher: CountingHasher | None = None,
 ) -> ConsoleApp:
     return create_app(
         settings(),
         gateway_probe=probe or FakeGatewayProbe(),
-        database=database or FakeDatabase(),
-        session_lookup=session_lookup,
+        gateway=gateway or FakeGateway(),
+        database=database or MemoryDatabase(),
+        passwords=fake_passwords(hasher or CountingHasher()),
     )
 
 
@@ -89,7 +92,7 @@ class Answer:
         return self.body.decode("utf-8")
 
 
-def call(
+async def acall(
     app: ASGIApp,
     method: str,
     target: str,
@@ -98,6 +101,7 @@ def call(
     *,
     host: str | None = HOST,
     chunk: int = 65536,
+    peer: str = "203.0.113.7",
 ) -> Answer:
     """One request. `host=None` sends no `Host`; `target` may have a query and escapes."""
     raw_path, _, query = target.partition("?")
@@ -114,7 +118,7 @@ def call(
         "query_string": query.encode("ascii"),
         "root_path": "",
         "headers": [(n.encode("latin-1"), v.encode("latin-1")) for n, v in sent],
-        "client": ("203.0.113.7", 50000),
+        "client": (peer, 50000),
         "server": ("0.0.0.0", 8002),  # noqa: S104 - what the container's listener reports
     }
     chunks = [body[i : i + chunk] for i in range(0, len(body), chunk)] or [b""]
@@ -130,7 +134,7 @@ def call(
     async def send(message: Message) -> None:
         outgoing.append(message)
 
-    asyncio.run(app(scope, receive, send))
+    await app(scope, receive, send)
     [start] = [m for m in outgoing if m["type"] == "http.response.start"]
     content = b"".join(m.get("body", b"") for m in outgoing if m["type"] == "http.response.body")
     return Answer(
@@ -140,12 +144,33 @@ def call(
     )
 
 
+def call(
+    app: ASGIApp,
+    method: str,
+    target: str,
+    headers: Headers = (),
+    body: bytes = b"",
+    *,
+    host: str | None = HOST,
+    chunk: int = 65536,
+    peer: str = "203.0.113.7",
+) -> Answer:
+    return asyncio.run(acall(app, method, target, headers, body, host=host, chunk=chunk, peer=peer))
+
+
 def post_form(
     app: ASGIApp,
     target: str,
     fields: Sequence[tuple[str, str]],
     headers: Headers = (("origin", ORIGIN),),
+    *,
+    peer: str = "203.0.113.7",
 ) -> Answer:
     body = urlencode(fields).encode("ascii")
     sent = [("content-type", FORM), ("content-length", str(len(body))), *headers]
-    return call(app, "POST", target, sent, body)
+    return call(app, "POST", target, sent, body, peer=peer)
+
+
+def session_headers(token: str) -> list[tuple[str, str]]:
+    """What a signed-in browser sends with a form."""
+    return [("origin", ORIGIN), ("cookie", f"ag_console={token}")]

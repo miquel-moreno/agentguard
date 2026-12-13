@@ -5,8 +5,10 @@ tests/unit/console/test_console_catalogue.py compares keys, placeholders and the
 statuses, and refuses HTML. Templates contain no literal text. Spanish uses `tú`.
 
 The strings of the header, the sign-in page and the selectors are the approved ones
-(docs/design/v0.2/copy/signin.json, states.json, as amended). The skip link, the link back
-to the sign-in page and the error pages have no approved copy: they were written here.
+(docs/design/v0.2/copy/signin.json, states.json, as amended; "session ended" is
+AMENDMENTS.md §11). The skip link, the links back, the error pages, the greeting and the
+password page have no approved copy: they were written here. The approved "Revisora · acme"
+names one person's gender, which the console does not know: it says "Persona revisora".
 """
 
 from collections.abc import Mapping
@@ -42,6 +44,28 @@ class Strings:
     reviewers_only: str
     go_to_sign_in: str
     reference: str
+    # TASK-042. A `{name}` is filled by `pages`, then escaped by the template like any text.
+    sign_in_failed: str
+    sign_in_wait: str
+    session_ended: str
+    home: str
+    go_home: str
+    greeting: str  # {name}
+    session_ends: str  # {time}
+    menu: str
+    account_and_preferences: str  # {name}
+    reviewer_role: str  # {tenant}
+    stay_signed_in: str
+    sign_out: str
+    password_title: str
+    password_lead_temporary: str
+    password_lead: str
+    password_rules: tuple[str, ...]  # {minimum}, {maximum} in the first one
+    current_password: str
+    new_password: str
+    confirm_password: str
+    save_password: str
+    password_refusals: Mapping[str, str]  # passwords.Refusal and credentials.ChangeRefusal
     errors: Mapping[int, ErrorText]
 
 
@@ -68,6 +92,49 @@ _ES: Final = Strings(
     reviewers_only="Solo para revisores. Las cuentas las crea un operador.",
     go_to_sign_in="Ir a la página de entrada",
     reference="Referencia",
+    sign_in_failed="No se ha podido iniciar sesión. Revisa el usuario y la contraseña.",
+    sign_in_wait="Demasiados intentos fallidos. Espera unos minutos y vuelve a intentarlo.",
+    session_ended=(
+        "Tu sesión ha terminado. Si estabas decidiendo una petición, comprueba su estado en el "
+        "Historial antes de volver a decidir; si no puedes verla, su resultado es desconocido: "
+        "avisa a tu operador."
+    ),
+    home="Inicio",
+    go_home="Ir al inicio",
+    greeting="Hola, {name}",
+    session_ends="Tu sesión termina a las {time}.",
+    menu="Menú",
+    account_and_preferences="Cuenta y preferencias de {name}",
+    reviewer_role="Persona revisora · {tenant}",
+    stay_signed_in="Seguir conectado",
+    sign_out="Cerrar sesión",
+    password_title="Elige tu contraseña",  # noqa: S106 - a heading
+    password_lead_temporary=(  # noqa: S106 - a sentence
+        "La contraseña que te dio tu operador es temporal. Elige la tuya para continuar."
+    ),
+    password_lead="Al cambiarla se cierran todas tus sesiones y se abre una nueva aquí.",  # noqa: S106
+    password_rules=(
+        "Tiene entre {minimum} y {maximum} caracteres. Una frase larga vale.",
+        "No es una contraseña muy común ni un solo carácter repetido.",
+        "No contiene tu usuario.",
+        "Es distinta de la actual.",
+    ),
+    current_password="Contraseña actual",  # noqa: S106 - a field's label
+    new_password="Contraseña nueva",  # noqa: S106 - a field's label
+    confirm_password="Repite la contraseña nueva",  # noqa: S106 - a field's label
+    save_password="Guardar contraseña",  # noqa: S106 - a button
+    password_refusals={
+        "CURRENT_IS_WRONG": "La contraseña actual no es correcta.",
+        "CONFIRMATION_DIFFERS": "Las dos contraseñas nuevas no coinciden.",
+        "SAME_AS_CURRENT": "La contraseña nueva es igual que la actual. Elige otra.",
+        "NOT_TEXT": "La contraseña tiene un carácter que no podemos leer. Elige otra.",
+        "TOO_SHORT": "La contraseña es demasiado corta.",
+        "TOO_LONG": "La contraseña es demasiado larga.",
+        "TOO_MANY_BYTES": "La contraseña ocupa demasiado. Usa menos símbolos especiales.",
+        "REPEATED_CHARACTER": "La contraseña es un solo carácter repetido. Elige otra.",
+        "COMMON": "Esa contraseña es muy común y fácil de adivinar. Elige otra.",
+        "CONTAINS_LOGIN_NAME": "La contraseña contiene tu usuario. Elige otra.",
+    },
     errors={
         400: ErrorText(
             "No hemos podido leer la petición",
@@ -124,6 +191,48 @@ _EN: Final = Strings(
     reviewers_only="Reviewers only. Accounts are created by an operator.",
     go_to_sign_in="Go to the sign-in page",
     reference="Reference",
+    sign_in_failed="Could not sign you in. Check your username and password.",
+    sign_in_wait="Too many failed attempts. Wait a few minutes and try again.",
+    session_ended=(
+        "Your session ended. If you were deciding a request, check its status in History before "
+        "deciding again; if you cannot see it, its outcome is unknown: tell your operator."
+    ),
+    home="Home",
+    go_home="Go to the home page",
+    greeting="Hello, {name}",
+    session_ends="Your session ends at {time}.",
+    menu="Menu",
+    account_and_preferences="Account and preferences for {name}",
+    reviewer_role="Reviewer · {tenant}",
+    stay_signed_in="Stay signed in",
+    sign_out="Sign out",
+    password_title="Choose your password",  # noqa: S106 - a heading
+    password_lead_temporary=(  # noqa: S106 - a sentence
+        "The password your operator gave you is temporary. Choose your own to continue."
+    ),
+    password_lead="Changing it closes all your sessions and opens a new one here.",  # noqa: S106
+    password_rules=(
+        "It has {minimum} to {maximum} characters. A long phrase works well.",
+        "It is not a very common password, nor one repeated character.",
+        "It does not contain your username.",
+        "It is different from your current one.",
+    ),
+    current_password="Current password",  # noqa: S106 - a field's label
+    new_password="New password",  # noqa: S106 - a field's label
+    confirm_password="Repeat the new password",  # noqa: S106 - a field's label
+    save_password="Save password",  # noqa: S106 - a button
+    password_refusals={
+        "CURRENT_IS_WRONG": "The current password is not correct.",
+        "CONFIRMATION_DIFFERS": "The two new passwords are not the same.",
+        "SAME_AS_CURRENT": "The new password is the same as the current one. Choose another.",
+        "NOT_TEXT": "The password has a character we cannot read. Choose another.",
+        "TOO_SHORT": "The password is too short.",
+        "TOO_LONG": "The password is too long.",
+        "TOO_MANY_BYTES": "The password takes too much space. Use fewer special symbols.",
+        "REPEATED_CHARACTER": "The password is one repeated character. Choose another.",
+        "COMMON": "That password is very common and easy to guess. Choose another.",
+        "CONTAINS_LOGIN_NAME": "The password contains your username. Choose another.",
+    },
     errors={
         400: ErrorText(
             "We could not read the request",

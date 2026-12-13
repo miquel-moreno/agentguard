@@ -1,34 +1,27 @@
-{% extends "base.html" %}
+{% extends "auth.html" %}
 {% block title %}{{ [t.sign_in_title, t.brand] | join(" · ") }}{% endblock %}
-{% block body %}
-<div class="auth">
-  <header class="auth-top">{% include "_preferences.html" %}</header>
-  <main id="content" class="auth-mid" tabindex="-1">
-    <div class="auth-col">
-      <div class="lockup">
-        <img class="logo-light" src="{{ static('actarven-wordmark-original.png') }}" width="173" height="44" alt="{{ t.brand }}">
-        <img class="logo-dark" src="{{ static('actarven-wordmark-original-on-dark.png') }}" width="173" height="44" alt="{{ t.brand }}">
-      </div>
-      <form class="auth-card" method="post" action="{{ sign_in_path }}">
-        <div>
-          <h1>{{ t.sign_in_title }}</h1>
-          <p class="lead">{{ t.sign_in_lead }}</p>
-        </div>
-        <div class="field">
-          <label for="login">{{ t.username }}</label>
-          <input id="login" name="login" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" required>
-        </div>
-        <div class="field">
-          <label for="password">{{ t.password }}</label>
-          <input id="password" name="password" type="password" autocomplete="current-password" required>
-        </div>
-        <button class="btn btn-primary" type="submit">{{ t.sign_in }}</button>
-      </form>
-      <div class="auth-foot">
-        <span class="pill">{{ t.demo_pill }}</span>
-        <span>{{ t.reviewers_only }}</span>
-      </div>
-    </div>
-  </main>
-</div>
+{% block card %}
+<form class="auth-card" method="post" action="{{ sign_in_path }}">
+  <div>
+    <h1>{{ t.sign_in_title }}</h1>
+    <p class="lead">{{ t.sign_in_lead }}</p>
+  </div>
+  {% if notice %}
+  <p class="banner {% if notice.is_error %}c-no{% else %}c-warn{% endif %}" role="alert">{{ notice.text }}</p>
+  {% endif %}
+  <input type="hidden" name="next" value="{{ home_path }}">
+  <div class="field">
+    <label for="login">{{ t.username }}</label>
+    <input id="login" name="login" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" required>
+  </div>
+  <div class="field">
+    <label for="password">{{ t.password }}</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required>
+  </div>
+  <button class="btn btn-primary" type="submit">{{ t.sign_in }}</button>
+</form>
+{% endblock %}
+{% block foot %}
+<span class="pill">{{ t.demo_pill }}</span>
+<span>{{ t.reviewers_only }}</span>
 {% endblock %}

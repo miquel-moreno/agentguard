@@ -76,13 +76,13 @@ class Row:
 ROUTE_MATRIX: Final[tuple[Row, ...]] = (
     Row("GET", "/", Auth.NONE),
     Row("GET", "/{lang}/sign-in", Auth.NONE),
-    Row("POST", "/{lang}/sign-in", Auth.NONE, Csrf.ORIGIN, "TASK-042"),
-    Row("POST", "/{lang}/sign-out", Auth.ANY_SESSION, Csrf.ORIGIN_AND_TOKEN, "TASK-042"),
-    Row("GET", "/{lang}/password", Auth.ANY_SESSION, planned_in="TASK-042"),
-    Row("POST", "/{lang}/password", Auth.ANY_SESSION, Csrf.ORIGIN_AND_TOKEN, "TASK-042"),
-    Row("POST", "/{lang}/session/extend", Auth.SESSION, Csrf.ORIGIN_AND_TOKEN, "TASK-042"),
+    Row("POST", "/{lang}/sign-in", Auth.NONE, Csrf.ORIGIN),
+    Row("POST", "/{lang}/sign-out", Auth.ANY_SESSION, Csrf.ORIGIN_AND_TOKEN),
+    Row("GET", "/{lang}/password", Auth.ANY_SESSION),
+    Row("POST", "/{lang}/password", Auth.ANY_SESSION, Csrf.ORIGIN_AND_TOKEN),
+    Row("POST", "/{lang}/session/extend", Auth.SESSION, Csrf.ORIGIN_AND_TOKEN),
     Row("POST", "/{lang}/theme", Auth.ANY, Csrf.ORIGIN_AND_SESSION_TOKEN),
-    Row("GET", "/{lang}/", Auth.SESSION, planned_in="TASK-045"),
+    Row("GET", "/{lang}/", Auth.SESSION),  # the shell (TASK-042); its counts: TASK-045
     Row("GET", "/{lang}/approvals", Auth.SESSION, planned_in="TASK-043"),
     Row("GET", "/{lang}/approvals/{id}", Auth.SESSION, planned_in="TASK-043"),
     Row("GET", "/{lang}/approvals/{id}/approve", Auth.SESSION, planned_in="TASK-044"),
@@ -125,3 +125,19 @@ def safe_next(value: str) -> str | None:
     if _NEXT.fullmatch(value) is None:
         return None
     return value if any(row.method == "GET" for row in implemented_rows(value)) else None
+
+
+def safe_next_after_sign_in(value: str) -> str | None:
+    """As `safe_next`, and a page that needs a session: after a sign-in, the sign-in page,
+    `/healthz` or a static file is no place to go."""
+    if safe_next(value) is None:
+        return None
+    signed_in = (Auth.SESSION, Auth.ANY_SESSION)
+    return value if any(row.auth in signed_in for row in implemented_rows(value)) else None
+
+
+def auth_of(method: str, path: str) -> Auth:
+    """The "Auth" of one row. The routes take their session check from here, so that the
+    matrix is what is enforced and not a copy of it."""
+    [auth] = [row.auth for row in ROUTE_MATRIX if (row.method, row.path) == (method, path)]
+    return auth

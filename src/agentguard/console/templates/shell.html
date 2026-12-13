@@ -1,15 +1,22 @@
-{# The page with the console's header. There is no navigation, tenant or account menu yet:
-   they belong to a session (TASK-042, TASK-043). #}
+{# The page with the console's header. With an account (a page that asked the gateway who is
+   signed in) it has the tenant and the account panel; an error page never has them. The
+   navigation stays out until its pages exist (TASK-043). #}
 {% extends "base.html" %}
 {% block body %}
-<header class="hdr hdr-anonymous">
-  <a class="brand" href="{{ sign_in_path }}">
+<header class="hdr{% if not account %} hdr-anonymous{% endif %}">
+  <a class="brand" href="{{ start_path }}">
     <img class="logo-light" src="{{ static('actarven-wordmark-original.png') }}" width="102" height="26" alt="{{ t.brand }}">
     <img class="logo-dark" src="{{ static('actarven-wordmark-original-on-dark.png') }}" width="102" height="26" alt="{{ t.brand }}">
   </a>
   <div class="util">
+    {% if account %}
+    <span class="tenant">{{ account.tenant }}</span>
+    <span class="pill">{{ t.demo_pill }}</span>
+    {% include "_account.html" %}
+    {% else %}
     <span class="pill">{{ t.demo_pill }}</span>
     {% include "_preferences.html" %}
+    {% endif %}
   </div>
 </header>
 <main id="content" class="main" tabindex="-1">

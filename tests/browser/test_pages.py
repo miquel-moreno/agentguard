@@ -1,7 +1,6 @@
 """The sign-in shell, the error pages, the selectors and the headers, as a browser sees them
-(TASK-040 §5.1). The `visit` fixture also fails any of these tests on a CSP violation."""
-
-import secrets
+(TASK-040 §5.1). The `visit` fixture also fails any of these tests on a CSP violation. A failed
+sign-in is in `test_screenshots.py`, and everything with a session in `test_sessions.py`."""
 
 import pytest
 
@@ -123,19 +122,3 @@ def test_an_unknown_page_is_the_fixed_404(open_view: OpenView, view: View) -> No
     assert_error_page(visitor, response, 404)
     assert visitor.chosen_theme() == view.theme
     assert_logo(visitor, ".brand", view.theme)
-
-
-@every_view
-def test_the_sign_in_form_is_a_405_until_accounts_exist(open_view: OpenView, view: View) -> None:
-    visitor = open_view(view)
-    page, strings = visitor.page, visitor.strings
-    page.get_by_label(strings.username, exact=True).fill("synthetic-reviewer")
-    page.get_by_label(strings.password, exact=True).fill(secrets.token_urlsafe(16))
-    with page.expect_navigation() as navigation:
-        page.get_by_role("button", name=strings.sign_in, exact=True).click()
-    response = navigation.value
-    assert response is not None
-    assert response.request.method == "POST"
-    assert response.header_value("allow") == "GET, HEAD"
-    assert_error_page(visitor, response, 405)
-    assert visitor.chosen_theme() == view.theme

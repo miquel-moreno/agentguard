@@ -18,6 +18,7 @@ from agentguard.config import (
     SERVICE_SECRETS,
     Settings,
     optional_console_token,
+    refuse_changed_session_durations,
     refuse_debug_outside_dev_or_test,
     refuse_development_secrets,
     refuse_test_hooks_outside_test,
@@ -37,6 +38,7 @@ def create_app(
     refuse_debug_outside_dev_or_test(resolved)  # debug only with AGENTGUARD_ENV=dev|test
     # prod: no development secret
     refuse_development_secrets(resolved, (*SERVICE_SECRETS, *CONSOLE_SECRETS))
+    refuse_changed_session_durations(resolved)  # prod: the default console session durations
     console_token = optional_console_token(resolved)  # absent: no console route (ADR-004 §3)
     client: ExecutorClient = (
         executor_client

@@ -143,11 +143,11 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   Public name Actarven at the v0.2 publication (brand only). The evidence clarification
   `docs/evidence/2026-12-12_P4-B3_clarification.md`. v0.1.1 = `c4d301a` (TASK-036).
 
-## v0.2 rules (TASK-037 on; `docs/adr/ADR-004-reviewer-console.md`, Accepted with Amendments 1, 2 and 3)
+## v0.2 rules (TASK-037 on; `docs/adr/ADR-004-reviewer-console.md`, Accepted with Amendments 1 to 4)
 **Console skeleton (TASK-039)**, `src/agentguard/console/`: `python -m agentguard.serve console
 --host 0.0.0.0 --port 8002` (compose service `console`, image target `console`, uv group
-`console`; `http://127.0.0.1:8002/` after `sudo docker compose up -d`, owner). No sign-in or data
-yet; the database is used by `/readyz` only; the sign-in `POST` is a 405 until TASK-042. A route exists only if
+`console`; `http://127.0.0.1:8002/` after `sudo docker compose up -d`, owner). No request data
+yet (TASK-043). A route exists only if
 `routes_matrix.ROUTE_MATRIX` has its row as `implemented` **and** it is mounted in `app.py` (a
 test compares both, and the ADR's table). The gateway's console routes go on the `router` of
 `agentguard/api/console.py`. The shared outermost layer is `agentguard.asgi`. Visible text only
@@ -164,12 +164,26 @@ create|disable|reset|purge …`. **Agents never run the account CLI** (it prints
 password never goes into evidence, a report or a chat. The login `console_app` has nothing in
 `public`; only `console/store.py` may import `agentguard.db`, and only the names in `STORE_NAMES`
 (`test_console_packaging.py`). Passwords: `console/passwords.py` (our Argon2id constants; make one
-`new_password_gate()` per process; `BUSY` → 503); never call it a NIST-compliant list. Sessions and
-throttle are a schema only until TASK-042; the purge never deletes a row with 100 or more failures,
+`new_password_gate()` per process; `BUSY` → 503); never call it a NIST-compliant list. The purge never deletes a row with 100 or more failures,
 so a `source` counter must stay below 100. Events `console_account.*`: actor `operator-cli`,
 payload exactly `{account_id, reviewer_id}`. Settings `AGENTGUARD_CONSOLE_DB_PASSWORD` (migrate,
 `bootstrap-logins`, tests) and `AGENTGUARD_CONSOLE_DATABASE_URL` (console only, login `console_app`).
 Integration tests `test_console_accounts.py`, `test_console_roles.py`.
+
+**Sign-in and sessions (TASK-042)**, `docs/ARCHITECTURE.md` ("Sign-in and sessions"), ADR-004
+Amendment 4. One rule, `domain/sessions.session_refusal`, applied by the console (`app._admit`) and by
+the gateway (`persistence/console_sessions.py`, `api/console.require_console_caller`); never a second
+copy. A route's `Auth` in the matrix decides its admission: mount a page with a session through
+`app._route`. The console passes the reviewer's status as `JUDGED_BY_GATEWAY`: every page for a
+`full` session must ask the gateway, whose 401 ends it. A new gateway console route uses the `router`
+(both credentials) and `ConsoleCaller`. Every form in a page with a session includes `_csrf.html`,
+and every `POST` reads it with `forms.read_post_form`. All failed sign-ins are one answer (403, same
+bytes), with one hash and one write; keep it so. SQL only in `console/store.py`; it has no-op
+`_pause` points, replaced only by `tests/integration/console_support.PausingStore` (never a hook in
+the image). The idle extension locks the row in its own statement first. Settings
+`AGENTGUARD_CONSOLE_SESSION_IDLE_SECONDS`/`_ABSOLUTE_SECONDS` only shorten, refused in prod.
+Integration `test_console_sessions.py` (marker sweep: a new `console.*` table must join it) and
+`test_console_races.py`.
 
 **Browser tests (TASK-040)**, `docs/BROWSER_TESTS.md`: `tests/browser/`, run only by
 `bash scripts/console-browser --docker "sudo docker" [--out DIR] [--keep]` (owner and CI; **agents
@@ -179,7 +193,10 @@ must be added there. The suite imports Playwright/axe only inside fixtures and t
 a service image. Every test runs in es and en; page tests in all 16 views (`every_view`), theme set by
 the form `POST`. The `visit` fixture fails a test on any CSP violation. Chromium has `--no-sandbox`
 in this container only (accepted residual); no custom seccomp profile, capability, port or secret.
-A cookie value or token is never asserted on, printed or written to `browser-out/`.
+A cookie value, token or password is never asserted on, printed or written to `browser-out/`
+(compare digests; type with `Visitor._type`, never `fill`, whose errors repeat the value). Since
+TASK-042 the script makes two accounts (`browser-es`, `browser-en`) and passes their passwords on
+stdin; sessions last 60 s there; the suite makes 20 failed sign-ins and must stay below 30.
 
 Checkpoint 1 held 2026-12-13 on `51c8fe7` (APTO CON CORRECCIONES). Plan TASK-039 to TASK-052, checkpoint 2 after TASK-044 and 3
 after TASK-051 (`docs/ROADMAP.md`, "Phase 5 — v0.2"; the review result cites the old numbers: add

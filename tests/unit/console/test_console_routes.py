@@ -17,7 +17,15 @@ from starlette.routing import Route
 from agentguard.console import headers as security
 from agentguard.console.app import ConsoleApp
 from agentguard.console.routes_matrix import ROUTE_MATRIX, Auth, Csrf, Row, implemented_rows
-from tests.unit.console.support import LANGUAGES, ORIGIN, call, console, post_form
+from tests.unit.console.fakes import MemoryDatabase
+from tests.unit.console.support import (
+    LANGUAGES,
+    ORIGIN,
+    FakeGatewayProbe,
+    call,
+    console,
+    post_form,
+)
 
 ROOT = Path(__file__).resolve().parents[3]
 IMPLEMENTED = [row for row in ROUTE_MATRIX if row.implemented]
@@ -101,13 +109,19 @@ def test_what_this_task_implements() -> None:
     assert [_id(row) for row in IMPLEMENTED] == [
         "GET /",
         "GET /{lang}/sign-in",
+        "POST /{lang}/sign-in",
+        "POST /{lang}/sign-out",
+        "GET /{lang}/password",
+        "POST /{lang}/password",
+        "POST /{lang}/session/extend",
         "POST /{lang}/theme",
+        "GET /{lang}/",
         "GET /static/{digest}/{name}",
         "GET /healthz",
         "GET /readyz",
     ]
     assert all(row.status == "implemented" for row in IMPLEMENTED)
-    assert all(re.fullmatch(r"planned \(TASK-04[2-8]\)", row.status) for row in PLANNED)
+    assert all(re.fullmatch(r"planned \(TASK-04[3-8]\)", row.status) for row in PLANNED)
 
 
 def test_every_post_has_a_csrf_rule_and_no_get_has_one() -> None:
@@ -137,26 +151,23 @@ def test_a_planned_row_is_not_there_yet(app: ConsoleApp, row: Row, language: str
     _assert_page_headers(answer.headers)
 
 
-def test_the_sign_in_post_is_a_405_until_task_042(app: ConsoleApp) -> None:
-    for language in LANGUAGES:
-        answer = post_form(app, f"/{language}/sign-in", [("login", "a"), ("password", "b")])
-        assert (answer.status, answer.one("allow")) == (405, "GET, HEAD")
-
-
 # --- methods ------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("method", METHODS)
-@pytest.mark.parametrize("row", IMPLEMENTED, ids=_id)
-def test_the_methods_of_every_route(app: ConsoleApp, row: Row, method: str) -> None:
-    answer = call(app, method, _target(app, row), [("origin", ORIGIN)])
-    allowed = {"GET", "HEAD"} if row.method == "GET" else {row.method}
+@pytest.mark.parametrize("path", dict.fromkeys(row.path for row in IMPLEMENTED))
+def test_the_methods_of_every_route(app: ConsoleApp, path: str, method: str) -> None:
+    rows = [row for row in IMPLEMENTED if row.path == path]
+    allowed = {row.method for row in rows}
+    allowed |= {"HEAD"} if "GET" in allowed else set()
+    answer = call(app, method, _target(app, rows[0]), [("origin", ORIGIN)])
     if method in allowed:
-        assert answer.status in (200, 302, 415)  # 415: the theme form without a body
+        # 303: the sign-in page, without a session. 415: a form without a content type.
+        assert answer.status in (200, 302, 303, 415)
     else:
         assert answer.status == 405
         assert answer.one("allow") == ", ".join(sorted(allowed))
-    assert (answer.body == b"") == (method == "HEAD" or answer.status == 302)
+    assert (answer.body == b"") == (method == "HEAD" or answer.status in (302, 303))
 
 
 @pytest.mark.parametrize("row", [r for r in IMPLEMENTED if r.method == "GET"], ids=_id)
@@ -278,13 +289,13 @@ def test_a_malformed_id_is_the_same_404(app: ConsoleApp) -> None:
 
 
 def test_healthz_and_readyz(app: ConsoleApp) -> None:
-    from tests.unit.console.support import FakeDatabase, FakeGatewayProbe
-
     assert call(app, "GET", "/healthz").text == '{"status":"ok"}'
     assert call(app, "GET", "/readyz").text == '{"status":"ready"}'
     bodies = set()
     for gateway, database in ((False, True), (True, False), (False, False)):
-        down = console(probe=FakeGatewayProbe(up=gateway), database=FakeDatabase(up=database))
+        store = MemoryDatabase()
+        store.up = database
+        down = console(probe=FakeGatewayProbe(up=gateway), database=store)
         answer = call(down, "GET", "/readyz")
         assert answer.status == 503
         assert answer.one("content-type") == "application/problem+json"

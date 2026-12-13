@@ -6,7 +6,7 @@ from collections.abc import Callable
 from zoneinfo import ZoneInfo
 
 import pytest
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
 from agentguard import config, serve
 from agentguard.config import ConfigurationError, Settings
@@ -193,6 +193,42 @@ def test_a_gateway_url_off_the_internal_network_is_refused(url: str) -> None:
     assert str(raised.value) == GATEWAY_URL_MESSAGE
 
 
+# --- the session durations (TASK-042) -----------------------------------------------------
+
+IDLE, ABSOLUTE = "console_session_idle_seconds", "console_session_absolute_seconds"
+
+
+def test_the_default_session_durations() -> None:
+    found = console_config(settings())
+    assert (found.session_idle_seconds, found.session_absolute_seconds) == (1800, 28800)
+
+
+@pytest.mark.parametrize(
+    ("name", "good", "bad"),
+    [(IDLE, (60, 1800), (0, 59, 1801, -1, "x", "")), (ABSOLUTE, (300, 28800), (299, 28801, None))],
+)
+def test_the_range_of_a_duration(
+    name: str, good: tuple[object, ...], bad: tuple[object, ...]
+) -> None:
+    for value in good:
+        assert getattr(console_config(settings(**{name: value})), name.removeprefix("console_"))
+    for value in bad:
+        with pytest.raises(ValidationError):
+            settings(**{name: value})
+
+
+def test_prod_only_starts_with_the_default_durations() -> None:
+    def prod(**changes: object) -> Settings:
+        return settings(env="prod", **changes)
+
+    assert console_config(prod()).session_idle_seconds == 1800
+    assert console_config(prod(**{IDLE: 1800, ABSOLUTE: 28800})) is not None
+    for changed in ({IDLE: 1799}, {IDLE: 60}, {ABSOLUTE: 28799}, {ABSOLUTE: 300}):
+        with pytest.raises(ConfigurationError) as raised:
+            create_app(prod(**changed))
+        assert str(raised.value) == config.SESSION_DURATIONS_MESSAGE
+
+
 def test_debug_and_test_hooks_follow_the_rules_of_the_other_services() -> None:
     with pytest.raises(ConfigurationError) as raised:
         create_app(settings(debug=True, env="prod"))
@@ -236,6 +272,16 @@ def test_the_launcher_starts_the_console(started: list[object]) -> None:
             "AGENTGUARD_CONSOLE_DATABASE_URL",
             "postgresql+psycopg://AGSENTINEL@db/x",
             config.CONSOLE_DATABASE_URL_MESSAGE,
+        ),
+        (
+            "AGENTGUARD_CONSOLE_SESSION_IDLE_SECONDS",
+            "59",
+            "invalid settings: console_session_idle_seconds",
+        ),
+        (
+            "AGENTGUARD_CONSOLE_SESSION_ABSOLUTE_SECONDS",
+            "AGSENTINEL",
+            "invalid settings: console_session_absolute_seconds",
         ),
     ],
 )

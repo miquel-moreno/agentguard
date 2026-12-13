@@ -1,0 +1,7 @@
+{# Links to the same page. A link's accessible name starts with its visible text ("ES"), so
+   that voice control finds it (WCAG 2.5.3). #}
+<nav class="seg" aria-label="{{ t.language }}">
+  {% for link in languages %}
+  <a href="{{ link.href }}" lang="{{ link.code }}" hreflang="{{ link.code }}" aria-label="{{ [link.label, link.name] | join(" · ") }}"{% if link.current %} aria-current="true"{% endif %}>{{ link.label }}</a>
+  {% endfor %}
+</nav>

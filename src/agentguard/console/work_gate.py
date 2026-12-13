@@ -22,7 +22,7 @@ from typing import Final, Protocol
 
 
 class Busy(Enum):
-    """No place in time: the caller did no work (TASK-042 maps it to the 503 page)."""
+    """No place in time: the caller did no work. The answer is the 503 page."""
 
     BUSY = "busy"
 

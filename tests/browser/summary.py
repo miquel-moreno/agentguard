@@ -69,9 +69,18 @@ class Summary:
     accessibility_advisory: list[dict[str, object]] = field(default_factory=list)
     screenshots: list[str] = field(default_factory=list)
     _second_port: list[bool] = field(default_factory=list)
+    _second_port_real: list[bool] = field(default_factory=list)
 
     def record_second_port(self, received: bool) -> None:
         self._second_port.append(received)
+
+    def record_second_port_real(self, received: bool) -> None:
+        self._second_port_real.append(received)
+
+    @property
+    def second_port_receives_real_session_cookie(self) -> bool | None:
+        """The same fact with the cookie of a session that was signed in (TASK-042)."""
+        return any(self._second_port_real) if self._second_port_real else None
 
     @property
     def second_port_receives_session_cookie(self) -> bool | None:
@@ -90,6 +99,9 @@ class Summary:
             "browser": self.browser,
             "chromium_sandbox": False,  # accepted for this test container only (TASK-040)
             "second_port_receives_session_cookie": self.second_port_receives_session_cookie,
+            "second_port_receives_real_session_cookie": (
+                self.second_port_receives_real_session_cookie
+            ),
             "axe_core": self.axe_core,
             "accessibility_blocking": self.accessibility_blocking,
             "accessibility_advisory": self.accessibility_advisory,

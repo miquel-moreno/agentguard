@@ -6,9 +6,23 @@ Layers, outermost first: `RequestGuardMiddleware` (correlation id, catch-all, ac
 shared with the other services), `GateMiddleware` (Host, Origin, route matrix, headers),
 the fixed error pages, the routes. The routes are exactly the implemented rows of
 `routes_matrix.ROUTE_MATRIX`. There is no API documentation route and debug is never on.
+
+**Sessions** (ADR-004 §6, TASK-042). A route whose matrix row needs a session is mounted
+through `_route`, which admits the session first (`_admit`) and only then calls the route.
+In a `POST` the form token is checked before anything else is done with the request.
+
+- no usable session: 303 to the sign-in page; a session cookie is cleared, and if it held
+  a token the page says that the session ended (`?ended=1`, never why);
+- a temporary password's session on a page for full sessions: 303 to the password page;
+- the idle expiry moves (at most once a minute) on the `GET`s and `POST`s that the admitted
+  person makes. Not on `HEAD`, which no person sends; not on a sign-out, which ends the
+  session; and not on static files, health or the theme, which never read the session.
 """
 
 import asyncio
+import uuid
+from collections.abc import Awaitable, Callable, Set
+from datetime import datetime
 from typing import Final
 
 from starlette.exceptions import HTTPException
@@ -20,27 +34,52 @@ from starlette.types import ASGIApp, Scope
 from agentguard.asgi import GuardedFastAPIBase, RequestGuardMiddleware
 from agentguard.config import Settings
 from agentguard.console.cookies import (
+    SESSION_COOKIE,
     THEMES,
     cleared_session_cookie,
+    cookie_values,
+    presented_tokens,
     read_session_cookie,
+    session_cookie,
     theme_cookie,
 )
+from agentguard.console.credentials import Attempt, ChangeRefusal, Credentials, NewSession
 from agentguard.console.forms import read_post_form
 from agentguard.console.gate import GateMiddleware
+from agentguard.console.gateway import (
+    SESSION_ENDED,
+    Gateway,
+    GatewayUnavailableError,
+    HttpGateway,
+)
 from agentguard.console.headers import PAGE_HEADERS, STATIC_HEADERS
 from agentguard.console.language import choose_language
-from agentguard.console.pages import Pages, sign_in_path
+from agentguard.console.pages import Notice, Pages, home_path, password_path, sign_in_path
+from agentguard.console.passwords import Passwords, new_password_gate
 from agentguard.console.readiness import GatewayProbe, HttpGatewayProbe
-from agentguard.console.routes_matrix import safe_next
-from agentguard.console.session import SessionLookup, no_session
+from agentguard.console.routes_matrix import Auth, auth_of, safe_next, safe_next_after_sign_in
+from agentguard.console.session import SessionView, csrf_token, token_hash
 from agentguard.console.settings import ConsoleConfig, console_config
 from agentguard.console.static_files import StaticFiles
-from agentguard.console.store import ConsoleDatabase, console_store
-from agentguard.correlation import get_logger
+from agentguard.console.store import (
+    ConsoleDatabase,
+    Lifetime,
+    StoreUnavailableError,
+    console_store,
+)
+from agentguard.console.work_gate import Busy
+from agentguard.correlation import current_correlation, get_logger
+from agentguard.domain.accounts import SessionKind
+from agentguard.domain.sessions import ANY_KIND, FULL_ONLY, SessionRefusal, session_refusal
 
 logger = get_logger(__name__)
 
 THEME_FIELDS: Final = frozenset({"theme", "next"})
+SIGN_IN_FIELDS: Final = frozenset({"login", "password", "next"})
+PASSWORD_FIELDS: Final = frozenset({"current", "new", "confirm"})
+EXTEND_FIELDS: Final = frozenset({"next"})
+NO_FIELDS: Final[frozenset[str]] = frozenset()
+ENDED_QUERY: Final = "ended=1"
 # If the error page itself cannot be rendered. No markup, both languages.
 _PLAIN_INTERNAL_ERROR: Final = "Error interno. / Internal error.\n"
 _NOT_READY: Final = {
@@ -50,6 +89,20 @@ _NOT_READY: Final = {
     "detail": "The gateway or the database is not reachable.",
 }
 
+type _SessionRoute = Callable[[Request, SessionView], Awaitable[Response]]
+
+
+def _see_other(target: str, set_cookie: str | None = None) -> Response:
+    response = RedirectResponse(target, status_code=303)
+    if set_cookie is not None:
+        response.headers["Set-Cookie"] = set_cookie
+    return response
+
+
+def _correlation_id() -> uuid.UUID:
+    """The request's id; `RequestGuardMiddleware` always started one."""
+    return current_correlation() or uuid.uuid4()
+
 
 class ConsoleApp(GuardedFastAPIBase):
     def __init__(
@@ -57,14 +110,23 @@ class ConsoleApp(GuardedFastAPIBase):
         config: ConsoleConfig,
         *,
         gateway_probe: GatewayProbe,
+        gateway: Gateway,
         database: ConsoleDatabase,
-        session_lookup: SessionLookup,
+        passwords: Passwords,
     ) -> None:
         self.static_files = StaticFiles.load()
-        self.pages = Pages(self.static_files)
+        self.pages = Pages(self.static_files, config.timezone)
         self.gateway_probe = gateway_probe
+        self.gateway = gateway
         self.database = database
-        self.session_lookup = session_lookup
+        self.idle_seconds = config.session_idle_seconds
+        self.credentials = Credentials(
+            database,
+            passwords,
+            new_password_gate(),
+            config.token,
+            Lifetime(config.session_idle_seconds, config.session_absolute_seconds),
+        )
         super().__init__(
             title="Actarven console",
             docs_url=None,
@@ -73,14 +135,22 @@ class ConsoleApp(GuardedFastAPIBase):
             redirect_slashes=False,
             routes=[
                 Route("/", self.root, methods=["GET"]),
-                Route("/{lang}/sign-in", self.sign_in, methods=["GET"]),
+                Route("/{lang}/sign-in", self.sign_in_page, methods=["GET"]),
+                Route("/{lang}/sign-in", self.sign_in, methods=["POST"]),
+                Route("/{lang}/sign-out", self.sign_out, methods=["POST"]),
+                self._route("GET", "/{lang}/password", self.password_page),
+                self._route("POST", "/{lang}/password", self.change_password),
+                self._route("POST", "/{lang}/session/extend", self.extend_session),
                 Route("/{lang}/theme", self.set_theme, methods=["POST"]),
+                self._route("GET", "/{lang}/", self.home),
                 Route("/static/{digest}/{name}", self.static_file, methods=["GET"]),
                 Route("/healthz", self.healthz, methods=["GET"]),
                 Route("/readyz", self.readyz, methods=["GET"]),
             ],
         )
         self.add_exception_handler(HTTPException, self._http_error)
+        self.add_exception_handler(StoreUnavailableError, self._unavailable)
+        self.add_exception_handler(GatewayUnavailableError, self._unavailable)
         self.add_middleware(GateMiddleware, config=config, pages=self.pages)
 
     # --- layers ---------------------------------------------------------------------------
@@ -108,26 +178,180 @@ class ConsoleApp(GuardedFastAPIBase):
             raise exc
         return self.pages.error(request.scope, exc.status_code)
 
+    async def _unavailable(self, request: Request, _exc: Exception) -> Response:
+        """The database or the gateway did not answer. The module that called it logged it."""
+        return self.pages.error(request.scope, 503)
+
+    # --- sessions -------------------------------------------------------------------------
+
+    def _route(self, method: str, path: str, route: _SessionRoute) -> Route:
+        """A route that needs a session, of the kind its row of the matrix says."""
+        kinds = {Auth.SESSION: FULL_ONLY, Auth.ANY_SESSION: ANY_KIND}[auth_of(method, path)]
+
+        async def endpoint(request: Request) -> Response:
+            admitted = await self._admit(request, kinds)
+            if admitted is None:
+                return self._to_sign_in(request)
+            session, refusal = admitted
+            if refusal is SessionRefusal.KIND:
+                return _see_other(password_path(request.path_params["lang"]))
+            if refusal is not None:
+                logger.info("session refused: %s", refusal.value)
+                return self._to_sign_in(request)
+            return await route(request, session)
+
+        return Route(path, endpoint, methods=[method])
+
+    async def _admit(
+        self, request: Request, kinds: Set[SessionKind]
+    ) -> tuple[SessionView, SessionRefusal | None] | None:
+        """The request's session and what is wrong with it; None if there is none."""
+        token = read_session_cookie(request.headers).token
+        if token is None:
+            return None
+        stored = await self.database.session(token_hash(token))
+        if stored is None:
+            return None
+        view = SessionView(
+            token=token,
+            session_id=stored.session_id,
+            account_id=stored.account_id,
+            login_name=stored.login_name,
+            generation=stored.snapshot.generation,
+            kind=stored.snapshot.kind,
+            ends_at=stored.snapshot.idle_expires_at,
+        )
+        return view, session_refusal(stored.snapshot, kinds)
+
+    def _to_sign_in(self, request: Request) -> Response:
+        """For a request without a usable session. `ended=1` only if it had a token, so that
+        a first visit is not told that something ended."""
+        target = sign_in_path(request.path_params["lang"])
+        if read_session_cookie(request.headers).token is not None:
+            return _see_other(f"{target}?{ENDED_QUERY}", cleared_session_cookie())
+        stale = bool(cookie_values(request.headers, SESSION_COOKIE))
+        return _see_other(target, cleared_session_cookie() if stale else None)
+
+    async def _form(
+        self, request: Request, session: SessionView, fields: frozenset[str]
+    ) -> dict[str, str]:
+        return await read_post_form(request, fields, session.csrf_token)
+
+    async def _still_here(self, session: SessionView) -> datetime:
+        """The person did something: move the idle expiry. Returns when the session ends."""
+        moved = await self.database.extend(session.session_id, self.idle_seconds)
+        return session.ends_at if moved is None else moved
+
     # --- routes ---------------------------------------------------------------------------
 
     async def root(self, request: Request) -> Response:
-        """No session exists yet, so every visitor goes to the sign-in page."""
+        """The home page with a session cookie (which checks it), else the sign-in page."""
         language = choose_language(request.headers.getlist("accept-language"))
-        return RedirectResponse(sign_in_path(language), status_code=302)
+        has_token = read_session_cookie(request.headers).token is not None
+        target = home_path(language) if has_token else sign_in_path(language)
+        return RedirectResponse(target, status_code=302)
+
+    async def sign_in_page(self, request: Request) -> Response:
+        ended = request.scope["query_string"] == ENDED_QUERY.encode("ascii")
+        notice = Notice.ENDED if ended else None
+        return self.pages.sign_in(request.scope, request.path_params["lang"], notice)
 
     async def sign_in(self, request: Request) -> Response:
-        return self.pages.sign_in(request.scope, request.path_params["lang"])
+        """No form token: there is no session to bind it to. The exact `Origin` is the
+        defence (ADR-004 §7), and a token that came with the request is never adopted."""
+        language = request.path_params["lang"]
+        form = await read_post_form(request, SIGN_IN_FIELDS, None)
+        result = await self.credentials.sign_in(
+            login=form["login"],
+            password=form["password"],
+            # The peer of the connection. Uvicorn reads no forwarded header (`serve`).
+            peer_address="unknown" if request.client is None else request.client.host,
+            presented_tokens=presented_tokens(request.headers),
+            correlation_id=_correlation_id(),
+        )
+        if isinstance(result, Busy):
+            raise HTTPException(503)
+        if result is Attempt.FAILED:
+            return self.pages.sign_in(request.scope, language, Notice.FAILED, 403)
+        if result is Attempt.WAIT:
+            return self.pages.sign_in(request.scope, language, Notice.WAIT, 429)
+        if result.kind is SessionKind.PASSWORD_CHANGE:
+            target = password_path(language)
+        else:
+            target = safe_next_after_sign_in(form["next"]) or home_path(language)
+        return _see_other(target, session_cookie(result.token))
+
+    async def sign_out(self, request: Request) -> Response:
+        """Mounted without `_route`: a person whose session is over wanted to leave anyway,
+        so there is nothing to tell them. Then the form is not read: it changes nothing."""
+        admitted = await self._admit(request, ANY_KIND)
+        if admitted is not None and admitted[1] is None:
+            session = admitted[0]
+            await self._form(request, session, NO_FIELDS)
+            await self.database.sign_out(session.session_id, _correlation_id())
+        return _see_other(sign_in_path(request.path_params["lang"]), cleared_session_cookie())
+
+    async def password_page(self, request: Request, session: SessionView) -> Response:
+        if request.method == "GET":
+            await self._still_here(session)
+        return self.pages.password(request.scope, request.path_params["lang"], session.kind)
+
+    async def change_password(self, request: Request, session: SessionView) -> Response:
+        language = request.path_params["lang"]
+        form = await self._form(request, session, PASSWORD_FIELDS)
+        await self._still_here(session)
+        result = await self.credentials.change_password(
+            session,
+            current=form["current"],
+            new=form["new"],
+            confirmation=form["confirm"],
+            correlation_id=_correlation_id(),
+        )
+        if isinstance(result, NewSession):
+            return _see_other(home_path(language), session_cookie(result.token))
+        if isinstance(result, Busy):
+            raise HTTPException(503)
+        if result is ChangeRefusal.SESSION_ENDED:
+            return self._to_sign_in(request)
+        return self.pages.password(request.scope, language, session.kind, result, 422)
+
+    async def extend_session(self, request: Request, session: SessionView) -> Response:
+        """ "Stay signed in". The page it returns to shows the session's end."""
+        form = await self._form(request, session, EXTEND_FIELDS)
+        await self._still_here(session)
+        language = request.path_params["lang"]
+        return _see_other(safe_next_after_sign_in(form["next"]) or home_path(language))
+
+    async def home(self, request: Request, session: SessionView) -> Response:
+        """Who is signed in is what the gateway says. It also judges what the console cannot
+        read: whether the reviewer is still active."""
+        ends_at = session.ends_at
+        if request.method == "GET":
+            ends_at = await self._still_here(session)
+        answer = await self.gateway.session(session.token)
+        if answer is SESSION_ENDED:
+            logger.info("session refused by the gateway")
+            return self._to_sign_in(request)
+        return self.pages.home(request.scope, request.path_params["lang"], answer, ends_at)
 
     async def set_theme(self, request: Request) -> Response:
         """Stores the theme and goes back. `next` is followed only if it is a local path of
-        the route matrix (`safe_next`); otherwise the sign-in page."""
-        form = await read_post_form(request, THEME_FIELDS, self.session_lookup(request))
+        the route matrix (`safe_next`); otherwise the first page.
+
+        With a session cookie the form token is required. It comes from the cookie alone, so
+        this route never reads the session and never extends it."""
+        token = read_session_cookie(request.headers).token
+        form = await read_post_form(
+            request,
+            THEME_FIELDS,
+            None if token is None else csrf_token(token),
+            ignore_token=token is None,
+        )
         if form["theme"] not in THEMES:
             raise HTTPException(400)
-        target = safe_next(form["next"]) or sign_in_path(request.path_params["lang"])
-        response = RedirectResponse(target, status_code=303)
-        response.headers["Set-Cookie"] = theme_cookie(form["theme"])
-        return response
+        language = request.path_params["lang"]
+        first_page = sign_in_path(language) if token is None else home_path(language)
+        return _see_other(safe_next(form["next"]) or first_page, theme_cookie(form["theme"]))
 
     async def static_file(self, request: Request) -> Response:
         asset = self.static_files.get(request.path_params["digest"], request.path_params["name"])
@@ -151,16 +375,20 @@ def create_app(
     settings: Settings | None = None,
     *,
     gateway_probe: GatewayProbe | None = None,
+    gateway: Gateway | None = None,
     database: ConsoleDatabase | None = None,
-    session_lookup: SessionLookup = no_session,
+    passwords: Passwords | None = None,
 ) -> ConsoleApp:
-    """The console. Refuses a bad configuration with ConfigurationError (exit 2)."""
+    """The console. Refuses a bad configuration with ConfigurationError (exit 2). The
+    optional parts are for the tests."""
     resolved = settings if settings is not None else Settings()
     config = console_config(resolved)
-    probe = gateway_probe if gateway_probe is not None else HttpGatewayProbe(config.gateway_url)
     return ConsoleApp(
         config,
-        gateway_probe=probe,
+        gateway_probe=(
+            gateway_probe if gateway_probe is not None else HttpGatewayProbe(config.gateway_url)
+        ),
+        gateway=(gateway if gateway is not None else HttpGateway(config.gateway_url, config.token)),
         database=database if database is not None else console_store(resolved),
-        session_lookup=session_lookup,
+        passwords=passwords if passwords is not None else Passwords(),
     )

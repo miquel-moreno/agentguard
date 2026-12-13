@@ -23,9 +23,22 @@ from pathlib import Path
 import pytest
 
 from agentguard.console.cookies import SESSION_COOKIE, theme_cookie
+from agentguard.console.passwords import check_new_password
+from agentguard.console.routes_matrix import LANGUAGES
+from agentguard.domain.accounts import SOURCE_FAILURE_LIMIT
+from agentguard.seed import TENANTS
 from tests.browser.second_port import SecondPort, names_session_cookie
 from tests.browser.summary import Counts, Summary, axe_findings, count, describe
-from tests.browser.support import CONSOLE, browser_cookie, synthetic_session_cookie, views
+from tests.browser.support import (
+    CONSOLE,
+    PEOPLE,
+    Person,
+    browser_cookie,
+    digest,
+    new_password,
+    synthetic_session_cookie,
+    views,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 SUITE = ROOT / "tests" / "browser"
@@ -82,12 +95,64 @@ def test_the_suite_runs_everything_in_both_languages() -> None:
         "test_the_language_links",
         "test_the_theme_survives_a_reload",
         "test_an_unknown_page_is_the_fixed_404",
-        "test_the_sign_in_form_is_a_405_until_accounts_exist",
+        "test_a_failed_sign_in",
         "test_a_form_from_a_second_port_is_refused",
     ):
         assert cases[name] == every, name
-    assert len(cases["test_screenshot"]) == 32
+    for name in ("test_screenshot", "test_screenshot_signed_in"):
+        assert len(cases[name]) == 32  # 2 pages each
     assert len(cases["test_axe_finds_nothing_serious"]) == 16  # 2 pages, 1440 and 390 only
+    for name in ("test_axe_finds_nothing_serious_signed_in", "test_the_keyboard_order_signed_in"):
+        assert len(cases[name]) == 8, name
+
+
+def test_the_order_of_the_tests_with_a_temporary_password() -> None:
+    names = [test_id.partition("[")[0].rpartition("::")[2] for test_id in _collected()]
+    assert names[:2] == ["test_the_first_sign_in"] * 2
+    assert names[-2:] == ["test_no_password_is_in_the_results"] * 2
+    assert len(names) > 100
+
+
+def test_the_suite_makes_fewer_failures_than_one_address_may() -> None:
+    """Everything comes from 127.0.0.1, and a good sign-in does not clear that counter."""
+    counts = collections.Counter(
+        test_id.partition("[")[0].rpartition("::")[2] for test_id in _collected()
+    )
+    failures = (
+        counts["test_a_failed_sign_in"]
+        + 2 * counts["test_a_wrong_password_and_an_unknown_name_look_the_same"]
+    )
+    assert failures == 20 < SOURCE_FAILURE_LIMIT
+    calls = [
+        (path.name, ast.unparse(node.func))
+        for path in sorted(SUITE.glob("test_*.py"))
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.Call)
+    ]
+    assert calls.count(("test_screenshots.py", "visitor.attempt_as_nobody")) == 1
+    assert sum(name.endswith(".attempt_as_nobody") for _, name in calls) == 1
+    # The first sign-in, which is a good one, and the test of the two failures.
+    assert [file for file, name in calls if name.endswith(".attempt")] == ["test_sessions.py"] * 2
+
+
+# --- the people ---------------------------------------------------------------------------
+
+
+def test_a_password_is_never_in_a_repr() -> None:
+    person = Person("browser-es", "reviewer-alice", new_password())
+    person.used.append(new_password())
+    assert len(person.used) == 2
+    shown = any(password in repr(person) for password in person.used)
+    assert not shown
+
+
+def test_the_people_are_reviewers_of_the_seed() -> None:
+    reviewers = {name for tenant in TENANTS for name in tenant.reviewer_names}
+    assert {person.reviewer for person in PEOPLE.values()} <= reviewers
+    assert set(PEOPLE) == set(LANGUAGES)
+    for _ in range(50):  # every password the suite makes is one the console takes
+        for person in PEOPLE.values():
+            assert check_new_password(new_password(), person.login) is None
 
 
 def test_chromium_is_launched_once_and_explicitly_without_its_sandbox() -> None:
@@ -155,6 +220,20 @@ def test_the_listener_notes_the_cookie_and_never_its_value(
         assert not kept
         listener.clear()
         assert listener.seen() == []
+        # A watched token is recognised by its digest, beside any other cookie.
+        other = secrets.token_urlsafe(32)
+        listener.watch(digest(token))
+        for header in (f"a=b; {SESSION_COOKIE}={token}", f"{SESSION_COOKIE}={other}", f"x={token}"):
+            _get(listener, "/", {"Cookie": header})
+        _get(listener, "/")
+        assert [request.watched_cookie for request in listener.seen("/")] == [
+            *(True, False, False, False),
+        ]
+        listener.watch(None)
+        _get(listener, "/")
+        assert listener.seen("/")[-1].watched_cookie is False
+        kept = token in repr(listener.seen()) or token in repr(vars(listener))
+        assert not kept
     output = capfd.readouterr()
     assert output.out + output.err == ""
 
@@ -245,6 +324,8 @@ def test_the_second_port_fact(tmp_path: Path, recorded: list[bool], expected: bo
     summary = Summary(browser="chromium 1.2.3", screenshots=["b.png", "a.png"])
     for received in recorded:
         summary.record_second_port(received)
+    if expected is not None:  # its own field: one fact never stands for the other
+        summary.record_second_port_real(not expected)
     summary.write(tmp_path, Counts(3, 2, 1, 0))
     document = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
     assert document == {
@@ -252,6 +333,7 @@ def test_the_second_port_fact(tmp_path: Path, recorded: list[bool], expected: bo
         "browser": "chromium 1.2.3",
         "chromium_sandbox": False,
         "second_port_receives_session_cookie": expected,
+        "second_port_receives_real_session_cookie": None if expected is None else not expected,
         "axe_core": None,
         "accessibility_blocking": [],
         "accessibility_advisory": [],

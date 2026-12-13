@@ -2,7 +2,10 @@
 
 - arguments: `--docker` is required and has no shell syntax; `--out` and `--keep`;
 - refusals happen before any Docker call: a taken port, an `--out` that is not ours;
-- the order: down, build, up, the host check, the suite, down; `--keep` skips the last one;
+- the order: down, build, up, the host check, the accounts, the suite, the password check,
+  down; `--keep` skips the last one;
+- the temporary passwords (TASK-042) reach the test process, and no argument, file or output;
+  a run that left one in a result or in a log fails;
 - the host check (DR-10) fails, with exit 3 and before the suite, on a wrong console address,
   an unreachable /healthz, or any port that is not bound to 127.0.0.1;
 - the exit code: 0 only if the suite exited 0 and left its summary; every other code of the
@@ -13,15 +16,19 @@
 import http.server
 import json
 import os
+import secrets
 import shutil
 import socket
 import subprocess
 import threading
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
+
+from agentguard.domain.sessions import MIN_SESSION_ABSOLUTE_SECONDS, MIN_SESSION_IDLE_SECONDS
+from tests.browser.support import IDLE_SECONDS, PEOPLE
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "console-browser"
 BASH = shutil.which("bash") or "/bin/bash"
@@ -31,16 +38,31 @@ LOOPBACK = [("app", "127.0.0.1", 8000), ("console", "127.0.0.1", 8002), ("db", "
 # Plays `docker compose …`: one log line per call, canned answers from files next to it.
 FAKE_DOCKER = """#!/bin/bash
 here="$(dirname "$0")"
-echo "$*" >> "$here/calls.log"
+echo "${*//$'\\n'/ }" >> "$here/calls.log"
+cp "$3" "$here/used.env"
 [ -z "${AGENTGUARD_CONSOLE_TOKEN:-}" ] || echo "inherited" >> "$here/calls.log"
 case " $* " in
   *" port console 8002 "*) cat "$here/port.txt" ;;
   *" ps --format json "*) cat "$here/ps.txt" ;;
   *" up "*) exit "$(cat "$here/up.txt")" ;;
+  *" logs "*) cat "$here/logs.txt" ;;
+  *" run --rm -T console-admin "*)
+    case " $* " in
+      *" --login browser-es "*) cat "$here/password-es.txt" ;;
+      *" --login browser-en "*) cat "$here/password-en.txt" ;;
+    esac
+    echo "a message of the CLI" >&2
+    exit "$(cat "$here/account.txt")" ;;
   *" run --rm "*)
     for word in "$@"; do
       case "$word" in *:/out) out="${word%:/out}" ;; esac
     done
+    while [ "$1" != browser ] || [ "$2" != sh ]; do shift; done
+    shift
+    [ "$5" = pytest ] || exit 99
+    # The container's command, as far as the suite: show what its process would be given.
+    "$1" "$2" "$3" "$4" sh -c 'printenv AGENTGUARD_BROWSER_PASSWORD_ES \\
+      AGENTGUARD_BROWSER_PASSWORD_EN; wc -c' >"$here/received.txt"
     cp "$here"/results/* "$out/" 2>/dev/null
     ln -s /etc/hostname "$out/link.png"
     exit "$(cat "$here/suite.txt")" ;;
@@ -179,8 +201,14 @@ class Stack:
     port: str = "127.0.0.1:8002\n"
     ps: str = _ps(LOOPBACK)
     up: int = 0
+    account: int = 0
     suite: int = 0
     summary: bool = True
+    # Made for each test, shaped like the CLI's temporary passwords.
+    password_es: str = field(default_factory=lambda: secrets.token_urlsafe(18))
+    password_en: str = field(default_factory=lambda: secrets.token_urlsafe(18))
+    logs: str = "console-1 | INFO agentguard.access access method=GET\n"
+    result: str = "image"  # what the suite leaves in its screenshot
 
     def run(self, *args: str, path: str = "/healthz") -> subprocess.CompletedProcess[str]:
         tools = self.root / "tools"
@@ -191,7 +219,11 @@ class Stack:
             ("ps.txt", self.ps),
             ("up.txt", str(self.up)),
             ("suite.txt", str(self.suite)),
-            ("results/sign-in-es-light-390.png", "image"),
+            ("account.txt", str(self.account)),
+            ("password-es.txt", self.password_es + "\n"),
+            ("password-en.txt", self.password_en + "\n"),
+            ("logs.txt", self.logs),
+            ("results/sign-in-es-light-390.png", self.result),
         ):
             (tools / name).write_text(text, encoding="utf-8")
         if self.summary:
@@ -209,10 +241,10 @@ class Stack:
         """The Compose commands, without the fixed prefix (checked here)."""
         found = []
         for line in (self.root / "tools" / "calls.log").read_text(encoding="utf-8").splitlines():
-            prefix, separator, command = line.partition(" --profile browser ")
+            prefix, separator, command = line.partition(" --profile browser --profile tools ")
             assert separator, line  # also fails on "inherited": a variable of the shell leaked
             assert prefix.startswith("compose --env-file ")
-            assert prefix.endswith("/empty.env -f compose.yaml -p agentguard-browser")
+            assert prefix.endswith("/sessions.env -f compose.yaml -p agentguard-browser")
             found.append(command.split(" -v /")[0])
         return found
 
@@ -223,10 +255,19 @@ class Stack:
 DOWN = "down -v --remove-orphans"
 START = [
     DOWN,
-    "build migrate executor app console browser",
+    "build migrate executor app console console-admin browser",
     "up -d --wait --wait-timeout 180 console",
 ]
 HOST = ["port console 8002", "ps --format json"]
+CREATE = "run --rm -T console-admin python -m agentguard.cli.accounts create"
+ACCOUNTS = [
+    f"{CREATE} --tenant acme --reviewer reviewer-alice --login browser-es "
+    "--operator console-browser",
+    f"{CREATE} --tenant globex --reviewer reviewer-carol --login browser-en "
+    "--operator console-browser",
+]
+LOGS = "logs --no-color migrate executor app console"  # never db
+SUITE = [*ACCOUNTS, "run --rm -T", LOGS]
 
 
 @pytest.fixture
@@ -237,7 +278,7 @@ def stack(tmp_path: Path, health: str) -> Stack:
 def test_a_whole_run(stack: Stack) -> None:
     result = stack.run()
     assert result.returncode == 0, result.stderr
-    assert stack.calls() == [*START, *HOST, "run --rm -T", DOWN]
+    assert stack.calls() == [*START, *HOST, *SUITE, DOWN]
     # The link made inside the container is not followed and not copied.
     assert stack.out() == {
         *(".console-browser", "host-check.json", "summary.json", "sign-in-es-light-390.png"),
@@ -250,6 +291,72 @@ def test_a_whole_run(stack: Stack) -> None:
     assert {path.name for path in stack.root.iterdir()} == {"tools", "browser-out"}
 
 
+def test_the_passwords_reach_the_test_process_and_nothing_else(stack: Stack) -> None:
+    result = stack.run()
+    tools = stack.root / "tools"
+    received = (tools / "received.txt").read_text(encoding="utf-8").split()
+    given = received == [stack.password_es, stack.password_en, "0"]  # its input: closed
+    assert given
+    shown = result.stdout + result.stderr + (tools / "calls.log").read_text(encoding="utf-8")
+    shown += (tools / "used.env").read_text(encoding="utf-8")
+    shown += "".join(
+        path.read_text(encoding="utf-8") for path in (stack.root / "browser-out").iterdir()
+    )
+    hidden = stack.password_es not in shown and stack.password_en not in shown
+    assert hidden
+
+
+def test_the_stack_has_short_sessions_and_the_defaults_otherwise(stack: Stack) -> None:
+    stack.run()
+    lines = (stack.root / "tools" / "used.env").read_text(encoding="utf-8").splitlines()
+    settings = dict(line.split("=") for line in lines)
+    assert settings == {
+        "AGENTGUARD_CONSOLE_SESSION_IDLE_SECONDS": str(MIN_SESSION_IDLE_SECONDS),
+        "AGENTGUARD_CONSOLE_SESSION_ABSOLUTE_SECONDS": str(MIN_SESSION_ABSOLUTE_SECONDS),
+    }
+    assert IDLE_SECONDS == MIN_SESSION_IDLE_SECONDS  # what the suite waits for
+
+
+def test_the_accounts_are_the_suites(stack: Stack) -> None:
+    stack.run()
+    for command, person in zip(
+        stack.calls()[len(START) + len(HOST) :][:2], PEOPLE.values(), strict=True
+    ):
+        assert f"--reviewer {person.reviewer} --login {person.login} " in command
+
+
+@pytest.mark.parametrize(("account", "printed"), [(1, None), (0, ""), (0, "two\nlines-of-text")])
+def test_an_account_that_cannot_be_made_exits_2(
+    stack: Stack, account: int, printed: str | None
+) -> None:
+    stack.account = account
+    stack.password_es = stack.password_es if printed is None else printed
+    result = stack.run()
+    assert result.returncode == 2
+    assert "the test accounts could not be made" in result.stderr
+    assert "--rm -T -v" not in " ".join(stack.calls()) and stack.calls()[-1] == DOWN
+
+
+@pytest.mark.parametrize("place", ["result", "logs"])
+@pytest.mark.parametrize("whose", ["password_es", "password_en"])
+def test_a_password_that_was_written_anywhere_fails_the_run(
+    stack: Stack, place: str, whose: str
+) -> None:
+    password = getattr(stack, whose)
+    setattr(stack, place, f"agentguard.access {password} x")
+    result = stack.run()
+    assert result.returncode == 1
+    assert "FAIL (password check)" in result.stderr
+    assert stack.out() == {".console-browser", "host-check.json"}  # nothing is copied
+    hidden = password not in result.stdout + result.stderr
+    assert hidden
+
+
+def test_logs_that_cannot_be_read_are_no_pass(stack: Stack) -> None:
+    stack.logs = ""
+    assert stack.run().returncode == 1
+
+
 def test_both_shapes_of_compose_ps(stack: Stack) -> None:
     stack.ps = _ps(LOOPBACK, as_array=True)
     assert stack.run().returncode == 0
@@ -258,7 +365,7 @@ def test_both_shapes_of_compose_ps(stack: Stack) -> None:
 def test_keep_leaves_the_stack_and_says_how_to_remove_it(stack: Stack) -> None:
     result = stack.run("--keep")
     assert result.returncode == 0
-    assert stack.calls() == [*START, *HOST, "run --rm -T"]
+    assert stack.calls() == [*START, *HOST, *SUITE]
     assert "-p agentguard-browser --profile browser down -v" in result.stdout
 
 

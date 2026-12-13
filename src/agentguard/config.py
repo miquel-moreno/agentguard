@@ -30,6 +30,12 @@ from agentguard.domain.reconcile import (
     MAX_RECONCILE_GRACE_SECONDS,
     MIN_RECONCILE_GRACE_SECONDS,
 )
+from agentguard.domain.sessions import (
+    DEFAULT_SESSION_ABSOLUTE_SECONDS,
+    DEFAULT_SESSION_IDLE_SECONDS,
+    MIN_SESSION_ABSOLUTE_SECONDS,
+    MIN_SESSION_IDLE_SECONDS,
+)
 
 # Local-development placeholder only (nothing listens there in the sandbox); real
 # deployments set both URLs.
@@ -92,6 +98,22 @@ class Settings(BaseSettings):
     console_origin: str | None = None
     console_timezone: str = "Europe/Madrid"
     console_gateway_url: str = "http://app:8000"
+    # How long a console session lives without activity, and at most (TASK-042, ADR-004 §6).
+    # The console sets the expiries; the gateway only reads them from the session row, but
+    # it checks the same settings, so that one service cannot run with values the other one
+    # refuses. Out of range -> Settings() raises. Shorter values are for the test and browser
+    # stacks: with AGENTGUARD_ENV=prod only the defaults start
+    # (`refuse_changed_session_durations`).
+    console_session_idle_seconds: int = Field(
+        default=DEFAULT_SESSION_IDLE_SECONDS,
+        ge=MIN_SESSION_IDLE_SECONDS,
+        le=DEFAULT_SESSION_IDLE_SECONDS,
+    )
+    console_session_absolute_seconds: int = Field(
+        default=DEFAULT_SESSION_ABSOLUTE_SECONDS,
+        ge=MIN_SESSION_ABSOLUTE_SECONDS,
+        le=DEFAULT_SESSION_ABSOLUTE_SECONDS,
+    )
 
     # Deployment environment. Only `test` may enable the test pause points.
     env: Literal["dev", "test", "prod"] = "dev"
@@ -138,6 +160,23 @@ def refuse_debug_outside_dev_or_test(settings: Settings) -> None:
     explicit = "env" in settings.model_fields_set
     if settings.debug and not (explicit and settings.env in _DEBUG_ENVS):
         raise ConfigurationError(DEBUG_OUTSIDE_DEV_MESSAGE)
+
+
+SESSION_DURATIONS_MESSAGE: Final = (
+    "with AGENTGUARD_ENV=prod, AGENTGUARD_CONSOLE_SESSION_IDLE_SECONDS must be "
+    f"{DEFAULT_SESSION_IDLE_SECONDS} and AGENTGUARD_CONSOLE_SESSION_ABSOLUTE_SECONDS "
+    f"{DEFAULT_SESSION_ABSOLUTE_SECONDS} (the defaults)"
+)
+
+
+def refuse_changed_session_durations(settings: Settings) -> None:
+    """ConfigurationError (fixed message) if AGENTGUARD_ENV=prod and a session duration is
+    not the default. Called at startup by the console and the gateway (TASK-042)."""
+    if settings.env == "prod" and (
+        settings.console_session_idle_seconds != DEFAULT_SESSION_IDLE_SECONDS
+        or settings.console_session_absolute_seconds != DEFAULT_SESSION_ABSOLUTE_SECONDS
+    ):
+        raise ConfigurationError(SESSION_DURATIONS_MESSAGE)
 
 
 # --- development secrets outside dev/test (TASK-020, external audit M08) -----------------

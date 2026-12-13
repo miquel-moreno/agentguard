@@ -33,6 +33,22 @@
 .hdr-anonymous{height:auto;min-height:60px;flex-wrap:wrap;gap:8px 16px}
 .hdr-anonymous .util{flex-wrap:wrap;gap:8px 16px}
 
+/* the account panel: the approved one, opened by a <details>. It is placed by .hdr, so
+   nothing between them has a position */
+.account summary{list-style:none;cursor:pointer;border-radius:8px}
+.account summary::-webkit-details-marker{display:none}
+.account .panel{white-space:normal}
+.account form:not(.seg){margin:0;display:flex}
+.account .signout{flex:1}
+.who-am-i{display:flex;flex-direction:column;gap:2px;font-size:14px;overflow-wrap:anywhere}
+.visually-hidden{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+
+/* notices and the password page */
+.auth-card .banner{margin:0}
+.auth-foot form{margin:0}
+.rules{margin:0;padding-left:20px;font-size:13px;color:var(--text2)}
+.app a.btn-ghost{color:var(--text);text-decoration:none}
+
 .app a.btn-primary{color:var(--on-accent);text-decoration:none}
 .reference{overflow-wrap:anywhere}
 main:focus{outline:none}

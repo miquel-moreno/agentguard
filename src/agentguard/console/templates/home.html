@@ -1,0 +1,8 @@
+{% extends "shell.html" %}
+{% block title %}{{ [t.home, t.brand] | join(" · ") }}{% endblock %}
+{% block main %}
+<div class="ph">
+  <h1>{{ greeting }}</h1>
+  <p>{{ session_ends }}</p>
+</div>
+{% endblock %}

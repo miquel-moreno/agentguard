@@ -4,7 +4,7 @@
 - AST guard: the console imports no `agentguard` module but its own package, the domain, the
   configuration names it needs, the log configuration, the correlation helpers and the
   shared ASGI layer; and no database or template-marking library. One exception, for
-  `store.py` alone: four names of `agentguard.db` and SQLAlchemy (TASK-041);
+  `store.py` alone: a few names of `agentguard.db` and SQLAlchemy (TASK-041, TASK-042);
 - the same for the running process, transitively, in a fresh interpreter; and the gateway
   and the executor start without the template engine;
 - the dependency group and the image stages;
@@ -45,6 +45,7 @@ ALLOWED_CONFIG_NAMES = {
     "CONSOLE_SECRETS",
     "ConfigurationError",
     "Settings",
+    "refuse_changed_session_durations",
     "refuse_debug_outside_dev_or_test",
     "refuse_development_secrets",
     "refuse_test_hooks_outside_test",
@@ -58,7 +59,7 @@ ALLOWED_CONFIG_NAMES = {
 STORE = "store.py"
 STORE_NAMES = {
     "agentguard.db": {"EngineProbe", "build_console_engine"},
-    "sqlalchemy": {"Engine"},
+    "sqlalchemy": {"Connection", "Engine", "text"},  # TASK-042: the statements
     "sqlalchemy.exc": {"SQLAlchemyError"},
 }
 FORBIDDEN_LIBRARIES = {"sqlalchemy", "psycopg", "alembic", "markupsafe", "importlib", "subprocess"}
@@ -107,6 +108,20 @@ def test_the_console_imports_only_what_it_may() -> None:
     for path in paths:
         store = path == CONSOLE_ROOT / STORE
         assert violations(path.read_text(encoding="utf-8"), store=store) == [], path.name
+
+
+def test_the_image_has_no_test_hook() -> None:
+    """The race tests stop transactions in a subclass of the store that lives in `tests/`
+    (tests/integration/console_support.py), which the image does not have. In the package,
+    `_pause` is one method without a body, and nothing loads `agentguard.testing`."""
+    for path in sorted(CONSOLE_ROOT.rglob("*.py")):
+        assert "agentguard.testing" not in path.read_text(encoding="utf-8"), path.name
+    loaded = _modules_after("import agentguard.serve, agentguard.console.app")
+    assert not {name for name in loaded if name.startswith("agentguard.testing")}
+    tree = ast.parse((CONSOLE_ROOT / STORE).read_text(encoding="utf-8"))
+    [hook] = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_pause"]
+    [only] = hook.body
+    assert isinstance(only, ast.Expr) and isinstance(only.value, ast.Constant)  # the docstring
 
 
 def test_the_store_really_needs_its_exception() -> None:
@@ -276,8 +291,8 @@ def test_the_wheel_contains_the_templates_and_the_static_files(tmp_path: Path) -
         for path in sorted((CONSOLE_ROOT / folder).rglob("*"))
         if path.is_file()
     ]
-    # 5 templates, 2 CSS, FONTS.md, the 13 owner files and the list of common passwords.
-    assert len(expected) == 22
+    # 12 templates, 2 CSS, FONTS.md, the 13 owner files and the list of common passwords.
+    assert len(expected) == 29
     for path in expected:
         name = path.relative_to(ROOT / "src").as_posix()
         assert packed.get(name) == path.read_bytes(), name

@@ -233,22 +233,21 @@ The full statement (G1–G8: wording, scope, evidence; deferred hardening with r
 - SHA-256 (request fingerprint, policy hash) binds data and detects a change between stored copies; it does not authenticate who wrote them.
 
 ## v0.2 (in progress)
-The design is [ADR-004](adr/ADR-004-reviewer-console.md) (accepted, with Amendments 1, 2
-and 3); the plan and gates are in [`ROADMAP.md`](ROADMAP.md), "Phase 5 — v0.2".
+The design is [ADR-004](adr/ADR-004-reviewer-console.md) (accepted, with Amendments 1 to
+4); the plan and gates are in [`ROADMAP.md`](ROADMAP.md), "Phase 5 — v0.2".
 
-### The reviewer console: what exists (TASK-039, TASK-041)
+### The reviewer console: what exists (TASK-039, TASK-041, TASK-042)
 A third process, `console` (`src/agentguard/console/`, `python -m agentguard.serve console`,
-Dockerfile target `console`). It is a skeleton: the sign-in page as a visual shell, the
-language and theme selectors, the fixed error pages, static files, `/healthz` and `/readyz`.
-Accounts exist since TASK-041, made by the operator's CLI ("Reviewer accounts" below), but
-**nobody can sign in yet** (TASK-042): no session is ever created, no page shows data, and
-the gateway has no console route. The process uses its database login only for `/readyz`.
+Dockerfile target `console`). A reviewer with an account ("Reviewer accounts" below) can sign
+in, choose a password, see a home page with their name, and sign out ("Sign-in and sessions"
+below). **No page shows a request or an approval yet** (TASK-043), and nothing can be decided
+(TASK-044).
 
 | Property | Value |
 |---|---|
 | Address | `http://127.0.0.1:8002`, published on `127.0.0.1` only. `AGENTGUARD_CONSOLE_ORIGIN` must be `http://127.0.0.1:<port>` or `http://localhost:<port>`; anything else, HTTPS included, exits 2 |
 | Networks | `console-front` (not internal, console only, to publish the port) and `console-gw` (internal: the console, the gateway and, under the profile `test`, the test runner); `console-db` (TASK-041, internal: `db`, the console and `console-admin`). Never `backend`, `frontend`, `agent-net` or `egress` |
-| Credentials | `AGENTGUARD_CONSOLE_TOKEN`, shared with the gateway: 256 random bits (`secrets.token_urlsafe(32)`); no call uses it yet. `AGENTGUARD_CONSOLE_DATABASE_URL` (TASK-041): the login `console_app`; any other login refuses to start. No owner URL, no executor token |
+| Credentials | `AGENTGUARD_CONSOLE_TOKEN`, shared with the gateway: 256 random bits (`secrets.token_urlsafe(32)`), sent with every call to `/internal/v1/console/*`. `AGENTGUARD_CONSOLE_DATABASE_URL` (TASK-041): the login `console_app`; any other login refuses to start. No owner URL, no executor token |
 | `/readyz` | The gateway's `/readyz` and `SELECT 1` as `console_app`, 2 s each; a fixed 503 if either fails |
 | Container | uid 10001, read-only root, tmpfs `/tmp`, no capabilities, `no-new-privileges`, no volume |
 | Code | May import `agentguard.domain`, some names of `agentguard.config`, and the logging, correlation and ASGI helpers; never `persistence`, `executor` or `api` (AST guard, and a check of the modules a fresh process loads). One exception (TASK-041): `console/store.py`, and no other file, imports `build_console_engine` and `EngineProbe` from `agentguard.db` |
@@ -260,8 +259,7 @@ shared by the three services; each brings its own fixed 500.
 
 **Residual: the console can open outbound connections (DR-10).** A container on internal
 networks only cannot publish a port, so `console-front` is not internal, and nothing
-constrains what the console sends out through it. It shows no data today, but since TASK-041
-it holds two secrets, the service token and its database password, and its role can read the
+constrains what the console sends out through it. It shows no request data today, but it holds two secrets, the service token and its database password, and its role can read the
 password hashes. The console shares no network with the executor, the agent or the egress
 proxy; the reachability test by real address, with positive controls, is TASK-049's.
 
@@ -309,8 +307,59 @@ written for this project and not taken from a breach corpus; there is no outboun
 **This is not a claim of NIST SP 800-63B compliance.** At most 2 hashes run and 8 wait, 5 s at
 most, per process; the console runs one process.
 
+### Sign-in and sessions (TASK-042)
+ADR-004 §5 to §7 have the rules, and its Amendment 4 how they were read.
+
+**A session** is 256 random bits in the cookie `ag_console`; the database has their SHA-256.
+It has a kind (`full`, or `password_change` after a temporary password), the generation of the
+account's credential at that moment, and two expiries by the database clock: 30 minutes
+without use, and 8 hours in all. One pure rule, `agentguard.domain.sessions.session_refusal`,
+says whether it is good. Two services apply it, each to the rows it reads itself:
+
+| | Console | Gateway |
+|---|---|---|
+| Reads | the session and its account | the same, without the hash and the login name, and the reviewer |
+| Admits | `full` on the pages for reviewers; either kind on the password page and sign-out | `full` only, on `/internal/v1/console/*` |
+| Judges the reviewer's status | no: its role cannot read it | yes |
+| Refuses with | 303 to the sign-in page and `?ended=1`, with the cookie cleared; a temporary session goes to the password page | 401 `SESSION_INVALID`, and the code in the log only |
+
+`GET /internal/v1/console/session` is the gateway's first console route: `{tenant: {slug, name},
+reviewer: {name}, tools: […]}`, all from the live session. It needs the service token first, then
+exactly one `X-Console-Session`; an API key is refused there, and neither of the two opens
+anything on `/v1/*`. The home page shows what it answers, or the fixed 503 if it does not.
+
+**Sign-in** takes the throttle and the account in one read, verifies one password (a dummy one if
+there is no usable account) outside any lock, and then opens the session in one transaction:
+the account's row is locked, and the generation, the hash, the status, the temporary
+password's 24 hours and the waits are judged again. Every failure is the same page, with 403.
+
+| Counter | Key | Waits | Limit |
+|---|---|---|---|
+| Account | a digest of the login name | after 5 consecutive failures: 1, 2, 4, 8, then 15 minutes | 100 verified failures disable the password until `reset` |
+| Unknown login name | one of 4096 buckets (an HMAC under the console token) | the same | stops at 99 |
+| Source | a digest of the peer's address, never a header's | after 30 failures: the same; starts again after 15 quiet minutes | stops at 99 |
+
+Behind Docker's NAT every browser of the machine has the same address, so there the source
+counter is one for everybody.
+
+**A new password** needs the current one. It raises the generation, ends every session of the
+account and opens a new one, in one transaction, with the locks in the order account, session.
+
+**The idle expiry** moves when the person opens a page or sends a form, at most once a minute,
+and never for the theme, static files or health. The session's row is locked before the
+conditional update, so an ended session is never revived.
+
+`security_events` has one row for each `sign_in.succeeded | .failed | .throttled`,
+`session.revoked` (sign-out) and `password.changed`: ids and a fixed reason code, never what was
+typed, a token or a digest of either.
+
+`AGENTGUARD_CONSOLE_SESSION_IDLE_SECONDS` and `AGENTGUARD_CONSOLE_SESSION_ABSOLUTE_SECONDS`
+shorten a session in tests: the browser stack uses 60 and 300 seconds; the integration tests
+set the absolute one, and otherwise move a row's dates. `AGENTGUARD_ENV=prod` refuses to start
+with anything but the defaults.
+
 ### Planned
-- **Reviewer console**: its sign-in and sessions (TASK-042), then its screens. It decides nothing: approve
+- **Reviewer console**: its screens (TASK-043 on). It decides nothing: approve
   and reject go through the gateway's existing T2 and dispatch, and the gateway derives the
   reviewer from the live session.
 - **Sealed audit trail**: an operator-run sealer chains committed audit events outside the

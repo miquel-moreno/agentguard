@@ -1,0 +1,20 @@
+{# The centred card of the sign-in and password pages: no header, so nothing here depends on
+   knowing who is signed in. #}
+{% extends "base.html" %}
+{% block body %}
+<div class="auth">
+  <header class="auth-top">{% include "_preferences.html" %}</header>
+  <main id="content" class="auth-mid" tabindex="-1">
+    <div class="auth-col">
+      <div class="lockup">
+        <img class="logo-light" src="{{ static('actarven-wordmark-original.png') }}" width="173" height="44" alt="{{ t.brand }}">
+        <img class="logo-dark" src="{{ static('actarven-wordmark-original-on-dark.png') }}" width="173" height="44" alt="{{ t.brand }}">
+      </div>
+      {% block card %}{% endblock %}
+      <div class="auth-foot">
+        {% block foot %}{% endblock %}
+      </div>
+    </div>
+  </main>
+</div>
+{% endblock %}

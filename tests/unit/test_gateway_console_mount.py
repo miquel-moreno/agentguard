@@ -1,6 +1,7 @@
 """The gateway's side of the console (TASK-039; ADR-004 §3, §5, Amendment 1 DR-10): the
-token is validated if it is set, and without it no console route is mounted. There is no
-route yet, so the mount is shown with a route added by the test."""
+token is validated if it is set, and without it no console route is mounted. The check of the
+service token is shown alone here, with a route added by the test; the session's is in
+`test_gateway_console_session.py`."""
 
 import base64
 import secrets
@@ -34,13 +35,13 @@ def test_the_gateway_starts_without_the_token_and_mounts_nothing() -> None:
     assert not {path for path in _paths(app) if path.startswith(console.CONSOLE_PREFIX)}
 
 
-def test_with_the_token_there_is_still_no_console_route() -> None:
+def test_the_token_mounts_the_console_routes_and_changes_no_other() -> None:
     token = SecretStr(secrets.token_urlsafe(32))
     with_token = create_app(_settings(console_token=token))
-    assert _paths(with_token) == _paths(create_app(_settings()))
-    assert console.router.routes == []  # TASK-042 and TASK-043 add the first ones
+    added = _paths(with_token) - _paths(create_app(_settings()))
+    assert added == {"/internal/v1/console/session"}  # TASK-043 adds the next ones
     client = TestClient(with_token)
-    for path in ("", "/", "/session", "/approvals"):
+    for path in ("", "/", "/approvals", "/sessions"):
         headers = {"Authorization": f"Bearer {token.get_secret_value()}"}
         assert client.get(f"{console.CONSOLE_PREFIX}{path}", headers=headers).status_code == 404
 
@@ -88,12 +89,33 @@ def _get(client: TestClient, *authorization: str) -> Any:
     return client.get(f"{console.CONSOLE_PREFIX}/probe", headers=headers)
 
 
-def test_the_router_itself_carries_the_check() -> None:
+def test_the_router_itself_carries_both_checks() -> None:
+    """In this order, so that every route of every later task has them."""
     assert [d.dependency for d in console.router.dependencies] == [
-        console.require_console_service_token
+        console.require_console_service_token,
+        console.require_console_caller,
     ]
     assert console.router.prefix == "/internal/v1/console"
-    assert not [r for r in console.router.routes if isinstance(r, APIRoute)]
+    for route in console.router.routes:
+        assert isinstance(route, APIRoute)
+        assert [d.dependency for d in route.dependencies] == [
+            d.dependency for d in console.router.dependencies
+        ]
+
+
+def test_prod_refuses_other_session_durations() -> None:
+    prod = {
+        "env": "prod",
+        "database_url": f"postgresql+psycopg://g:{secrets.token_urlsafe(32)}@db/a",
+    }
+    for changed in (
+        {"console_session_idle_seconds": 60},
+        {"console_session_absolute_seconds": 300},
+    ):
+        with pytest.raises(ConfigurationError) as raised:
+            create_app(_settings(**prod, **changed))
+        assert str(raised.value) == config.SESSION_DURATIONS_MESSAGE
+        assert create_app(_settings(**changed)) is not None
 
 
 def test_the_token_is_needed_exactly_once(client: TestClient, token: str) -> None:

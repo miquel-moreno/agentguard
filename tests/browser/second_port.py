@@ -3,7 +3,8 @@
 The browser container shares the console's network namespace, so `127.0.0.1:8003` here is
 what any other local service on the reviewer's machine would be: the same host, another
 port. It serves fixed pages only and notes, for each request, whether a cookie named
-`ag_console` came with it. It never stores or prints a cookie's value.
+`ag_console` came with it, and whether its value is the one whose digest it was given
+(`watch`). It never stores or prints a cookie's value.
 """
 
 import threading
@@ -13,6 +14,7 @@ from typing import Final
 
 from agentguard.console.cookies import SESSION_COOKIE
 from agentguard.console.routes_matrix import LANGUAGES
+from tests.browser.support import digest
 
 HOST: Final = "127.0.0.1"
 PORT: Final = 8003
@@ -25,11 +27,18 @@ class Seen:
     path: str
     host: str
     session_cookie: bool
+    watched_cookie: bool  # `ag_console`, with the value whose digest is watched
+
+
+def _session_digests(header: str) -> list[bytes]:
+    """The digest of each `ag_console` value of a `Cookie` header."""
+    pairs = (pair.partition("=") for pair in header.split(";"))
+    return [digest(value.strip()) for name, _, value in pairs if name.strip() == SESSION_COOKIE]
 
 
 def names_session_cookie(header: str) -> bool:
     """True if a `Cookie` header has a cookie named exactly `ag_console`."""
-    return any(pair.partition("=")[0].strip() == SESSION_COOKIE for pair in header.split(";"))
+    return bool(_session_digests(header))
 
 
 def _page(language: str, title: str, body: str) -> str:
@@ -80,6 +89,7 @@ class SecondPort:
         self._pages = pages(console)
         self._lock = threading.Lock()
         self._seen: list[Seen] = []
+        self._watched: bytes | None = None
         self._server = ThreadingHTTPServer((HOST, port), self._handler())
         self._server.daemon_threads = True
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
@@ -92,11 +102,13 @@ class SecondPort:
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 cookies = self.headers.get_all("Cookie") or []
+                digests = [found for header in cookies for found in _session_digests(header)]
                 owner._note(
                     Seen(
                         self.path,
                         self.headers.get("Host", ""),
-                        any(names_session_cookie(header) for header in cookies),
+                        session_cookie=bool(digests),
+                        watched_cookie=owner._watched in digests,
                     )
                 )
                 page = owner._pages.get(self.path)
@@ -117,6 +129,10 @@ class SecondPort:
     def _note(self, seen: Seen) -> None:
         with self._lock:
             self._seen.append(seen)
+
+    def watch(self, expected: bytes | None) -> None:
+        """Say of each later request whether it carried the token with this digest."""
+        self._watched = expected
 
     def clear(self) -> None:
         with self._lock:

@@ -80,6 +80,9 @@ services:
       # The reviewer console's service token (ADR-004 §3). Without it the gateway mounts no
       # console route.
       AGENTGUARD_CONSOLE_TOKEN: ${AGENTGUARD_CONSOLE_TOKEN:-dev-only-not-a-secret-console-token-0123456}
+      # The same durations as the console's below: in prod both services check them at startup.
+      AGENTGUARD_CONSOLE_SESSION_IDLE_SECONDS: ${AGENTGUARD_CONSOLE_SESSION_IDLE_SECONDS:-1800}
+      AGENTGUARD_CONSOLE_SESSION_ABSOLUTE_SECONDS: ${AGENTGUARD_CONSOLE_SESSION_ABSOLUTE_SECONDS:-28800}
       AGENTGUARD_DEBUG: "false"
       # Explicit: the development defaults above are accepted only outside prod.
       AGENTGUARD_ENV: dev
@@ -114,6 +117,10 @@ services:
       AGENTGUARD_CONSOLE_GATEWAY_URL: http://app:8000
       AGENTGUARD_CONSOLE_DATABASE_URL: postgresql+psycopg://console_app:${AGENTGUARD_CONSOLE_DB_PASSWORD:-dev-only-not-a-secret-console-db}@db:5432/${POSTGRES_DB:-agentguard}
       AGENTGUARD_CONSOLE_TIMEZONE: Europe/Madrid
+      # How long a session lasts: without use, and in all. Only scripts/console-browser sets
+      # shorter values (a test waits for the end of a session); prod accepts only these.
+      AGENTGUARD_CONSOLE_SESSION_IDLE_SECONDS: ${AGENTGUARD_CONSOLE_SESSION_IDLE_SECONDS:-1800}
+      AGENTGUARD_CONSOLE_SESSION_ABSOLUTE_SECONDS: ${AGENTGUARD_CONSOLE_SESSION_ABSOLUTE_SECONDS:-28800}
       AGENTGUARD_DEBUG: "false"
       # Explicit: the development defaults above are accepted only outside prod.
       AGENTGUARD_ENV: dev

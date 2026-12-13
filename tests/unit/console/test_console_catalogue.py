@@ -9,13 +9,36 @@ from pathlib import Path
 import pytest
 
 from agentguard.console.catalogue import CATALOGUE, Strings, path_language
+from agentguard.console.credentials import ChangeRefusal
 from agentguard.console.language import choose_language
+from agentguard.console.passwords import Refusal
 from tests.unit.console.support import call, console
 
 ROOT = Path(__file__).resolve().parents[3]
 ERROR_STATUSES = {400, 403, 404, 405, 413, 415, 500, 503}
-# No approved copy exists for these: written in TASK-039.
-NOT_IN_THE_APPROVED_COPY = {"skip_to_content", "go_to_sign_in", "reference", "brand"}
+# No approved copy exists for these: written in TASK-039 and TASK-042.
+NOT_IN_THE_APPROVED_COPY = {
+    "skip_to_content",
+    "go_to_sign_in",
+    "reference",
+    "brand",
+    "home",
+    "go_home",
+    "greeting",
+    "session_ends",
+    "reviewer_role",  # the approved one names a gender the console does not know
+    "stay_signed_in",  # the words of ADR-004 §8
+    "session_ended",  # AMENDMENTS.md §11: its own test below
+    "password_title",
+    "password_lead_temporary",
+    "password_lead",
+    "current_password",
+    "new_password",
+    "confirm_password",
+    "save_password",
+}
+# The canvas shows one person's name; the console shows whoever is signed in.
+APPROVED_WITH_A_NAME = {"account_and_preferences": "Alicia Torres"}
 
 
 def _flat(strings: Strings) -> Iterator[tuple[str, str]]:
@@ -25,6 +48,12 @@ def _flat(strings: Strings) -> Iterator[tuple[str, str]]:
             for status, text in value.items():
                 yield f"errors.{status}.title", text.title
                 yield f"errors.{status}.message", text.message
+        elif field.name == "password_refusals":
+            for code, text in value.items():
+                yield f"password_refusals.{code}", text
+        elif field.name == "password_rules":
+            for number, text in enumerate(value):
+                yield f"password_rules.{number}", text
         else:
             yield field.name, value
 
@@ -58,12 +87,33 @@ def test_the_languages_really_differ() -> None:
 
 
 def test_the_approved_strings_are_used_as_approved() -> None:
-    document = ROOT / "docs/design/v0.2/copy/signin.json"
-    approved = {(item["es"], item["en"]) for item in json.loads(document.read_text("utf-8"))}
+    approved = set()
+    for name in ("signin.json", "states.json"):
+        document = json.loads((ROOT / "docs/design/v0.2/copy" / name).read_text("utf-8"))
+        approved |= {(item["es"], item["en"]) for item in document}
     spanish, english = dict(_flat(CATALOGUE["es"])), dict(_flat(CATALOGUE["en"]))
     for key, text in spanish.items():
-        if not key.startswith("errors.") and key not in NOT_IN_THE_APPROVED_COPY:
-            assert (text, english[key]) in approved, key
+        if "." not in key and key not in NOT_IN_THE_APPROVED_COPY:
+            name = APPROVED_WITH_A_NAME.get(key, "")
+            pair = (text.replace("{name}", name), english[key].replace("{name}", name))
+            assert pair in approved, key
+
+
+def test_the_session_ended_copy_is_the_amendments() -> None:
+    document = (ROOT / "docs/design/v0.2/AMENDMENTS.md").read_text("utf-8")
+    section = " ".join(document.split("### 11. Session ended", 1)[1].split("\n## ", 1)[0].split())
+    for language in ("es", "en"):
+        assert f'"{CATALOGUE[language].session_ended}"' in section
+
+
+@pytest.mark.parametrize("language", ["es", "en"])
+def test_every_password_refusal_has_one_sentence(language: str) -> None:
+    sentences = CATALOGUE[language].password_refusals
+    shown = {*Refusal, *ChangeRefusal} - {ChangeRefusal.SESSION_ENDED}  # a redirect instead
+    assert set(sentences) == {str(code) for code in shown}
+    assert len(set(sentences.values())) == len(sentences)
+    rules = " ".join(CATALOGUE[language].password_rules)
+    assert "{minimum}" in rules and "{maximum}" in rules
 
 
 # --- Accept-Language ----------------------------------------------------------------------

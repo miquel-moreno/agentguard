@@ -7,7 +7,8 @@ Two different things are kept apart:
   the documented residual;
 - **writes**: a form that the second port posts to the console is refused. This is asserted.
 
-TASK-042 repeats the first with a cookie that the console itself sets.
+The first is asked twice: with a made-up cookie (TASK-040), and with the one that the console
+sets when a person signs in (TASK-042). The second listener compares digests in memory.
 """
 
 import secrets
@@ -20,6 +21,7 @@ from tests.browser.support import (
     CONSOLE,
     OPPOSITE,
     OpenView,
+    Person,
     View,
     Visit,
     assert_error_page,
@@ -66,6 +68,40 @@ def test_whether_a_second_port_receives_the_session_cookie(
     [request] = second_port.seen("/")
     assert request.host == f"localhost:{second_port.port}"
     assert not request.session_cookie
+
+
+@both_languages
+def test_whether_a_second_port_receives_the_cookie_of_a_real_session(
+    visit: Visit,
+    second_port: SecondPort,
+    summary: Summary,
+    people: dict[str, Person],
+    language: str,
+) -> None:
+    visitor = visit(language)
+    visitor.sign_in(people[language])
+    stored = visitor.cookie(SESSION_COOKIE)
+    assert stored is not None
+    attributes = {name: stored[name] for name in ("domain", "path", "httpOnly", "sameSite")}
+    assert attributes == {
+        "domain": "127.0.0.1",
+        "path": "/",
+        "httpOnly": True,
+        "sameSite": "Strict",
+    }
+    assert (stored["secure"], stored["expires"]) == (False, -1)  # gone with the browser
+
+    second_port.watch(visitor.session_digest())
+    visitor.page.goto(f"{second_port.origin}/")
+    [request] = second_port.seen("/")
+    summary.record_second_port_real(request.watched_cookie)  # a fact, not an assertion
+
+    second_port.clear()
+    visitor.page.goto(f"http://localhost:{second_port.port}/")
+    [request] = second_port.seen("/")
+    assert not request.session_cookie and not request.watched_cookie
+    # The visit changed nothing: the session is still good.
+    assert visitor.open_home().status == 200 and visitor.at("")
 
 
 @every_view

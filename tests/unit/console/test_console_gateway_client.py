@@ -1,0 +1,152 @@
+"""The console's call to the gateway (TASK-042; ADR-004 §2 "P2", §5): what it sends, and that
+it takes exactly two kinds of answer."""
+
+import asyncio
+import json
+import secrets
+import uuid
+from collections.abc import Callable
+
+import httpx
+import pytest
+from pydantic import SecretStr
+
+from agentguard import correlation
+from agentguard.console.gateway import (
+    GATEWAY_TIMEOUT_SECONDS,
+    MAX_ANSWER_BYTES,
+    SESSION_ENDED,
+    GatewayUnavailableError,
+    HttpGateway,
+)
+from tests.support import capture_all_logs
+
+SENTINEL = "AGSENTINEL"
+BODY = {
+    "tenant": {"slug": "acme", "name": "Acme"},
+    "reviewer": {"name": "reviewer-alice"},
+    "tools": ["payments.refund"],
+}
+type Handler = Callable[[httpx.Request], httpx.Response]
+
+
+def _ask(handler: Handler, token: str = "x" * 43, service: str = "s" * 43) -> object:
+    transport = httpx.MockTransport(handler)
+    gateway = HttpGateway("http://app:8000", SecretStr(service), 0.2, transport)
+    return asyncio.run(gateway.session(token))
+
+
+def _answers(status: int, body: object) -> Handler:
+    content = body if isinstance(body, bytes) else json.dumps(body).encode()
+    return lambda _request: httpx.Response(status, content=content)
+
+
+def test_what_is_sent() -> None:
+    token, service = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    requests: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=BODY)
+
+    given = uuid.uuid4()
+    _, reset = correlation.start(given)
+    try:
+        session = _ask(answer, token, service)
+    finally:
+        correlation.reset(reset)
+    assert getattr(session, "model_dump")() == BODY  # noqa: B009 - typed as object here
+    [request] = requests
+    assert (request.method, str(request.url)) == (
+        "GET",
+        "http://app:8000/internal/v1/console/session",
+    )
+    assert request.headers.get_list("authorization") == [f"Bearer {service}"]
+    assert request.headers.get_list("x-console-session") == [token]
+    assert request.headers["x-correlation-id"] == str(given)
+    assert "cookie" not in request.headers and request.content == b""
+
+
+def test_a_refused_session_is_the_end_of_it() -> None:
+    body = {"title": "Unauthorized", "status": 401, "code": "SESSION_INVALID"}
+    assert _ask(_answers(401, body)) is SESSION_ENDED
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (401, {"code": "UNAUTHORIZED"}),  # our own service token: not the person's fault
+        (401, {"title": "Unauthorized"}),
+        (401, b"not json"),
+        (403, {"code": "SESSION_INVALID"}),
+        (404, {}),
+        (204, b""),
+        (302, b""),
+        (500, {}),
+        (503, {"code": "SESSION_INVALID"}),
+        (200, b""),
+        (200, b"not json"),
+        (200, []),
+        (200, {}),
+        (200, {**BODY, "extra": SENTINEL}),
+        (200, {**BODY, "reviewer": {"name": ""}}),
+        (200, {**BODY, "reviewer": {"name": 7}}),
+        (200, {**BODY, "reviewer": {"name": "x" * 201}}),
+        (200, {**BODY, "reviewer": {"name": "a", "id": SENTINEL}}),
+        (200, {**BODY, "tenant": {"slug": "acme"}}),
+        (200, {**BODY, "tools": "payments.refund"}),
+        (200, {**BODY, "tools": [1]}),
+        (200, {"tenant": BODY["tenant"], "reviewer": BODY["reviewer"]}),
+        (200, b'"' + b"x" * MAX_ANSWER_BYTES + b'"'),
+    ],
+)
+def test_any_other_answer_is_no_answer(status: int, body: object) -> None:
+    with capture_all_logs() as logs, pytest.raises(GatewayUnavailableError) as raised:
+        _ask(_answers(status, body))
+    assert str(raised.value) == "the gateway gave no usable answer"
+    assert logs.containing(SENTINEL) == []
+    assert len(logs.containing("gateway answer refused")) == 1
+
+
+def test_an_unreachable_or_slow_gateway() -> None:
+    def refuse(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(SENTINEL)
+
+    async def slow() -> None:
+        async def hang(_request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(30)
+            raise AssertionError("not reached")
+
+        transport = httpx.MockTransport(hang)
+        await HttpGateway("http://app:8000", SecretStr("s" * 43), 0.05, transport).session("x")
+
+    with capture_all_logs() as logs:
+        with pytest.raises(GatewayUnavailableError):
+            _ask(refuse)
+        with pytest.raises(GatewayUnavailableError):
+            asyncio.run(slow())
+    assert logs.containing(SENTINEL) == []
+    assert len(logs.containing("gateway call failed: ConnectError")) == 1
+    assert len(logs.containing("gateway call failed: TimeoutError")) == 1
+
+
+def test_the_client_follows_nothing_and_reads_no_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real, seen = httpx.AsyncClient, []
+
+    def client(**options: object) -> httpx.AsyncClient:
+        seen.append(options)
+        return real(transport=httpx.MockTransport(_answers(200, BODY)))
+
+    monkeypatch.setattr("agentguard.console.gateway.httpx.AsyncClient", client)
+    asyncio.run(HttpGateway("http://app:8000", SecretStr("s" * 43)).session("x"))
+    assert seen == [
+        {
+            "timeout": GATEWAY_TIMEOUT_SECONDS,
+            "follow_redirects": False,
+            "trust_env": False,
+            "transport": None,
+        }
+    ]
+    assert GATEWAY_TIMEOUT_SECONDS == 5.0

@@ -15,7 +15,9 @@ from tests.browser.support import (
     HEIGHT,
     LOCALES,
     OPPOSITE,
+    PEOPLE,
     OpenView,
+    Person,
     View,
     Visit,
     Visitor,
@@ -26,10 +28,22 @@ if TYPE_CHECKING:
 
 OUT_VARIABLE: Final = "AGENTGUARD_BROWSER_OUT"
 _SUMMARY: Final = pytest.StashKey[Summary]()
+FIRST: Final = "test_the_first_sign_in"
+LAST: Final = "test_no_password_is_in_the_results"
 
 
 def pytest_configure(config: pytest.Config) -> None:
     config.stash[_SUMMARY] = Summary()
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """A temporary password works once, so the test about it comes first. The one that reads
+    what the others left comes last."""
+
+    def place(item: pytest.Item) -> int:
+        return {FIRST: 0, LAST: 2}.get(item.name.partition("[")[0], 1)
+
+    items.sort(key=place)  # stable: the others keep their order
 
 
 def pytest_terminal_summary(terminalreporter: Any, config: pytest.Config) -> None:
@@ -45,13 +59,25 @@ def pytest_terminal_summary(terminalreporter: Any, config: pytest.Config) -> Non
     summary.write(Path(folder), counts)
     terminalreporter.write_line(
         f"browser: {summary.browser}; "
-        f"second_port_receives_session_cookie: {summary.second_port_receives_session_cookie}"
+        f"second_port_receives_session_cookie: {summary.second_port_receives_session_cookie}; "
+        "second_port_receives_real_session_cookie: "
+        f"{summary.second_port_receives_real_session_cookie}"
     )
 
 
 @pytest.fixture(scope="session")
 def summary(pytestconfig: pytest.Config) -> Summary:
     return pytestconfig.stash[_SUMMARY]
+
+
+@pytest.fixture(scope="session")
+def people() -> dict[str, Person]:
+    """Who signs in, by language. scripts/console-browser gives the temporary passwords as
+    variables of this process; they are taken out of it here."""
+    return {
+        language: Person(named.login, named.reviewer, os.environ.pop(named.password_variable))
+        for language, named in PEOPLE.items()
+    }
 
 
 @pytest.fixture(scope="session")
@@ -128,6 +154,19 @@ def open_view(visit: Visit) -> OpenView:
     return open_one
 
 
+@pytest.fixture
+def open_signed_in(open_view: OpenView, people: dict[str, Person]) -> OpenView:
+    """The home page of a new session, in a view whose theme was chosen before signing in."""
+
+    def open_one(view: View) -> Visitor:
+        visitor = open_view(view)
+        visitor.sign_in(people[view.language])
+        assert visitor.chosen_theme() == view.theme
+        return visitor
+
+    return open_one
+
+
 @pytest.fixture(scope="session")
 def _second_port() -> Iterator[SecondPort]:
     with SecondPort(CONSOLE) as listener:
@@ -137,4 +176,5 @@ def _second_port() -> Iterator[SecondPort]:
 @pytest.fixture
 def second_port(_second_port: SecondPort) -> SecondPort:
     _second_port.clear()
+    _second_port.watch(None)
     return _second_port

@@ -1,6 +1,6 @@
 # ADR-004: v0.2 — the reviewer console, audit sealing and the Policy Lab
 
-Status: **Accepted (with Amendments 1, 2 and 3)** · Date: 2026-12-13 · Proposed by: the Tech Lead's
+Status: **Accepted (with Amendments 1 to 4)** · Date: 2026-12-13 · Proposed by: the Tech Lead's
 brief (TASK-037) and the implementer's analysis · Base: `c4d301a` (`v0.1.1`) · Reviewed at
 checkpoint 1 on `51c8fe7`: **APTO CON CORRECCIONES**
 ([result](../audits/2026-12-13_v0.2_design_review_result.md)). Amendment 1 (TASK-038)
@@ -8,7 +8,8 @@ writes the blocking corrections DR-01 to DR-06 into the sections they change; ea
 paragraph is marked `(Amendment 1, DR-xx)`. DR-07 to DR-14 are acceptance criteria of the
 tasks that implement them (`docs/ROADMAP.md`, "Checkpoint 1 conditions by task").
 Amendment 2 (TASK-039) closes the question of the History filters. Amendment 3 (TASK-041) adds
-the purge role and its retention.
+the purge role and its retention. Amendment 4 (TASK-042) records how sign-in and sessions read
+§5 to §7.
 
 Inputs: the external reviewer's vision
 ([`2026-12-12_v0.2_product_vision.md`](../audits/2026-12-12_v0.2_product_vision.md), an
@@ -18,8 +19,8 @@ input and not a decision), the post-release review
 Owner's decisions of 2026-12-12/13, ADR-001, ADR-002 and ADR-003.
 
 Everything below is **planned**, except what `docs/STATUS.md` records as done (the console
-skeleton, TASK-039; the browser tests of that skeleton, TASK-040; the reviewer accounts,
-without sign-in, TASK-041). Names of tables, routes, roles and modules are the
+skeleton, TASK-039; its browser tests, TASK-040; the reviewer accounts, TASK-041; sign-in and
+sessions, TASK-042). Names of tables, routes, roles and modules are the
 contract the implementing tasks follow; a deviation is an amendment to this ADR.
 
 ## 1. Context
@@ -1127,6 +1128,77 @@ From the TASK-041 brief (Tech Lead, 2026-12-13) and its implementation.
   **not** a claim of NIST SP 800-63B compliance.
 - **§6, the queue for hashing:** 2 hashes run and at most 8 wait, for 5 seconds at most;
   anything beyond is refused at once. The limits are per process, and the console runs one.
+
+## Amendment 4 (TASK-042)
+
+From the TASK-042 brief (Tech Lead, 2026-12-13) and its implementation. The first two points
+were put to the Product Owner, who chose them.
+
+**The rule, and who applies it (§5, §6)**
+- **One rule, two readers.** `agentguard.domain.sessions.session_refusal` judges a session, with
+  the database's clock. The console and the gateway both call it; each reads the rows itself.
+- **The console cannot read the reviewer's status**: its role has nothing in `public`. It passes
+  "judged by the gateway". Every page for a `full` session asks the gateway, whose 401
+  `SESSION_INVALID` ends the session there too. A `password_change` session never reaches the
+  gateway, so a disabled reviewer could still choose a password; the next page refuses them.
+- **The account's throttle key stays a digest of the login name** (TASK-041), not of the account
+  id as the brief says. `reset` finds the row by it, and a login name never changes.
+- **`GET /session` is called by the home page, not by the sign-in `POST`** (§7). The sign-in
+  ends in a redirect, and the page that follows asks.
+
+**Throttling (§6, DR-07)**
+- **Unknown login names share 4096 buckets**: an HMAC of the name under the console token,
+  modulo 4096. Storage is bounded, and two unknown names may share a wait.
+- **Counters that only an unverified failure raises stop at 99**: those of unknown names and of
+  sources. 100 is the hard stop, and the purge never deletes a row with 100 or more. Only a
+  password that was checked against an existing account's hash can bring the count to 100.
+- **The waits** are 1, 2, 4, 8 and then 15 minutes, for an account from the 5th consecutive
+  failure and for a source from the 30th. A source's counter starts again after 15 minutes
+  without a failure. The source is counted before the account, in one transaction.
+- **An attempt during a wait is recorded and not counted.** One refused for lack of a place in
+  the hashing queue (`BUSY`, 503) is neither.
+- **A form that cannot be a sign-in** (a login name or a password outside the rules) costs the
+  same work, counts for the source only and looks up no account. So does a sign-in whose
+  credentials changed between the check and the lock: its password had been right.
+
+**Answers (§7)**
+- A failed sign-in is the sign-in page with 403, a wait 429, a refused new password 422; the
+  fixed 503 covers a full queue, the database and the gateway. The five cases of DR-07 and a
+  malformed form get the same bytes. A wait is a different page, the same for a name with and
+  without an account.
+- The visible texts are the approved ones of `docs/design/v0.2/`, which differ in wording from
+  §6. The role reads "Persona revisora" / "Reviewer", without assuming a gender.
+- A request whose cookie is a token without a usable session goes to the sign-in page with the
+  fixed `?ended=1`, and the cookie is cleared. A malformed or duplicated cookie is cleared
+  without the flag. The reason is in the log only.
+- `GET /` looks at the cookie's form and nothing else; the page it leads to checks the session.
+- The navigation is hidden until its pages exist (TASK-043). Language and theme are in the
+  account panel where there is one, and at the top of the page elsewhere.
+
+**The idle extension (§6)**
+- It runs on each `GET` (not `HEAD`) of a session's pages and on their `POST`s once the form
+  token is right; never on sign-out, the theme, static files or health.
+- "At most once a minute" means that the expiry would move by 60 seconds or more. So an idle
+  time of 60 seconds, the shortest allowed, is never extended.
+- **The session's row is locked first, in its own statement.** One conditional `UPDATE` alone
+  could revive a session: if it waited for a lock that was let go without a change, PostgreSQL
+  would not judge the row again, and the expiry might have passed meanwhile.
+
+**The form token (§7)**
+- It is checked before the fields, and its absence is a 403.
+- The theme's `POST` needs it whenever the request has a well-formed session cookie, live or
+  not. The token comes from the cookie alone, so that route reads no session.
+
+**Events.** A session replaced by a new sign-in in the same browser is revoked as `ROTATED` on
+its row; it has no event of its own beside `sign_in.succeeded`.
+
+**Settings.** `AGENTGUARD_CONSOLE_SESSION_IDLE_SECONDS` (60 to 1800) and `_ABSOLUTE_SECONDS` (300
+to 28800) can only shorten a session, for tests. `AGENTGUARD_ENV=prod` refuses anything but the
+defaults.
+
+**Pause points.** `ConsoleStore._pause` does nothing. The race tests replace it in a subclass in
+`tests/integration/`, which the image does not contain and which needs the repository's two
+test settings.
 
 ## Sources
 Read on 2026-12-13: NIST SP 800-63B-4 (§3.1.1.2 passwords, §3.2.2 rate limiting); RFC 9106

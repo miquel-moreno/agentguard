@@ -1,9 +1,12 @@
-"""What the browser tests share: the views, one visitor's browser, and common assertions."""
+"""What the browser tests share: the views, the people who sign in, one visitor's browser, and
+common assertions."""
 
+import hashlib
 import itertools
 import re
+import secrets
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.cookies import SimpleCookie
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
@@ -17,7 +20,9 @@ if TYPE_CHECKING:
     from playwright.sync_api import BrowserContext, Page, Response
 
 CONSOLE: Final = "http://127.0.0.1:8002"  # the configured origin (compose.yaml)
+IDLE_SECONDS: Final = 60  # of this stack's sessions (scripts/console-browser)
 WIDTHS: Final = (1440, 1024, 768, 390)
+NARROW: Final = 390
 HEIGHT: Final = 900
 THEMES: Final = ("light", "dark")
 OPPOSITE: Final = {"light": "dark", "dark": "light"}
@@ -51,8 +56,48 @@ def views(widths: tuple[int, ...] = WIDTHS) -> list[View]:
 
 
 every_view = pytest.mark.parametrize("view", views(), ids=str)
-wide_and_narrow = pytest.mark.parametrize("view", views((1440, 390)), ids=str)
+wide_and_narrow = pytest.mark.parametrize("view", views((1440, NARROW)), ids=str)
 both_languages = pytest.mark.parametrize("language", LANGUAGES)
+
+
+@dataclass(frozen=True)
+class Named:
+    """An account that scripts/console-browser makes, and the seed's reviewer behind it."""
+
+    login: str
+    reviewer: str
+    password_variable: str
+
+
+# One account for each language's tests.
+PEOPLE: Final = {
+    "es": Named("browser-es", "reviewer-alice", "AGENTGUARD_BROWSER_PASSWORD_ES"),
+    "en": Named("browser-en", "reviewer-carol", "AGENTGUARD_BROWSER_PASSWORD_EN"),
+}
+
+
+@dataclass
+class Person:
+    """Who signs in. The passwords are in this process's memory only, and never in a `repr`:
+    a failure message may show one."""
+
+    login: str
+    reviewer: str
+    password: str = field(repr=False)
+    temporary: bool = True
+    used: list[str] = field(default_factory=list, repr=False)
+
+    def __post_init__(self) -> None:
+        self.used.append(self.password)
+
+
+def new_password() -> str:
+    return secrets.token_urlsafe(18)
+
+
+def digest(token: str) -> bytes:
+    """What is compared instead of a session token."""
+    return hashlib.sha256(token.encode("utf-8")).digest()
 
 
 class Visitor:
@@ -81,6 +126,74 @@ class Visitor:
 
     def open_sign_in(self) -> "Response":
         return self.open(f"/{self.language}/sign-in")
+
+    def open_home(self) -> "Response":
+        return self.open(f"/{self.language}/")
+
+    def at(self, page: str) -> bool:
+        return self.page.url == f"{CONSOLE}/{self.language}/{page}"
+
+    # --- signing in -----------------------------------------------------------------------
+
+    def _type(self, selector: str, value: str) -> None:
+        """As a paste. Not `fill`, whose error message repeats what it was given."""
+        self.page.locator(selector).focus()
+        self.page.keyboard.insert_text(value)
+
+    def press(self, name: str) -> "Response":
+        """Presses a button that sends a form. Returns the answer of the page it ends on."""
+        with self.page.expect_navigation() as navigation:
+            self.page.get_by_role("button", name=name, exact=True).click()
+        response = navigation.value
+        assert response is not None
+        return response
+
+    def attempt(self, login: str, password: str) -> "Response":
+        """Fills in the sign-in page, which is open, and sends it."""
+        self._type("#login", login)
+        self._type("#password", password)
+        return self.press(self.strings.sign_in)
+
+    def attempt_as_nobody(self) -> "Response":
+        """A sign-in that fails. The name is new each time: one name alone would have to wait
+        after five. All the failures of a run count for one address, which waits after 30."""
+        return self.attempt(f"nobody-{secrets.token_hex(4)}", new_password())
+
+    def choose_password(self, person: Person) -> "Response":
+        """On the password page, which is open."""
+        chosen = new_password()
+        self._type("#current", person.password)
+        self._type("#new", chosen)
+        self._type("#confirm", chosen)
+        person.used.append(chosen)
+        response = self.press(self.strings.save_password)
+        assert self.at("")
+        person.password, person.temporary = chosen, False
+        return response
+
+    def sign_in(self, person: Person) -> None:
+        """Ends on the home page, whichever test comes first."""
+        self.open_sign_in()
+        self.attempt(person.login, person.password)
+        if person.temporary:
+            self.choose_password(person)
+        assert self.at("")
+
+    def open_account_panel(self) -> None:
+        self.page.locator(".account summary").click()
+        assert self.page.locator(".account .panel").is_visible()
+
+    def session_digest(self) -> bytes | None:
+        """The digest of the stored session token; its value never leaves this method."""
+        for cookie in self.context.cookies(CONSOLE):
+            if cookie.get("name") == SESSION_COOKIE:
+                return digest(str(cookie.get("value")))
+        return None
+
+    # --- the page -------------------------------------------------------------------------
+
+    def resize(self, width: int) -> None:
+        self.page.set_viewport_size({"width": width, "height": HEIGHT})
 
     def choose_theme(self, theme: str) -> None:
         """Presses the theme button of the page: the real form `POST`, never a script."""
@@ -144,6 +257,13 @@ def assert_no_horizontal_scroll(visitor: Visitor) -> None:
     assert content <= window, f"the page is {content}px wide in a {window}px window"
 
 
+def assert_fits_wide_and_narrow(visitor: Visitor) -> None:
+    """The open page, at the widest and the narrowest of the widths."""
+    for width in (NARROW, WIDTHS[0]):
+        visitor.resize(width)
+        assert_no_horizontal_scroll(visitor)
+
+
 def assert_logo(visitor: Visitor, container: str, theme: str) -> None:
     """The theme's logo file is shown and loaded, and the other one is hidden."""
     shown = visitor.page.locator(f"{container} img.logo-{theme}")
@@ -152,7 +272,9 @@ def assert_logo(visitor: Visitor, container: str, theme: str) -> None:
     assert not visitor.page.locator(f"{container} img.logo-{OPPOSITE[theme]}").is_visible()
 
 
-def assert_error_page(visitor: Visitor, response: "Response", status: int) -> None:
+def assert_error_page(
+    visitor: Visitor, response: "Response", status: int, *, signed_in: bool = False
+) -> None:
     """The console's fixed page of `status`, in the visitor's language."""
     assert response.status == status
     text = visitor.strings.errors[status]
@@ -161,8 +283,10 @@ def assert_error_page(visitor: Visitor, response: "Response", status: int) -> No
     assert page.get_by_role("heading", level=1).inner_text() == text.title
     assert page.get_by_text(text.message, exact=True).is_visible()
     assert _UUID.fullmatch(page.locator(".reference").inner_text())
-    link = page.get_by_role("link", name=visitor.strings.go_to_sign_in, exact=True)
-    assert link.get_attribute("href") == f"/{visitor.language}/sign-in"
+    name = visitor.strings.go_home if signed_in else visitor.strings.go_to_sign_in
+    link = page.get_by_role("link", name=name, exact=True)
+    target = f"/{visitor.language}/" + ("" if signed_in else "sign-in")
+    assert link.get_attribute("href") == target
     assert_no_horizontal_scroll(visitor)
 
 
@@ -183,5 +307,5 @@ def browser_cookie(set_cookie: str) -> Any:
 
 
 def synthetic_session_cookie(token: str) -> Any:
-    """`ag_console` exactly as the console will set it (TASK-042), with a made-up token."""
+    """`ag_console` exactly as the console sets it, with a token that opens nothing."""
     return browser_cookie(session_cookie(token))

@@ -299,6 +299,13 @@ def test_the_console_environment_is_exactly_its_own_settings() -> None:
             "@db:5432/${POSTGRES_DB:?missing}"
         ),
         "AGENTGUARD_CONSOLE_TIMEZONE": "Europe/Madrid",
+        # The defaults of the settings, in both files; prod refuses any other (TASK-042).
+        "AGENTGUARD_CONSOLE_SESSION_IDLE_SECONDS": (
+            "${AGENTGUARD_CONSOLE_SESSION_IDLE_SECONDS:-1800}"
+        ),
+        "AGENTGUARD_CONSOLE_SESSION_ABSOLUTE_SECONDS": (
+            "${AGENTGUARD_CONSOLE_SESSION_ABSOLUTE_SECONDS:-28800}"
+        ),
         "AGENTGUARD_DEBUG": "false",
         "AGENTGUARD_ENV": "prod",
     }
@@ -338,6 +345,18 @@ def test_the_console_and_the_gateway_share_the_token() -> None:
             if "AGENTGUARD_CONSOLE_TOKEN" in service.get("environment", {})
         }
         assert holders == {"app", CONSOLE}
+
+
+def test_the_console_and_the_gateway_have_the_same_session_durations() -> None:
+    for name in ("IDLE", "ABSOLUTE"):
+        variable = f"AGENTGUARD_CONSOLE_SESSION_{name}_SECONDS"
+        found = {
+            service: definition["environment"][variable]
+            for service, definition in _services(_base()).items()
+            if variable in definition.get("environment", {})
+        }
+        assert set(found) == {"app", CONSOLE}
+        assert len(set(found.values())) == 1
 
 
 def test_the_console_healthcheck_is_liveness_with_the_configured_host() -> None:

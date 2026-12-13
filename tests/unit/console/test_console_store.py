@@ -2,8 +2,11 @@
 
 import asyncio
 import threading
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -12,7 +15,19 @@ from sqlalchemy.exc import OperationalError
 from agentguard import db
 from agentguard.config import ConfigurationError, Settings
 from agentguard.console import store
-from agentguard.console.store import ConsoleStore, console_store
+from agentguard.console.store import (
+    AccountRow,
+    ConsoleStore,
+    Failure,
+    Lifetime,
+    Lookup,
+    PasswordChange,
+    SignIn,
+    StoreUnavailableError,
+    ThrottleKeys,
+    console_store,
+)
+from agentguard.domain.accounts import SessionKind, SignInReason
 from tests.support import capture_all_logs
 from tests.unit.console.support import database_url, settings
 
@@ -78,6 +93,217 @@ def test_the_running_console_connects_as_its_own_login() -> None:
     # The other two URLs are never read, whatever they say.
     given = settings(database_url="not a url", admin_database_url="not a url")
     assert console_store(given)._probe._engine.url.username == "console_app"
+
+
+# --- the transactions (TASK-042) ----------------------------------------------------------
+# What PostgreSQL makes of them is in tests/integration/test_console_sessions.py. Here: every
+# statement gets exactly its parameters, the locks come first, and a refusal writes nothing.
+
+
+class _Result:
+    def __init__(self, row: Any) -> None:
+        self.row = row
+
+    def one(self) -> Any:
+        assert self.row is not None
+        return self.row
+
+    def one_or_none(self) -> Any:
+        return self.row
+
+    def scalar_one(self) -> Any:
+        return self.one()
+
+    def scalar_one_or_none(self) -> Any:
+        return self.row
+
+
+class ScriptedEngine:
+    """Answers each statement by its first matching text and records the statements."""
+
+    def __init__(self, answers: dict[str, Any], error: Exception | None = None) -> None:
+        self.answers, self.error = answers, error
+        self.statements: list[str] = []
+        self.values: list[dict[str, Any]] = []
+
+    @contextmanager
+    def begin(self) -> Iterator["ScriptedEngine"]:
+        yield self
+
+    connect = begin
+
+    def execute(self, statement: Any, parameters: dict[str, Any] | None = None) -> _Result:
+        if self.error is not None:
+            raise self.error
+        assert set(statement.compile().params) == set(parameters or {}), str(statement)
+        self.statements.append(str(statement))
+        self.values.append(parameters or {})
+        for start, answer in self.answers.items():
+            if start in str(statement):
+                return _Result(answer)
+        return _Result(None)
+
+    def writes(self) -> list[str]:
+        return [s for s in self.statements if s.startswith(("INSERT", "UPDATE", "DELETE"))]
+
+
+NOW = datetime(2026, 12, 13, 9, 0, tzinfo=UTC)
+CORRELATION = uuid.uuid4()
+LIFETIME = Lifetime(1800, 28800)
+ACCOUNT = AccountRow(uuid.uuid4(), uuid.uuid4(), "stored hash", 3, True)
+SIGN_IN = SignIn(ACCOUNT, "a" * 64, "b" * 64, "c" * 64, ["d" * 64])
+CHANGE = PasswordChange(ACCOUNT.account_id, uuid.uuid4(), 3, "new hash", "c" * 64)
+SIGN_IN_STATE = {
+    "password_hash": "stored hash",
+    "status": "active",
+    "generation": 3,
+    "must_change_password": False,
+    "temporary_expired": False,
+    "failures": 0,
+    "account_waits": False,
+    "source_waits": False,
+}
+
+
+def _store(answers: dict[str, Any]) -> tuple[ConsoleStore, ScriptedEngine]:
+    engine = ScriptedEngine(answers)
+    return ConsoleStore(engine), engine  # type: ignore[arg-type]
+
+
+def test_a_sign_in_locks_the_account_then_reads_then_writes() -> None:
+    store, engine = _store({"SELECT a.password_hash, a.status": SimpleNamespace(**SIGN_IN_STATE)})
+    kind = asyncio.run(store.sign_in(SIGN_IN, LIFETIME, CORRELATION))
+    assert kind is SessionKind.FULL
+    starts = [" ".join(s.split()[:3]) for s in engine.statements]
+    assert starts == [
+        "SELECT id FROM",  # … FOR UPDATE
+        "SELECT a.password_hash, a.status,",
+        "UPDATE console.sign_in_throttle SET",
+        "UPDATE console.sessions SET",
+        "INSERT INTO console.sessions",
+        "INSERT INTO console.security_events",
+    ]
+    assert engine.statements[0].endswith("FOR UPDATE")
+    assert engine.values[4]["kind"] == "full" and engine.values[4]["generation"] == 3
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        ({"generation": 4}, SignInReason.CREDENTIALS_CHANGED),
+        ({"password_hash": "another hash"}, SignInReason.CREDENTIALS_CHANGED),
+        ({"status": "disabled"}, SignInReason.ACCOUNT_DISABLED),
+        ({"account_waits": True}, SignInReason.ACCOUNT_WAIT),
+        ({"source_waits": True}, SignInReason.SOURCE_WAIT),
+        ({"failures": 100}, SignInReason.HARD_STOPPED),
+        ({"temporary_expired": True}, SignInReason.TEMPORARY_EXPIRED),
+    ],
+)
+def test_a_sign_in_that_is_refused_under_the_lock_writes_nothing(
+    changes: dict[str, object], expected: SignInReason
+) -> None:
+    state = SimpleNamespace(**{**SIGN_IN_STATE, **changes})
+    store, engine = _store({"SELECT a.password_hash, a.status": state})
+    assert asyncio.run(store.sign_in(SIGN_IN, LIFETIME, CORRELATION)) is expected
+    assert engine.writes() == []
+
+
+CHANGE_STATE = {"tenant_id": uuid.uuid4(), "status": "active", "generation": 3}
+
+
+def test_a_password_change_locks_the_account_then_the_session() -> None:
+    state = SimpleNamespace(**CHANGE_STATE, session_live=True)
+    answers = {"SELECT a.tenant_id": state, "UPDATE console.accounts": 4}
+    store, engine = _store(answers)
+    assert asyncio.run(store.change_password(CHANGE, LIFETIME, CORRELATION)) is True
+    locks = [s for s in engine.statements if s.endswith("FOR UPDATE")]
+    assert engine.statements[:2] == locks
+    assert "console.accounts" in locks[0] and "console.sessions" in locks[1]
+    [session] = [v for v in engine.values if "idle" in v]
+    assert (session["generation"], session["kind"]) == (4, "full")  # the new generation
+
+
+@pytest.mark.parametrize(
+    "changes", [{"generation": 4}, {"status": "disabled"}, {"session_live": False}, None]
+)
+def test_a_refused_password_change_writes_nothing(changes: dict[str, object] | None) -> None:
+    good = {**CHANGE_STATE, "session_live": True}
+    state = None if changes is None else SimpleNamespace(**{**good, **changes})
+    store, engine = _store({"SELECT a.tenant_id": state})
+    assert asyncio.run(store.change_password(CHANGE, LIFETIME, CORRELATION)) is False
+    assert engine.writes() == []
+
+
+def test_the_idle_extension_is_judged_after_the_lock() -> None:
+    store, engine = _store({"UPDATE console.sessions AS s SET idle": NOW})
+    assert asyncio.run(store.extend(uuid.uuid4(), 1800)) == NOW
+    lock, extension = engine.statements
+    assert lock.endswith("FOR UPDATE")
+    # `now()` is the start of the transaction: before the wait.
+    assert "clock_timestamp()" in extension and " now()" not in extension
+
+
+@pytest.mark.parametrize("failure_is_verified", [True, False])
+@pytest.mark.parametrize("blocked", [None, "source", "account"])
+def test_a_failure_is_one_statement_per_counter(
+    blocked: str | None, failure_is_verified: bool
+) -> None:
+    answers = {
+        kind: 1 for kind in ("VALUES ('source'", "VALUES ('account'") if str(blocked) not in kind
+    }
+    store, engine = _store(answers)
+    reason = SignInReason.WRONG_PASSWORD
+    failure = Failure(reason, "b" * 64, "a" * 64, failure_is_verified, ACCOUNT.account_id, None)
+    assert asyncio.run(store.record_failure(failure, CORRELATION)) == (blocked is None)
+    counters = [s for s in engine.statements if "sign_in_throttle" in s]
+    assert len(counters) == (1 if blocked == "source" else 2)
+    assert all("ON CONFLICT" in s and "RETURNING" in s for s in counters)
+    event = engine.values[-1]
+    assert (event["event_type"], event["reason_code"]) == {
+        None: ("sign_in.failed", "WRONG_PASSWORD"),
+        "source": ("sign_in.throttled", "SOURCE_WAIT"),
+        "account": ("sign_in.throttled", "ACCOUNT_WAIT"),
+    }[blocked]
+    if blocked != "source":
+        assert engine.values[1]["cap"] == (100 if failure_is_verified else 99)
+    assert engine.values[0]["cap"] == 99
+
+
+def test_every_other_statement_gets_its_parameters() -> None:
+    look_up = SimpleNamespace(account_id=None, failures=100, account_waits=False, source_waits=True)
+    store, engine = _store({"FROM (SELECT 1 AS one)": look_up})
+
+    async def all_of_them() -> None:
+        assert await store.session("a" * 64) is None
+        await store.sign_out(uuid.uuid4(), CORRELATION)
+        found = await store.look_up("alice.console", ThrottleKeys("a" * 64, "b" * 64, "c" * 64))
+        assert found == Lookup(None, "b" * 64, True, SignInReason.SOURCE_WAIT)
+        await store.record_waiting(found, SignInReason.SOURCE_WAIT, CORRELATION)
+        await store.replace_hash(ACCOUNT.account_id, "stored hash", "new hash")
+        assert await store.password_hash(ACCOUNT.account_id) is None
+
+    asyncio.run(all_of_them())
+    assert len(engine.statements) == 6
+
+
+def test_a_database_error_in_a_transaction_is_one_fixed_line() -> None:
+    error = OperationalError(f"{SENTINEL} statement", {"x": SENTINEL}, Exception(SENTINEL))
+    store = ConsoleStore(ScriptedEngine({}, error))  # type: ignore[arg-type]
+    with capture_all_logs() as logs, pytest.raises(StoreUnavailableError) as raised:
+        asyncio.run(store.session("a" * 64))
+    assert str(raised.value) == "the console's database is not available"
+    assert raised.value.__cause__ is None
+    assert logs.containing(SENTINEL) == []
+    assert len(logs.containing("console database error: OperationalError")) == 1
+
+
+def test_no_hash_key_or_login_in_a_repr() -> None:
+    shown = repr((ACCOUNT, SIGN_IN, CHANGE, ThrottleKeys("a" * 64, "b" * 64, "c" * 64)))
+    for secret in ("stored hash", "new hash", "a" * 64, "b" * 64, "c" * 64, "d" * 64):
+        assert secret not in shown
+
+
+# --- the login ----------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("login", ["agentguard", "gateway_app", "executor_app"])

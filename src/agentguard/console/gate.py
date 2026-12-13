@@ -11,14 +11,19 @@ In order, each refusal being a fixed page:
 
 On the way out: the security headers, no body for `HEAD`, and, if the request carried two or
 more `ag_console` cookies, the header that clears it (not on an immutable static file, which
-caches may keep).
+caches may keep, and not if the response already sets or clears that cookie: a sign-in with
+two planted cookies must keep its own).
 """
 
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from agentguard.console.cookies import cleared_session_cookie, read_session_cookie
+from agentguard.console.cookies import (
+    cleared_session_cookie,
+    read_session_cookie,
+    sets_session_cookie,
+)
 from agentguard.console.headers import is_static, secure
 from agentguard.console.pages import Pages
 from agentguard.console.routes_matrix import allowed_methods, implemented_rows
@@ -57,7 +62,11 @@ class GateMiddleware:
             if message["type"] == "http.response.start":
                 response_headers = MutableHeaders(scope=message)
                 secure(response_headers)
-                if duplicated and not is_static(response_headers):
+                if (
+                    duplicated
+                    and not is_static(response_headers)
+                    and not sets_session_cookie(response_headers.getlist("set-cookie"))
+                ):
                     response_headers.append("Set-Cookie", cleared_session_cookie())
             elif message["type"] == "http.response.body" and head:
                 message = {**message, "body": b""}

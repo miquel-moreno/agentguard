@@ -58,7 +58,7 @@ COMMON_PASSWORDS_FILE: Final = Path(__file__).resolve().parent / "data" / "commo
 
 
 class Refusal(StrEnum):
-    """Why a new password is refused. Fixed codes: the pages translate them (TASK-042)."""
+    """Why a new password is refused. Fixed codes: `catalogue` has a sentence for each."""
 
     NOT_TEXT = "NOT_TEXT"  # an unpaired surrogate: no UTF-8 form
     TOO_SHORT = "TOO_SHORT"
@@ -107,6 +107,12 @@ def _length_refusal(normalized: str) -> Refusal | None:
     except UnicodeEncodeError:
         return Refusal.NOT_TEXT
     return Refusal.TOO_MANY_BYTES if size > MAX_BYTES else None
+
+
+def has_password_form(password: str) -> bool:
+    """Could this be anybody's password? The length rules only: every stored password passed
+    them, so a sign-in that fails them is refused without looking at any account."""
+    return _length_refusal(normalize(password)) is None
 
 
 def check_new_password(password: str, login_name: str) -> Refusal | None:
@@ -198,7 +204,7 @@ class Passwords:
 
 
 def new_password_gate() -> WorkGate:
-    """The bound on this process's hashes; the console makes one at start (TASK-042)."""
+    """The bound on this process's hashes; the console makes one at start."""
     return WorkGate(
         running=MAX_RUNNING_HASHES, queued=MAX_QUEUED_HASHES, wait_seconds=MAX_WAIT_SECONDS
     )

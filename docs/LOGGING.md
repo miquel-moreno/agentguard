@@ -41,6 +41,10 @@ The same configuration, access line and rules. Its own log lines are
 `readiness check failed: <TypeName>` or `status <n>`, and `error page failed: <TypeName>`.
 Since TASK-041 the readiness line also covers the console's database, with the type name only:
 never the URL, the login or the server's message.
+Since TASK-042: `session refused: <CODE>` and `session refused by the gateway` (why a session is
+over, which the page never says), `console database error: <TypeName>`, and a fixed line when the
+gateway does not answer as expected. The gateway writes `console session refused: <CODE>`. Who
+signed in, or failed to, is in `console.security_events` and not in a log.
 A refused request (wrong `Host` or `Origin`, unknown path) leaves only its access line.
 Besides the list below, it never logs a password, a session or form token, a cookie or a
 typed login name. The "Reference" on an error page is the request's correlation id: it is

@@ -1,9 +1,9 @@
 """The console's two cookies (ADR-004 §6 "Cookie and transport", §7; Amendment 1, DR-01, DR-06).
 
-`ag_console`, the session token (first set in TASK-042): host-only (no `Domain`), `Path=/`,
-`HttpOnly`, `SameSite=Strict`, and no `Secure`, because the local profile is plain HTTP. It
-is cleared with the same attributes. Two or more in one request mean **no session** (fail
-closed), and the response clears it (`GateMiddleware`).
+`ag_console`, the session token (set by a sign-in or a password change): host-only (no
+`Domain`), `Path=/`, `HttpOnly`, `SameSite=Strict`, and no `Secure`, because the local
+profile is plain HTTP. It is cleared with the same attributes. Two or more in one request
+mean **no session** (fail closed), and the response clears it (`GateMiddleware`).
 
 `ag_theme`, the theme choice: same attributes, one year. It is not a secret; it is
 `HttpOnly` because no script reads it.
@@ -53,6 +53,13 @@ def read_session_cookie(headers: Headers) -> SessionCookie:
     return SessionCookie(token, duplicated=False)
 
 
+def presented_tokens(headers: Headers) -> list[str]:
+    """Every different, well-formed session token the request carries, duplicates of the
+    cookie included: a sign-in ends the sessions behind all of them."""
+    values = cookie_values(headers, SESSION_COOKIE)
+    return list(dict.fromkeys(value for value in values if _SESSION_TOKEN.fullmatch(value)))
+
+
 def session_cookie(token: str) -> str:
     """The `Set-Cookie` value that stores a session token."""
     if _SESSION_TOKEN.fullmatch(token) is None:
@@ -63,6 +70,11 @@ def session_cookie(token: str) -> str:
 def cleared_session_cookie() -> str:
     """The `Set-Cookie` value that removes the session cookie: the same attributes."""
     return f"{SESSION_COOKIE}=; Max-Age=0; {_ATTRIBUTES}"
+
+
+def sets_session_cookie(set_cookie_values: list[str]) -> bool:
+    """True if a response with these `Set-Cookie` values already decides the cookie."""
+    return any(value.startswith(f"{SESSION_COOKIE}=") for value in set_cookie_values)
 
 
 def read_theme(headers: Headers) -> str:

@@ -1,0 +1,4 @@
+{# The form token of the session whose cookie came with the request; nothing without one. #}
+{% if csrf %}
+<input type="hidden" name="csrf_token" value="{{ csrf }}">
+{% endif %}

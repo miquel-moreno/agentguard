@@ -492,8 +492,8 @@ account CLI works the same way, in its own container (next section).
 
 ## Reviewer accounts (TASK-041)
 
-Owner-run; agents never run it. A reviewer needs an account to use the console (sign-in
-itself comes with TASK-042). The seed creates none: an account exists only because the owner
+Owner-run; agents never run it. A reviewer needs an account to use the console ("Sign in to
+the console" below). The seed creates none: an account exists only because the owner
 made it. The commands run in the one-shot service `console-admin` (profile `tools`), which
 has the console's image, because it hashes passwords. The stack must be up: `console-admin`
 starts the database if needed, but never runs the migrations.
@@ -534,3 +534,30 @@ In the demo profile the same commands take the overlay and its variables, as eve
 above does: `sudo env AGENTGUARD_AGENT_KEY=not-issued-yet ANTHROPIC_API_KEY=probe-not-a-key
 docker compose -f compose.yaml -f compose.demo.yaml --env-file .env.demo --profile tools run
 --rm console-admin …`.
+
+## Sign in to the console (TASK-042)
+
+Owner-run, on the development stack. Use a browser profile of its own and open no other local
+service in it during the session: any program on `127.0.0.1` that this browser visits receives
+the session cookie ([`BROWSER_TESTS.md`](BROWSER_TESTS.md), "The second port").
+
+1. Build and start the stack, with the console:
+   ```sh
+   sudo docker compose build
+   sudo docker compose --profile tools build console-admin
+   sudo docker compose up -d
+   ```
+2. Create Alice's account with the `create` command of the section above. It prints the
+   temporary password once.
+3. Open `http://127.0.0.1:8002/`, exactly: `localhost` is refused.
+4. Sign in as `alice` with the printed password. The console asks for a password of your own:
+   15 characters or more. A long phrase is fine.
+5. The home page greets `reviewer-alice` and says when the session ends. The account panel, at
+   the top right, has the language, the theme, "Stay signed in" and "Sign out".
+
+A session ends after 30 minutes without use and after 8 hours in any case. There is nothing to
+review yet: the queue comes with TASK-043.
+
+After 5 wrong passwords in a row the page asks for a wait, from 1 to 15 minutes; after 30 from
+the same machine too, whoever typed them. A lost password, or an account that 100 wrong
+passwords have disabled, needs `reset`.

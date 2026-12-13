@@ -8,8 +8,17 @@ import pytest
 
 from agentguard.console.app import ConsoleApp
 from agentguard.console.forms import MAX_FORM_BYTES
-from agentguard.console.session import SessionView
-from tests.unit.console.support import FORM, LANGUAGES, ORIGIN, call, console, post_form
+from agentguard.console.session import csrf_token
+from tests.unit.console.fakes import MemoryDatabase
+from tests.unit.console.support import (
+    FORM,
+    LANGUAGES,
+    ORIGIN,
+    call,
+    console,
+    post_form,
+    session_headers,
+)
 
 ORIGIN_HEADER = ("origin", ORIGIN)
 
@@ -184,7 +193,6 @@ def test_the_declared_length_is_checked_before_reading(app: ConsoleApp) -> None:
         b"theme=dark",  # a field missing
         b"next=%2F",
         b"theme=dark&next=%2F&extra=1",  # an undeclared field
-        b"theme=dark&next=%2F&csrf_token=x",  # no session, so not declared
         b"theme=dark&theme=light&next=%2F",  # twice
         b"theme=dark&theme=dark&next=%2F",
         b"theme=dark&next=%2F&",  # an empty pair
@@ -202,29 +210,34 @@ def test_only_the_declared_fields_each_exactly_once(app: ConsoleApp, body: bytes
     assert _send(app, body, FORM) == 400
 
 
-# --- the form token (the hook for TASK-042) -----------------------------------------------
+# --- the form token -----------------------------------------------------------------------
 
 
-def test_with_a_session_the_form_also_needs_its_token() -> None:
-    token, other = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
-    signed_in = console(session_lookup=lambda _request: SessionView(csrf_token=token))
+def test_with_a_session_cookie_the_form_also_needs_its_token() -> None:
+    database = MemoryDatabase()
+    app = console(database=database)
+    cookie, other = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    good = csrf_token(cookie)
 
     def status(*extra: tuple[str, str]) -> int:
-        answer = post_form(signed_in, "/es/theme", [*_theme(), *extra])
+        answer = post_form(app, "/es/theme", [*_theme(), *extra], session_headers(cookie))
         assert (answer.all("set-cookie") != []) == (answer.status == 303)
         return answer.status
 
-    assert status(("csrf_token", token)) == 303
-    assert status(("csrf_token", other)) == 403
-    assert status(("csrf_token", "")) == 403
-    assert status(("csrf_token", "ñ")) == 403
-    assert status() == 400  # a declared field is missing
-    assert status(("csrf_token", token), ("csrf_token", token)) == 400
+    assert status(("csrf_token", good)) == 303
+    for wrong in (csrf_token(other), "", "ñ", cookie, good.upper(), good[:-1]):
+        assert status(("csrf_token", wrong)) == 403
+    assert status() == 403  # a missing one is the same answer
+    assert status(("csrf_token", good), ("csrf_token", good)) == 400
     # The Origin is still needed: the token does not replace it.
-    answer = post_form(signed_in, "/es/theme", [*_theme(), ("csrf_token", token)], [])
+    without_origin = session_headers(cookie)[1:]
+    answer = post_form(app, "/es/theme", [*_theme(), ("csrf_token", good)], without_origin)
     assert answer.status == 403
+    # The theme never reads the session, so it never extends it either.
+    assert database.calls == []
 
 
-def test_the_session_view_does_not_print_its_token() -> None:
-    token = secrets.token_urlsafe(32)
-    assert token not in repr(SessionView(csrf_token=token))
+def test_without_a_session_cookie_a_token_is_ignored() -> None:
+    """A page rendered before the session ended in another tab."""
+    form = [*_theme(), ("csrf_token", csrf_token(secrets.token_urlsafe(32)))]
+    assert post_form(console(), "/es/theme", form).status == 303

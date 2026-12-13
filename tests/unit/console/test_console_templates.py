@@ -98,6 +98,7 @@ def violations(source: str) -> list[str]:
 def test_the_scan_covers_the_templates() -> None:
     names = {path.name for path in TEMPLATES}
     assert names >= {"base.html", "shell.html", "sign_in.html", "error.html", "_preferences.html"}
+    assert names >= {"auth.html", "home.html", "password.html", "_account.html", "_csrf.html"}
     assert {path.suffix for path in TEMPLATES} == {".html"}
 
 
@@ -203,9 +204,12 @@ def test_the_sign_in_page(app: ConsoleApp, language: str) -> None:
     theme, sign_in = page.all("form")
     assert (theme["method"], theme["action"]) == ("post", f"/{language}/theme")
     assert (sign_in["method"], sign_in["action"]) == ("post", f"/{language}/sign-in")
-    fields = {f["name"]: f for f in page.all("input")}
-    assert set(fields) == {"next", "login", "password"}
-    assert fields["next"]["value"] == f"/{language}/sign-in"
+    theme_next, *inputs = page.all("input")
+    assert (theme_next["name"], theme_next["value"]) == ("next", f"/{language}/sign-in")
+    fields = {f["name"]: f for f in inputs}
+    assert len(inputs) == 3 and set(fields) == {"next", "login", "password"}
+    assert fields["next"]["value"] == f"/{language}/"  # the home page
+    assert not {"value"} & (fields["login"].keys() | fields["password"].keys())
     assert fields["login"]["autocomplete"] == "username"
     assert fields["password"]["autocomplete"] == "current-password"
     assert fields["password"]["type"] == "password"

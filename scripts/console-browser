@@ -14,19 +14,25 @@
 #   3. checks from the host, not from a container (checkpoint 1, DR-10): `compose port
 #      console 8002` is exactly 127.0.0.1:8002, GET http://127.0.0.1:8002/healthz succeeds,
 #      and every port the project publishes is bound to 127.0.0.1. Result: host-check.json;
-#   4. runs the suite (tests/browser) in the `browser` service, with one mount, /out;
-#   5. copies the screenshots and summary.json to --out (default ./browser-out, git-ignored);
-#   6. removes the project (`down -v`), also on error or Ctrl-C, unless --keep.
-# Exit 0 only if every test passed and summary.json exists; 1 a test failed or the suite did
-# not finish (its own exit code is printed); 2 a bad argument or environment (a taken port, a
-# build or start failure); 3 a host check failed.
+#   4. creates two console accounts with the account CLI, one for each language's tests. Their
+#      temporary passwords stay in this shell's memory: they go to the suite on its standard
+#      input, never to a file, an argument, a container's configuration or the screen;
+#   5. runs the suite (tests/browser) in the `browser` service, with one mount, /out;
+#   6. copies the screenshots and summary.json to --out (default ./browser-out, git-ignored);
+#   7. looks for both passwords in the results and in the services' logs (TASK-042, DR-07);
+#   8. removes the project (`down -v`), also on error or Ctrl-C, unless --keep.
+# Exit 0 only if every test passed, summary.json exists and no password was found; 1 a test
+# failed, the suite did not finish (its own exit code is printed) or a password was found;
+# 2 a bad argument or environment (a taken port, a build or start failure, an account that
+# could not be made); 3 a host check failed.
 #
 # --out may be a new or empty folder, or one that an earlier run of this script created (its
 # old results are replaced); any other folder is refused, so nothing of yours is deleted.
 #
-# Compose runs with the repository's development defaults only: an empty --env-file, the
-# interpolated variables unset, `-f compose.yaml` only (never `.env`, `.env.demo` or the
-# demo overlay). Nothing here prints an environment or a secret.
+# Compose runs with the repository's development defaults: the interpolated variables unset,
+# `-f compose.yaml` only (never `.env`, `.env.demo` or the demo overlay), and an --env-file of
+# this script with one thing in it, the short sessions (a test waits for the end of one).
+# Nothing here prints an environment or a secret.
 
 set -euo pipefail
 
@@ -38,7 +44,18 @@ COMPOSE_VARIABLES=(
   POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB
   AGENTGUARD_GATEWAY_DB_PASSWORD AGENTGUARD_EXECUTOR_DB_PASSWORD AGENTGUARD_EXECUTOR_TOKEN
   AGENTGUARD_CONSOLE_TOKEN AGENTGUARD_CONSOLE_DB_PASSWORD
+  AGENTGUARD_CONSOLE_SESSION_IDLE_SECONDS AGENTGUARD_CONSOLE_SESSION_ABSOLUTE_SECONDS
 )
+# The shortest the settings allow. tests/browser/support.py has the first one too.
+SHORT_SESSIONS="AGENTGUARD_CONSOLE_SESSION_IDLE_SECONDS=60
+AGENTGUARD_CONSOLE_SESSION_ABSOLUTE_SECONDS=300"
+# Runs in the `browser` container: two lines of standard input become two variables of the
+# test process and of nothing else.
+RECEIVE_PASSWORDS='
+IFS= read -r AGENTGUARD_BROWSER_PASSWORD_ES &&
+IFS= read -r AGENTGUARD_BROWSER_PASSWORD_EN &&
+export AGENTGUARD_BROWSER_PASSWORD_ES AGENTGUARD_BROWSER_PASSWORD_EN &&
+exec "$@" </dev/null'
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 DOCKER=""
@@ -128,13 +145,13 @@ compose() {
     unset_args+=(-u "$name")
   done
   (cd "$ROOT" && env "${unset_args[@]}" "${DOCKER_CMD[@]}" compose \
-    --env-file "$EMPTY_ENV" -f compose.yaml -p "$PROJECT" --profile browser "$@")
+    --env-file "$STACK_ENV" -f compose.yaml -p "$PROJECT" --profile browser --profile tools "$@")
 }
 
 start_stack() {
   # What a killed run may have left in this project goes first: the stack is always fresh.
   compose down -v --remove-orphans || return 2
-  compose build migrate executor app console browser || return 2
+  compose build migrate executor app console console-admin browser || return 2
   if ! compose up -d --wait --wait-timeout 180 console; then
     # The application services only, never `db` (docs/LOGGING.md).
     compose logs --no-color --tail 50 migrate executor app console >&2 || true
@@ -204,6 +221,54 @@ sys.exit(0 if all(checks.values()) else 3)
 ' "$address" "$containers" "$commit" "$HEALTH_URL" "${OUT}/host-check.json"
 }
 
+create_account() {
+  # $1 tenant, $2 reviewer (both of the seed), $3 login. Prints the temporary password, which
+  # is all that the CLI writes to stdout: call it only inside $(…).
+  compose run --rm -T console-admin python -m agentguard.cli.accounts create \
+    --tenant "$1" --reviewer "$2" --login "$3" --operator console-browser </dev/null
+}
+
+create_accounts() {
+  # Sets PASSWORD_ES and PASSWORD_EN. Names as in tests/browser/support.py.
+  local password
+  PASSWORD_ES="$(create_account acme reviewer-alice browser-es)" || return 2
+  PASSWORD_EN="$(create_account globex reviewer-carol browser-en)" || return 2
+  for password in "$PASSWORD_ES" "$PASSWORD_EN"; do
+    if [[ ! "$password" =~ ^[A-Za-z0-9_-]{16,}$ ]]; then
+      echo "console-browser: the account command did not print a password" >&2
+      return 2
+    fi
+  done
+}
+
+run_suite() {
+  printf '%s\n' "$PASSWORD_ES" "$PASSWORD_EN" |
+    compose run --rm -T -v "${RESULTS}:/out" browser \
+      sh -c "$RECEIVE_PASSWORDS" sh pytest -p no:cacheprovider tests/browser
+}
+
+no_password_left() {
+  # 0 only if neither password is in a file of the results or in a service's log. `printf`
+  # and `[[` are part of this shell, so no argument of a process has one either.
+  local logs password status=0
+  printf '%s\n' "$PASSWORD_ES" "$PASSWORD_EN" | grep -rqaF -f - -- "$RESULTS" || status=$?
+  if [[ "$status" -ne 1 ]]; then # 0: found; 2: grep could not look
+    echo "console-browser: a temporary password is in the results, or they cannot be read" >&2
+    return 1
+  fi
+  logs="$(compose logs --no-color migrate executor app console)" || return 1
+  if [[ "$logs" != *agentguard.access* ]]; then
+    echo "console-browser: the services' logs cannot be checked" >&2
+    return 1
+  fi
+  for password in "$PASSWORD_ES" "$PASSWORD_EN"; do
+    if [[ "$logs" == *"$password"* ]]; then
+      echo "console-browser: a temporary password is in a service's log" >&2
+      return 1
+    fi
+  done
+}
+
 collect_results() {
   # Regular files of the two expected kinds only, never a link made inside the container.
   local file
@@ -233,8 +298,8 @@ main() {
   WORKDIR="$(mktemp -d)"
   trap cleanup EXIT
   trap 'exit 130' INT TERM
-  EMPTY_ENV="${WORKDIR}/empty.env"
-  : >"$EMPTY_ENV"
+  STACK_ENV="${WORKDIR}/sessions.env"
+  printf '%s\n' "$SHORT_SESSIONS" >"$STACK_ENV"
   # The container writes here as uid 10001; the folder above it is private to this user.
   RESULTS="${WORKDIR}/results"
   mkdir "$RESULTS"
@@ -250,7 +315,17 @@ main() {
     exit 3
   fi
 
-  compose run --rm -T -v "${RESULTS}:/out" browser || status=$?
+  if ! create_accounts; then
+    echo "console-browser: the test accounts could not be made" >&2
+    exit 2
+  fi
+
+  run_suite || status=$?
+  if ! no_password_left; then
+    # Nothing is copied: --out may be uploaded by CI.
+    echo "console-browser: FAIL (password check)" >&2
+    exit 1
+  fi
   collect_results
   if [[ "$status" -eq 0 && -s "${OUT}/summary.json" ]]; then
     echo "console-browser: PASS (results in ${OUT})"
