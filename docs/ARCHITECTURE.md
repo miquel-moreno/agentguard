@@ -223,5 +223,19 @@ The full statement (G1–G8: wording, scope, evidence; deferred hardening with r
 - The audit trail is append-only against the application roles and accidental owner writes, and verifiable per request for completeness and consistency with the rows (`verify_chain`, `verify_request_evidence`); append-only does not stop a role with `INSERT` from adding false events, the verifier cannot tell a forged consistent chain from a real one, and the trail is not tamper-evident against a database superuser until the v0.2 hash chain.
 - SHA-256 (request fingerprint, policy hash) binds data and detects a change between stored copies; it does not authenticate who wrote them.
 
+## Planned in v0.2
+Nothing here exists yet. The design is [ADR-004](adr/ADR-004-reviewer-console.md) (status
+Proposed, TASK-037); the plan and gates are in [`ROADMAP.md`](ROADMAP.md), "Phase 5 — v0.2".
+- **Reviewer console**: a separate process `console` for people, with its own accounts,
+  sessions, database role and networks. It decides nothing: approve and reject go through
+  the gateway's existing T2 and dispatch, and the gateway derives the reviewer from the
+  live session.
+- **Sealed audit trail**: an operator-run sealer chains committed audit events outside the
+  core transactions, and an offline verifier checks them against signed checkpoints.
+- **Policy Lab**: a read-only comparison of a draft policy with the published one, on
+  synthetic cases.
+
+T1–T4, R, the reconciler, revocation and their lock order do not change.
+
 ## Out of scope for v0.1
 Policy publication API, simulation and diff (v0.2), web UI, MCP proxy, arbitrary HTTP/SQL/shell tools, real payments, SSO, Kubernetes, queues.

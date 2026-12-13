@@ -141,7 +141,30 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   required checks) and `release-tags`; the owner's push is two steps:
   `git push origin HEAD:refs/heads/ci-check`, CI green, then `git push origin main`.
   Public name Actarven at the v0.2 publication (brand only). The evidence clarification
-  `docs/evidence/2026-12-12_P4-B3_clarification.md`; v0.2 design next (ADR-004).
+  `docs/evidence/2026-12-12_P4-B3_clarification.md`. v0.1.1 = `c4d301a` (TASK-036).
+
+## v0.2 rules (TASK-037; `docs/adr/ADR-004-reviewer-console.md`, Proposed)
+Design only so far: **no v0.2 code before the external design review is recorded in
+`docs/ROADMAP.md`** ("Phase 5 — v0.2": gates V2-*, checkpoints, TASK-038 to TASK-051). A
+deviation from the ADR is an amendment to it, never a silent change. The implementer then keeps:
+- **The console decides nothing.** Approve/reject only through the gateway's existing T2 and
+  dispatch; the gateway derives reviewer and tenant from the live session, and no request has an
+  identity field. The console has no grant on core tables, no executor token, and never imports
+  `agentguard.persistence`, `agentguard.executor` or `agentguard.api`.
+- T1–T4, R, the reconciler, revocation and their lock order do not change (only the additive
+  `channel` audit key on console decisions). The sealer stays outside those transactions, and
+  finds events by anti-join, never by `id > last`.
+- **No inline script or style**, no CDN, no third-party request; every task works without
+  JavaScript. No `GET` changes anything; every `POST` checks the exact `Origin` and the form token.
+- **Every string is untrusted and escaped**: autoescape on, no `safe`, no `Markup`, no HTML in
+  translations.
+- **Both languages (es, en) in every UI test**; same keys in both catalogues; every reason code
+  translated.
+- Results are read back from the gateway, never assumed; `UNKNOWN` is never shown as "nothing was
+  refunded"; a decision is never re-sent automatically.
+- Never log passwords, session or form tokens, typed login names, customer names, amounts or drafts.
+- The checkpoint key never enters a container, the database or the repo; agents never run the
+  checkpoint or browser owner scripts.
 
 ## Operator roles (TASK-020; `docs/ARCHITECTURE.md`, "Operator CLI → role")
 Every operator CLI connects with the owner URL and runs `SET LOCAL ROLE` first in each

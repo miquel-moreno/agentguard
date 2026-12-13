@@ -1,6 +1,6 @@
 # Roadmap
 
-Updated: 2026-12-12. Source of truth for phase status; task details live in `docs/STATUS.md`.
+Updated: 2026-12-13. Source of truth for phase status; task details live in `docs/STATUS.md`.
 
 | Phase | Scope | Status |
 |---|---|---|
@@ -11,7 +11,7 @@ Updated: 2026-12-12. Source of truth for phase status; task details live in `doc
 | **Checkpoint: independent external audit** | See below | Held 2026-12-08 on `82b59b1`: **NO APTO** |
 | **3R Audit remediation** | Gates C1–C8 of the audit (see "Phase 3R gates"), including private CI (T-002, gate C8, moved here from Phase 4), reproducibility and a real two-process smoke | **Closed (2026-12-10).** All gates C1–C8 PASS on `b3bef37` (C1 TASK-014; C2 TASK-016; C3 TASK-015; C4 TASK-017; C5 TASK-018; C6 TASK-019; C7 TASK-020; C8 TASK-021 + owner actions). Second external review 2026-12-09 on `071c378`: **NO APTO** (C4, C7 FAIL); remediation: "Second-review conditions" D1–D4 all PASS (TASK-022 to TASK-026; D4 on `2aa4350`, CI run `48510176430`). Closing review 2026-12-10 on `b3aa879`: **APTO CON RESERVAS** (see "Closing review (2026-12-10)") |
 | 4 Real agent + v0.1 | Real Claude agent example in `examples/` (including adversarial prompts), README quickstart, v0.1 release | **Complete (2026-12-12)**; P4-C2 **Done** (owner, 2026-12-12: rulesets on `main` and on the release tags, see P4-C2); P4-C1 per the owner's v0.1.0 release record ([`RELEASE.md`](RELEASE.md) §3). Post-release review 2026-12-12: OK WITH CORRECTIONS, corrected in TASK-035 (v0.1.1; see "Post-release review (2026-12-12)") — real-model run on `1449cf4`: 8 scenarios, oracle all PASS, no violation of the listed invariants detected in the final snapshot ([evidence](evidence/2026-12-12_P4-B3_real_model_run.md), [limits](evidence/2026-12-12_P4-B3_clarification.md)); TASK-032 done (`1449cf4`); TASK-033 done (evidence, SHA pins, license metadata, CHANGELOG 0.1.0 dated; its commit is the v0.1.0 tag target). History: authorized by the Product Owner on `b3aa879`, with the closing review's reservations as acceptance criteria (see "Phase 4 acceptance criteria (from the closing review)"); TASK-027 done (`590476b`); design: [ADR-003](adr/ADR-003-demo-agent.md) (TASK-028, `a8f8062`; Amendment 1 in TASK-029); TASK-029 done (P4-A2, `28b7493`); TASK-030 done (P4-A3, `6d007c3`; Amendment 2); TASK-031 done (P4-B1/P4-B2 implementation, the agent's cage; Amendment 3; `1269956`; probe evidence all PASS); TASK-032 done (real-model runner and oracle, README, release files; Amendment 4; `1449cf4`); TASK-033 done (owner real-model run recorded, SHA pins, license metadata; Amendment 5; see "Phase 4 plan (ADR-003)") |
-| v0.2 | Reviewer console, small read-only Policy Lab, per-tenant audit hash chain; public name Actarven | **Planned** — design next (ADR-004); see "v0.2 (planned)" |
+| 5 v0.2 | Reviewer console (Spanish and English), sealed audit trail with signed checkpoints, small read-only Policy Lab; public name Actarven at publication | **Designed, not started** — [ADR-004](adr/ADR-004-reviewer-console.md) Proposed (TASK-037); code starts only after the external design review (checkpoint 1); see "Phase 5 — v0.2" |
 
 ## Mandatory checkpoint between Phase 3 and Phase 4
 When every Phase 3 task has passed (owner-run integration tests green and committed):
@@ -193,33 +193,97 @@ data. Its findings and their status:
 | PR-04 | Low | The real-model evidence's claims | **Done** — TASK-035: [`evidence/2026-12-12_P4-B3_clarification.md`](evidence/2026-12-12_P4-B3_clarification.md), one sentence of the note replaced, README project status. Future runs should record the baseline and per-scenario outcomes (open, next integrated demo) |
 | PR-05 | Low | Quickstart safety | **Done** — TASK-035: the disposable-stack warning, Python 3, fresh checkout, no shell tracing or shared host |
 | PR-06 | Low (scope) | The proxy described beyond what it enforces | **Done** — TASK-035: "a CONNECT destination allowlist with public-IP filtering" in README, `DEMO.md`, T27, ADR-003; the stale `compose.yaml` comment fixed |
-| PR-07 | Informational | Isolation evidence and real-model run on different images and commits | **Open** — rerun the isolation probe on the final images, with commit and image provenance, before the next integrated real-model demo (a v0.2 gate) |
+| PR-07 | Informational | Isolation evidence and real-model run on different images and commits | **Open** — rerun the isolation probe on the final images, with commit and image provenance, before the next integrated real-model demo (v0.2 gate **V2-I7**, TASK-048) |
 | PR-08 | Informational | Supply-chain hygiene; two `.gitleaksignore` entries without an explanation | **Done** for the explanations — TASK-035 (comments only, fingerprints unchanged). Ongoing: one-update-at-a-time dependency reviews, image digests |
 
-## v0.2 (planned)
+## Phase 5 — v0.2
 
-Scope: the reviewer's product vision,
+Design: [ADR-004](adr/ADR-004-reviewer-console.md) (TASK-037, **Proposed**; it becomes
+Accepted after checkpoint 1). The external reviewer's product vision,
 [`audits/2026-12-12_v0.2_product_vision.md`](audits/2026-12-12_v0.2_product_vision.md),
-is an **input** to the v0.2 design, not a decision. The design is the next task
-(ADR-004): the human reviewer console, a small read-only Policy Lab and a per-tenant
-audit hash chain with anchored checkpoints, synthetic data only.
+was an input; where the ADR differs, it says why.
 
-The vision's gates are **proposed, not yet adopted** (ADR-004 decides them):
-- design: D1 (scope, naming, reviewer journeys), D2 (session, role, tenant, CSRF/XSS,
-  rate, logging and deployment contracts), D3 (Policy Lab semantics, hash chain, anchor
-  and locking);
-- before the integrated demo: I1 (the v0.1 journal recovery regression closed: TASK-035),
-  I2 (auth and web controls), I3 (the exact immutable payload; approve and reject on the
-  same domain path), I4 (policy simulation without live effects), I5 (audit chain and
-  anchor under tampering and concurrency), I6 (cage, isolation and secret boundaries
-  preserved, including PR-07);
-- publication: P1 (CI on the release commit), P2 (usable, accessible UI), P3
-  (reproducible demonstration), P4 (external focused review and explicit release
-  approval).
+### Scope
+In priority order (Product Owner, 2026-12-12/13). If time runs short, item 3 is cut before
+item 1 is weakened.
+1. **Reviewer console:** sign-in, queue, decision screen, approve and reject, history and
+   timeline, in Spanish and English, on a phone or a desktop.
+2. **Audit integrity:** events sealed in a per-tenant hash chain off the hot path, signed
+   checkpoints, an offline verifier.
+3. **Policy Lab:** a draft policy compared with the published one on synthetic cases,
+   read-only.
+
+Synthetic data only: no real payments, no real customer data, no production claim.
+
+Not in v0.2: policy editing or publishing in the UI, historical replay (v0.3), free-text
+notes, notifications, sign-up, e-mail recovery, external identity providers, MFA, new
+tools, a hosted service.
 
 **Public name: Actarven**, decided by the Product Owner, applied at the v0.2
 publication: the repository and the README brand only, "formerly AgentGuard". Python
 modules, environment variables, database roles and migrations keep their names.
+
+### Acceptance gates
+**Adopted** (TASK-037), adapted from the vision's D1–D3, I1–I6 and P1–P4. Checkpoint 1 may
+still change them; after it, a change is recorded here with its reason. A gate is PASS only
+with evidence on an identified commit. Section numbers refer to ADR-004.
+
+| Gate | Criterion | Verification | Status |
+|---|---|---|---|
+| **V2-D1** | Scope, public name, synthetic-only boundary and the reviewer's path agreed | Product Owner's decisions recorded (ADR-004 §1); Spanish and English prototypes, with one visual direction chosen | Open: decisions recorded; the prototypes and the choice are pending |
+| **V2-D2** | Contracts fixed for sessions, roles, tenant derivation, CSRF, XSS, throttling, logging and deployment | ADR-004 §3–§10, threats T28–T40, route and role matrix (§7), test plan (§15); checkpoint 1 | Proposed (TASK-037) |
+| **V2-D3** | Sealing, checkpoints and Policy Lab semantics fixed, failure modes and limits included | ADR-004 §12, §13; checkpoint 1 | Proposed (TASK-037) |
+| **V2-I1** | An uncertain refund never becomes a new request (PR-01 stays closed) | The TASK-035 regressions and integration I5 pass on the release candidate; the regression proof is repeated if that code changed | Closed in v0.1.1 (`715256a`); re-check before the integrated demo |
+| **V2-I2** | Authentication and web controls hold at the server | Integration and real-browser tests: fixation, sign-out, idle and absolute expiry, disabled account, throttling, CSRF (another port, `null` origin), markup in data, framing, CSP, another tenant's ids and counts, agent key against console routes, console token without a session | Open |
+| **V2-I3** | The reviewer sees the exact immutable arguments and all of P6 before deciding; the decision runs on the existing path | Browser tests in both languages, by keyboard and without JavaScript; every row of the state matrix and every race of ADR-004 §8; the SQL oracle and `verify_chain` after each; the diff shows no change in T1–T4 but the `channel` payload key | Open |
+| **V2-I4** | The Policy Lab has no effect and is honest about its limits | Golden cases; row counts of every table equal before and after; the draft in no log; limits enforced | Open (may be cut with item 3) |
+| **V2-I5** | Sealing detects what ADR-004 §12 says it detects, and leaves the core alone | Change, deletion, reordering, insertion and truncation against a retained checkpoint; a full re-seal; late commits, rollbacks and two sealers; a missing checkpoint reported as unanchored; the v0.1 race and stress suites unchanged with the sealer running | Open |
+| **V2-I6** | The agent's cage, the executor's isolation and the secret boundaries are preserved with the console added | Isolation probe with new checks: console unreachable from the sandbox (with a positive control), agent key refused on the console routes, console without a route to the executor, new secret names forbidden in the sandbox | Open |
+| **V2-I7** | **PR-07:** the isolation evidence and the real-model run come from the **same** commit and images | Probe, then the real-model run with a console approval, then the oracle and the offline verifier, all recording the same commit and image ids; also the baseline and per-scenario outcomes (PR-04) | Open |
+| **V2-P1** | CI green on the release commit; no test, gate or scan weakened | Unit, integration, smoke, browser and secret-scan jobs; pinned actions and images; branch protection | Open |
+| **V2-P2** | The interface is usable, accessible (WCAG 2.2 AA as a target) and states its limits | Screenshots in both languages and widths; automated checks and a keyboard walkthrough; 3 to 5 short sessions with non-technical people if feasible (not market validation) | Open |
+| **V2-P3** | Anyone can reproduce the demonstration | Clean install from the README in both languages; the 60-second recording made from real results; architecture diagram; release notes; evidence without secrets | Open |
+| **V2-P4** | Focused external review of security and claims, then an explicit release decision | Checkpoint 3's result and the Product Owner's decision, with date and commit | Open |
+
+### External checkpoints
+Work stops at each one until its findings are reviewed and the Product Owner says to
+continue, recorded here with date and commit.
+1. **After this design** (V2-D1 to V2-D3), before any code. *Next step.*
+2. **After the reviewer's vertical slice** (TASK-043; V2-I2 and V2-I3).
+3. **Before publication** (after TASK-050; V2-I1 to V2-I7, V2-P1 to V2-P3).
+
+### Plan
+One deliverable per task. Each ends with `make verify` green, the owner's integration run
+green, and something to show.
+
+| Task | Deliverable | Gates | What can be shown |
+|---|---|---|---|
+| TASK-037 | ADR-004, threats, gates and this plan (docs only) | V2-D1…D3 | The design |
+| — | **Checkpoint 1** | | |
+| TASK-038 | Console skeleton: process, image target, networks, security headers, language catalogue, error pages, logging, route-matrix test; no accounts and no data | V2-I2 (part) | A bilingual shell on `127.0.0.1:8002` |
+| TASK-039 | Browser test harness: pinned Playwright container, owner script, CI job, screenshots, first accessibility checks | V2-I2, V2-P2 (part) | Screenshots of the shell in both languages |
+| TASK-040 | Reviewer accounts: migration `0015_console`, roles and grants, password hashing, the operator CLI and its audit events | V2-I2 (part) | Create, reset and disable an account |
+| TASK-041 | Sign-in and sessions: throttling, rotation, expiry, forced password change, sign-out; the gateway's session-derived reviewer | V2-I2 | Alice signs in and out |
+| TASK-042 | Queue and decision screen, read-only, with the gateway's new read routes | V2-I3 (part) | A pending refund with everything P6 asks for |
+| TASK-043 | Approve and reject through the gateway: confirmation, `channel`, every state and race | V2-I2, V2-I3 | The whole approval in a browser |
+| — | **Checkpoint 2** | | |
+| TASK-044 | Overview, history and the request timeline | V2-I3 | "What happened to this refund?" |
+| TASK-045 | The sealer: migration `0016_audit_seals`, role, CLI, concurrency and fault tests | V2-I5 (part) | A sealed trail; the seal number in the timeline |
+| TASK-046 | Export, offline verifier, signed checkpoints and their owner scripts | V2-I5 | A tampered row found offline |
+| TASK-047 | Policy Lab | V2-I4 | A draft compared with the live policy |
+| TASK-048 | Isolation probe extended for the console; integrated real-model run with a console approval, on the same images (PR-07) | V2-I1, V2-I6, V2-I7 | One evidence set, one commit |
+| TASK-049 | The 60-second demo and the bilingual README | V2-P2, V2-P3 | The recording |
+| TASK-050 | Release preparation: claims review, GUARANTEES, changelog, checklist | V2-P1 | The release candidate |
+| — | **Checkpoint 3** | V2-P4 | |
+| TASK-051 | Corrections from checkpoint 3, release v0.2 and the rename to Actarven | V2-P1, V2-P4 | v0.2 |
+
+Two changes to the order first suggested: the browser harness moves from near the end to
+second place, because browsers are what enforce CSP, cookies and framing, and checkpoint 2
+needs that evidence; accounts and sessions are two tasks, and so are the sealer and the
+checkpoints.
+
+The visual direction (V2-D1) is needed before TASK-042. TASK-038 to TASK-041 can use plain
+styling.
 
 ## Product Owner decisions (2026-12-08)
 - **C2 / H02 (time contract): option A.** A grant or approval is valid if it was valid at the authorization linearization point:
