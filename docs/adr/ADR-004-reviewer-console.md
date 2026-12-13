@@ -1,6 +1,6 @@
 # ADR-004: v0.2 — the reviewer console, audit sealing and the Policy Lab
 
-Status: **Accepted (with Amendments 1 to 4)** · Date: 2026-12-13 · Proposed by: the Tech Lead's
+Status: **Accepted (with Amendments 1 to 5)** · Date: 2026-12-13 · Proposed by: the Tech Lead's
 brief (TASK-037) and the implementer's analysis · Base: `c4d301a` (`v0.1.1`) · Reviewed at
 checkpoint 1 on `51c8fe7`: **APTO CON CORRECCIONES**
 ([result](../audits/2026-12-13_v0.2_design_review_result.md)). Amendment 1 (TASK-038)
@@ -9,7 +9,8 @@ paragraph is marked `(Amendment 1, DR-xx)`. DR-07 to DR-14 are acceptance criter
 tasks that implement them (`docs/ROADMAP.md`, "Checkpoint 1 conditions by task").
 Amendment 2 (TASK-039) closes the question of the History filters. Amendment 3 (TASK-041) adds
 the purge role and its retention. Amendment 4 (TASK-042) records how sign-in and sessions read
-§5 to §7.
+§5 to §7. Amendment 5 (TASK-043) does the same for the read routes, the inbox and the decision
+screen.
 
 Inputs: the external reviewer's vision
 ([`2026-12-12_v0.2_product_vision.md`](../audits/2026-12-12_v0.2_product_vision.md), an
@@ -20,7 +21,7 @@ Owner's decisions of 2026-12-12/13, ADR-001, ADR-002 and ADR-003.
 
 Everything below is **planned**, except what `docs/STATUS.md` records as done (the console
 skeleton, TASK-039; its browser tests, TASK-040; the reviewer accounts, TASK-041; sign-in and
-sessions, TASK-042). Names of tables, routes, roles and modules are the
+sessions, TASK-042; the inbox and the decision screen, read-only, TASK-043). Names of tables, routes, roles and modules are the
 contract the implementing tasks follow; a deviation is an amendment to this ADR.
 
 ## 1. Context
@@ -457,12 +458,12 @@ The "Auth" column has four categories (Amendment 1, DR-06): **none**; **session*
 | `POST /{lang}/sign-in` | Sign in | none | Origin | Each success makes a new session | `GET /session`, only for a `full` session: the gateway refuses a password-change one (Amendment 1, DR-02) | `security_events`: `sign_in.succeeded`, `.failed` or `.throttled` |
 | `POST /{lang}/sign-out` | Sign out | any session | yes | Repeating is harmless | — | `session.revoked` |
 | `GET /{lang}/password` | Form | any session | — | — | — | — |
-| `POST /{lang}/password` | Change own password (current one required) | any session | yes | A repeat fails on the old password | — | `password.changed` |
+| `POST /{lang}/password` | Change own password (current one required) | any session | yes | A repeat fails on the old password | — | `password.changed` or, since Amendment 5, `password.refused` |
 | `POST /{lang}/session/extend` | "Stay signed in" (Amendment 1, DR-06) | session | yes | Slides the idle expiry by the rule of section 6; repeating is harmless | — | — |
 | `POST /{lang}/theme` | Set the theme: `system`, `light` or `dark` (Amendment 1, DR-06) | any | Origin; with a session, also the token | Sets one cookie; repeating is harmless | — | — |
 | `GET /{lang}/` | Overview | session | — | — | `GET /overview` | — |
-| `GET /{lang}/approvals` | Queue; filter by status | session | — | — | `GET /approvals` | — |
-| `GET /{lang}/approvals/{id}` | Decision screen, or its result | session | — | — | `GET /approvals/{id}` | — |
+| `GET /{lang}/approvals` | Queue of the pending ones, with the first one beside it (Amendment 5) | session | — | — | `GET /approvals`, `GET /approvals/{id}` | — |
+| `GET /{lang}/approvals/{id}` | The same screen with this one: to decide, or its result | session | — | — | `GET /approvals`, `GET /approvals/{id}` | — |
 | `GET /{lang}/approvals/{id}/approve`, `…/reject` | Confirmation page, with a confirmation token (section 5; Amendment 1, DR-03); decides nothing | session | — | — | `GET /approvals/{id}` | — |
 | `POST /{lang}/approvals/{id}/approve` | Approve | session | yes, and the confirmation token | One-shot transition on the approval; a repeat is 409 and shows the stored state | `POST …/approve` | `audit_events`: `action.approved` (or `.approval_expired`, `.revoked`), then T3 and T4's |
 | `POST /{lang}/approvals/{id}/reject` | Reject | session | yes, and the confirmation token | As above | `POST …/reject` | `action.rejected` (or `.approval_expired`) |
@@ -1199,6 +1200,75 @@ defaults.
 **Pause points.** `ConsoleStore._pause` does nothing. The race tests replace it in a subclass in
 `tests/integration/`, which the image does not contain and which needs the repository's two
 test settings.
+
+## Amendment 5 (TASK-043)
+
+From the TASK-043 brief (Tech Lead, 2026-12-13) and its implementation. It records how the read
+part of §5, §7 and §8 was read. No transaction that decides or executes changed.
+
+**The gateway's read routes (§5, DR-08)**
+- **One snapshot for each route**, not only for the detail: `/overview`, `/approvals` and
+  `/approvals/{id}` are each one `REPEATABLE READ, READ ONLY` transaction, rolled back at the
+  end. `observed_at` is its `now()`, and the console measures "minutes left" from it.
+- **`/approvals` has one status, `pending`**, which is also the default. An approval past its
+  deadline is not in it, whatever its row says, and can still be read by its id. Decided
+  requests are History (TASK-045). `limit` is 1 to 50, 20 if it is left out.
+- **The cursor** carries the last `(expires_at, id)`. It is signed with a key derived from the
+  console's service token, in a domain of its own, over the tenant and the status. A forged one
+  and another tenant's are the same 400 `INVALID_CURSOR`.
+- **`decided_last_24h`** counts the approvals that a reviewer decided in the last 24 hours, by
+  the state of their request now.
+- **`needs_operator`** counts `UNKNOWN`, and `EXECUTING` and `AUTHORIZED` under the conditions
+  on which the reconciler would take them, its grace included. It counts requests, also those
+  that the policy allowed by itself and that never had an approval.
+- **Missing facts.** A fact that is absent is `null`, and `missing` has its reason code under the
+  field's name. `cumulative.now` is `null` (`REQUEST_FINISHED`) once the request holds no
+  reservation: a paid refund is already in the refunded part, and adding the own amount would
+  count it twice. `decided.channel` is `null` (`NOT_RECORDED`) until TASK-044 records it.
+- **Fields beside those of §5:** `customer.in_agent_scope` (whether the customer is assigned to
+  the agent now), `scale`, `approval_window_seconds` (this gateway's configuration) and
+  `events`.
+- **`scale`** is the two limits, worked out in the gateway. It is there only if the published
+  policy is the version that decided the request, its refund rules are exactly the three bands
+  of the demo policy, in one currency, and the request fell in the middle one. The policy
+  document never goes to the console.
+- **`events`** is the request's audit trail: event names, times and reason codes, the latest 100.
+  Never a payload or an actor. A name that the catalogue lacks is `unknown`.
+- **`T4_CUMULATIVE_BEFORE` is untouched.** The two parts have a statement of their own,
+  `T4_CUMULATIVE_PARTS`, with the same terms. One test compares the text of the terms, and
+  another the numbers on PostgreSQL.
+
+**The pages (§8)**
+- **One screen at two addresses.** `/{lang}/approvals` has the list and its first request,
+  `/{lang}/approvals/{id}` the list and that request. Both take the inbox's cursor, and the rows
+  and the language links keep it; the `next` of a form never has a query. A request that is not
+  on that page of the queue, as every decided one, is shown with no row marked. The list and
+  the request are two reads of the gateway, each with its time; without either one the page is
+  the fixed 503.
+- **The navigation has one link, Inbox.** History comes with TASK-045, Audit with TASK-047 and
+  Policies with TASK-048. Until then "Nothing is waiting for your decision" does not point to
+  History, as the approved sentence does.
+- **Approve and reject are two disabled buttons** with one note, outside any form. The page
+  carries `request_id` and `args_fingerprint` on its `<article>`, for TASK-044.
+- **An order is named by the first 8 characters of its id.** The schema has no other number for
+  it. The whole id is in the technical details.
+- **"No money moved"** is said for five situations: past the deadline, expired, rejected,
+  revoked, and revoked after an approval. `APPROVED` with `FAILED`, `EXPIRED` or `REVOKED` says
+  "not carried out", as in the matrix.
+- **Urgent** means that 5 minutes or fewer are shown, and it is said in words too.
+- **Times** have the zone's abbreviation. An amount has its currency code beside it unless the
+  figure already shows it. An unknown currency is shown in minor units and says so.
+- **The inbox's lead leaves out "50 €"**: no amount of a policy is written in the copy.
+
+**The password page (§6, §7; carried over from TASK-042)**
+- **A wrong current password counts for the account**, in the same counter as the sign-in and
+  with its hard stop at 100; never for the source. During a wait the answer is 429 with the
+  sign-in's general message, after the same work as any other.
+- The wait is judged again under the account's lock: a right password that was checked before
+  the wait began changes nothing. A change that succeeds clears the counter.
+- A refusal is the security event `password.refused`, with a fixed reason code.
+- **Residual:** someone with a stolen live session can now disable the password of its account,
+  as anybody who knows a login name already could (T28).
 
 ## Sources
 Read on 2026-12-13: NIST SP 800-63B-4 (§3.1.1.2 passwords, §3.2.2 rate limiting); RFC 9106

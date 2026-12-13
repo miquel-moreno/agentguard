@@ -1,0 +1,3 @@
+{# The pages that exist. History (TASK-045), Audit (TASK-047) and Policies (TASK-048) get
+   their links with their pages. "true" on the inbox's link: a page that is part of it. #}
+<a href="{{ inbox_path }}"{% if inbox_current %} aria-current="{{ inbox_current }}"{% endif %}>{{ r.inbox }}</a>

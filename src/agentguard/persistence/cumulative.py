@@ -59,6 +59,7 @@ immutable, written by the gateway; the executor already parses it in T4). Only
 """
 
 import uuid
+from dataclasses import dataclass
 from typing import Final
 
 from sqlalchemy import Connection, text
@@ -109,6 +110,62 @@ T4_CUMULATIVE_BEFORE = text(
     "FROM orders o CROSS JOIN x "
     "WHERE o.tenant_id = :tenant_id AND o.id = :order_id"
 )
+
+# For the reviewer console (TASK-043, ADR-004 §5): the two parts of `T4_CUMULATIVE_BEFORE`,
+# not added up. The same expressions, written out again so that T4's own statement does not
+# change; a unit test compares them piece by piece, and an integration test compares the
+# numbers. It takes no lock: its answer is advisory, and T4 computes its own.
+T4_CUMULATIVE_PARTS = text(
+    "WITH x AS (SELECT reservation_seq FROM action_requests "
+    "WHERE tenant_id = :tenant_id AND id = :request_id) "
+    "SELECT CAST("
+    "o.refunded_minor "
+    "- COALESCE((SELECT sum(f.amount_minor) FROM refunds f "
+    "JOIN action_requests later "
+    "ON later.tenant_id = f.tenant_id AND later.id = f.action_request_id "
+    "WHERE f.tenant_id = :tenant_id AND f.order_id = :order_id "
+    "AND later.reservation_seq > x.reservation_seq), 0) "
+    "AS bigint) AS refunded_before, "
+    "CAST("
+    "COALESCE((SELECT sum(CAST(CAST(r.args_canonical AS jsonb) ->> 'amount_minor' AS bigint)) "
+    "FROM action_requests r "
+    "WHERE r.tenant_id = :tenant_id AND r.resource_id = :order_id "
+    "AND r.tool_id = :tool_id "
+    "AND r.reservation_seq < x.reservation_seq "
+    "AND r.state = ANY(CAST(:states AS text[]))), 0) "
+    "AS bigint) AS in_flight_before "
+    "FROM orders o CROSS JOIN x "
+    "WHERE o.tenant_id = :tenant_id AND o.id = :order_id"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CumulativeParts:
+    """What T4 counts before a request: executed refunds and reservations still in flight, of
+    earlier reservations only."""
+
+    refunded_before_minor: int
+    in_flight_before_minor: int
+
+
+def cumulative_parts(
+    connection: Connection, tenant_id: uuid.UUID, order_id: uuid.UUID, request_id: uuid.UUID
+) -> CumulativeParts | None:
+    """The parts of `cumulative_before_t4`, read without locks (None if the order or the
+    request is not found in the tenant). Read only and advisory."""
+    row = connection.execute(
+        T4_CUMULATIVE_PARTS,
+        {
+            "tenant_id": tenant_id,
+            "order_id": order_id,
+            "request_id": request_id,
+            "tool_id": CUMULATIVE_AMOUNT_TOOL,
+            "states": list(IN_FLIGHT_STATES),
+        },
+    ).one_or_none()
+    if row is None:
+        return None
+    return CumulativeParts(int(row.refunded_before), int(row.in_flight_before))
 
 
 def cumulative_before_t1(connection: Connection, tenant_id: uuid.UUID, order_id: uuid.UUID) -> int:

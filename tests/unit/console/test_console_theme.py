@@ -114,7 +114,8 @@ UNSAFE_NEXT = [
     "/es/sign-in/",
     "/es/no-such-page",
     "/es/theme",  # a POST row
-    "/es/approvals",  # planned: following it would show a 404
+    "/es/requests",  # planned: following it would show a 404
+    "/es/approvals?after=x",  # the inbox without its cursor only
     "/fr/sign-in",
     "/" + "a" * 5000,
 ]

@@ -73,10 +73,13 @@ class SecurityEvent(StrEnum):
     SIGN_IN_THROTTLED = "sign_in.throttled"
     SESSION_REVOKED = "session.revoked"
     PASSWORD_CHANGED = "password.changed"  # noqa: S105 - an event name, not a secret
+    # The current password of a change was wrong, or the account had to wait (TASK-043).
+    PASSWORD_REFUSED = "password.refused"  # noqa: S105 - an event name, not a secret
 
 
 class SignInReason(StrEnum):
-    """`reason_code` of the `sign_in.*` events. For the operator: no answer names one."""
+    """`reason_code` of the `sign_in.*` events and of `password.refused` (WRONG_PASSWORD,
+    ACCOUNT_WAIT or HARD_STOPPED). For the operator: no answer names one."""
 
     # sign_in.succeeded: the kind of session
     FULL_SESSION = "FULL_SESSION"

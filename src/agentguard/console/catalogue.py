@@ -2,7 +2,9 @@
 
 One typed object per language: a missing key is a type error, and
 tests/unit/console/test_console_catalogue.py compares keys, placeholders and the error
-statuses, and refuses HTML. Templates contain no literal text. Spanish uses `tú`.
+statuses, and refuses HTML. Templates contain no literal text. Spanish uses `tú`. The strings
+of the overview, the inbox and the decision screen are in `catalogue_review`
+(`Strings.review`).
 
 The strings of the header, the sign-in page and the selectors are the approved ones
 (docs/design/v0.2/copy/signin.json, states.json, as amended; "session ended" is
@@ -15,6 +17,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final
 
+from agentguard.console.catalogue_review import REVIEW, ReviewText
 from agentguard.console.routes_matrix import LANGUAGES
 
 FALLBACK_LANGUAGE: Final = "es"  # Product Owner decision 8 (ADR-004 §1)
@@ -67,6 +70,9 @@ class Strings:
     save_password: str
     password_refusals: Mapping[str, str]  # passwords.Refusal and credentials.ChangeRefusal
     errors: Mapping[int, ErrorText]
+    # TASK-043.
+    change_password: str
+    review: ReviewText
 
 
 # The languages' own names and labels are the same on every page.
@@ -172,6 +178,8 @@ _ES: Final = Strings(
             "Espera un momento y prueba otra vez.",
         ),
     },
+    change_password="Cambiar contraseña",  # noqa: S106 - a link
+    review=REVIEW["es"],
 )
 
 _EN: Final = Strings(
@@ -269,6 +277,8 @@ _EN: Final = Strings(
             "Wait a moment and try again.",
         ),
     },
+    change_password="Change password",  # noqa: S106 - a link
+    review=REVIEW["en"],
 )
 
 CATALOGUE: Final[Mapping[str, Strings]] = {"es": _ES, "en": _EN}

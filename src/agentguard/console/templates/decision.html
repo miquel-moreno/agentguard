@@ -1,0 +1,202 @@
+{# The review screen with a request in its detail panel: everything a person needs to decide it.
+   The page reads and shows: there is no form for a decision (TASK-044), and the two buttons are
+   disabled. The request's id and the fingerprint of its arguments are on the <article>, as the
+   gateway gave them: a confirmation will be bound to them. #}
+{% extends "inbox.html" %}
+{% from "_money.html" import figure %}
+{% block title %}{% if inbox_current == "page" %}{{ [r.inbox, t.brand] | join(" · ") }}{% else %}{{ [r.refund_request, t.brand] | join(" · ") }}{% endif %}{% endblock %}
+{% macro missing(gap) %}
+{{ r.not_available }}{% if gap %}<span class="sub">{{ gap.reason }}</span>{% endif %}
+{% endmacro %}
+{% block detail %}
+<article class="detail" data-request-id="{{ d.request_id }}" data-args-fingerprint="{{ d.args_fingerprint }}">
+  <section class="hero">
+    <div class="meta">
+      <span class="chip {{ d.chip_kind }}">{{ d.chip }}</span>
+      {% if d.deadline %}
+      <span><time datetime="{{ d.deadline.utc }}">{{ d.deadline.text }}</time>{% if d.left %}{{ " · " }}{{ d.left }}{% endif %}</span>
+      {% endif %}
+    </div>
+    <h1 class="amt"><span class="visually-hidden">{{ r.refund_of }}</span> {% if d.amount %}{{ figure(d.amount) }}{% else %}{{ r.not_available }}{% endif %}</h1>
+    <p class="who">{{ r.to_customer }} {% if d.customer %}<bdi dir="auto">{{ d.customer }}</bdi>{% else %}{{ r.not_available }}{% endif %}</p>
+    <p class="brief">{{ d.brief }}</p>
+    <p class="why">{{ d.reason }} <span class="mono reference">{{ d.reason_code }}</span></p>
+  </section>
+
+  <section class="sec" aria-labelledby="status">
+    <h2 class="cap" id="status">{{ r.request_status }}</h2>
+    <ol class="life">
+      {% for step in d.steps %}
+      <li class="{{ step.mark }}"{% if step.current %} aria-current="step"{% endif %}>
+        <span class="lbl">{{ step.label }}</span>
+        <span class="nt">{{ step.note }}</span>
+      </li>
+      {% endfor %}
+    </ol>
+    {% if not d.waiting %}
+    <div class="banner {{ d.chip_kind }}">
+      <div>
+        <p>{{ d.message }}</p>
+        {% if d.outcome %}
+        <p>{{ d.outcome }} <span class="mono reference">{{ d.outcome_code }}</span></p>
+        {% endif %}
+        {% if d.decided %}
+        <p><time datetime="{{ d.decided.utc }}">{{ d.decided.text }}</time></p>
+        {% endif %}
+      </div>
+    </div>
+    {% if d.can_refresh %}
+    <div><a class="btn btn-ghost" href="{{ this_path }}">{{ r.refresh }}</a></div>
+    {% endif %}
+    {% endif %}
+  </section>
+
+  <section class="sec" aria-labelledby="checked">
+    <div class="sec-h">
+      <h2 class="cap" id="checked">{{ r.checked }}</h2>
+    </div>
+    <dl class="tiles">
+      <div>
+        <dt>{{ r.customer }}</dt>
+        {% if d.customer %}
+        <dd><bdi dir="auto">{{ d.customer }}</bdi><span class="sub">{% if d.in_scope %}{{ r.in_scope }}{% else %}{{ r.out_of_scope }}{% endif %}</span></dd>
+        {% else %}
+        <dd>{{ missing(d.customer_gap) }}</dd>
+        {% endif %}
+      </div>
+      <div>
+        <dt>{{ r.order }}</dt>
+        <dd>
+          {% if d.order %}<span class="mono">{{ d.order }}</span>{% endif %}
+          {% if d.order_total %}
+          <span class="sub">{{ d.order_total }}{% if d.order_total_code %} <span class="code-beside">{{ d.order_total_code }}</span>{% endif %}</span>
+          {% else %}
+          <span class="sub">{{ missing(d.order_gap) }}</span>
+          {% endif %}
+        </dd>
+      </div>
+      <div>
+        <dt>{{ r.rule_applied }}</dt>
+        <dd>
+          {{ d.rule }}{% if d.rule_code %} <span class="mono reference">{{ d.rule_code }}</span>{% endif %}
+          {% if d.policy %}
+          <span class="sub">{{ d.policy }}</span>
+          {% if not d.policy_published %}
+          <span class="sub">{{ r.policy_not_published }}</span>
+          {% endif %}
+          {% else %}
+          <span class="sub">{{ missing(d.policy_gap) }}</span>
+          {% endif %}
+        </dd>
+      </div>
+    </dl>
+    <p class="foot">{{ r.no_agent_statement }}</p>
+  </section>
+
+  <section class="sec" aria-labelledby="exposure">
+    <h2 class="cap" id="exposure">{{ r.exposure }}</h2>
+    <div class="expo">
+      {% if d.at_request %}
+      <div class="reading">
+        <h3><time datetime="{{ d.at_request.title.utc }}">{{ d.at_request.title.text }}</time></h3>
+        <p class="sum">{{ figure(d.at_request.total) }}</p>
+      </div>
+      {% else %}
+      <div class="reading">
+        <p>{{ missing(d.at_request_gap) }}</p>
+      </div>
+      {% endif %}
+      {% if d.now %}
+      <div class="reading">
+        <h3><time datetime="{{ d.now.title.utc }}">{{ d.now.title.text }}</time></h3>
+        {% if d.ruler %}
+        <div class="scale-drawing">
+          <svg width="100%" height="28" role="img" aria-label="{{ d.ruler.label }}" focusable="false">
+            <rect class="track" x="0" y="9" width="100%" height="10"></rect>
+            {% for bar in d.ruler.bars %}
+            {% if bar.kind == "own" %}
+            {# A <div>, because a CSS gradient paints no SVG shape. #}
+            <foreignObject x="{{ bar.x }}" y="9" width="{{ bar.width }}" height="10"><div class="bar-own"></div></foreignObject>
+            {% else %}
+            <rect class="bar-{{ bar.kind }}" x="{{ bar.x }}" y="9" width="{{ bar.width }}" height="10"></rect>
+            {% endif %}
+            {% endfor %}
+            <rect class="tick" x="{{ d.ruler.automatic_x }}" y="2" width="1" height="24"></rect>
+          </svg>
+          <svg width="100%" height="18" aria-hidden="true" focusable="false">
+            <text x="0" y="13">{{ d.ruler.zero }}</text>
+            <text x="{{ d.ruler.automatic_x }}" y="13" text-anchor="{{ d.ruler.automatic_anchor }}">{{ d.ruler.automatic }}</text>
+            <text x="100%" y="13" text-anchor="end">{{ d.ruler.limit }}</text>
+          </svg>
+        </div>
+        {% endif %}
+        <dl class="kv sums">
+          {% for part in d.now.parts %}
+          <dt>{% if d.ruler %}<span class="sw sw-{{ part.kind }}"></span>{% endif %}{{ part.label }}</dt>
+          <dd>{{ figure(part.amount) }}</dd>
+          {% endfor %}
+          <dt>{{ r.total_if_approved }}</dt>
+          <dd class="sum">{{ figure(d.now.total) }}</dd>
+        </dl>
+      </div>
+      {% else %}
+      <div class="reading">
+        <p>{{ missing(d.now_gap) }}</p>
+      </div>
+      {% endif %}
+      <p class="foot">{{ r.exposure_note }}</p>
+    </div>
+  </section>
+
+  {% if d.waiting %}
+  <section class="decide" aria-labelledby="decision">
+    <h2 class="cap" id="decision">{{ r.your_decision }}</h2>
+    <h3>{{ r.what_happens }}</h3>
+    <ol class="next">
+      {% for step in d.next_steps %}
+      <li><span class="n" aria-hidden="true">{{ loop.index }}</span><strong>{{ step.title }}</strong>{{ step.text }}</li>
+      {% endfor %}
+    </ol>
+    <p class="banner c-neu" id="later">{{ r.decisions_later }}</p>
+    <div class="choices">
+      <button class="btn btn-danger" type="button" disabled aria-describedby="later">{{ r.reject }}</button>
+      <button class="btn btn-primary" type="button" disabled aria-describedby="later">{% if d.approve %}{{ d.approve }}{% else %}{{ r.not_available }}{% endif %}</button>
+    </div>
+  </section>
+  {% endif %}
+
+  <section class="sec" aria-labelledby="audit">
+    <h2 class="cap" id="audit">{{ r.audit_log }}</h2>
+    {% if d.events_truncated %}
+    <p class="foot">{{ r.events_truncated }}</p>
+    {% endif %}
+    <ol class="tl">
+      {% for event in d.events %}
+      <li>
+        <time class="mono" datetime="{{ event.time.utc }}">{{ event.time.text }}</time>
+        <span class="ev">
+          <span>{{ event.label }}</span>
+          <span class="code mono reference">{{ event.name }}</span>
+          {% if event.reason_code %}
+          <span class="code">{{ event.reason }} <span class="mono reference">{{ event.reason_code }}</span></span>
+          {% endif %}
+        </span>
+      </li>
+      {% endfor %}
+    </ol>
+  </section>
+
+  <details class="tech">
+    <summary>
+      <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true" focusable="false"><path d="M4 2l4 4-4 4"></path></svg>
+      {{ r.technical_details }}
+    </summary>
+    <dl class="kv">
+      {% for fact in d.technical %}
+      <dt>{{ fact.label }}</dt>
+      <dd{% if fact.mono %} class="mono"{% endif %}>{{ fact.value }}</dd>
+      {% endfor %}
+    </dl>
+  </details>
+</article>
+{% endblock %}

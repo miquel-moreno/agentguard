@@ -1,5 +1,5 @@
-"""The console's call to the gateway (TASK-042; ADR-004 §2 "P2", §5): what it sends, and that
-it takes exactly two kinds of answer."""
+"""The console's calls to the gateway (TASK-042, TASK-043; ADR-004 §2 "P2", §5): what they send,
+and which answers they take."""
 
 import asyncio
 import json
@@ -18,8 +18,15 @@ from agentguard.console.gateway import (
     SESSION_ENDED,
     GatewayUnavailableError,
     HttpGateway,
+    Refused,
 )
 from tests.support import capture_all_logs
+from tests.unit.console.fakes import (
+    APPROVAL_ID,
+    gateway_approval,
+    gateway_overview,
+    gateway_queue,
+)
 
 SENTINEL = "AGSENTINEL"
 BODY = {
@@ -106,6 +113,90 @@ def test_any_other_answer_is_no_answer(status: int, body: object) -> None:
     assert str(raised.value) == "the gateway gave no usable answer"
     assert logs.containing(SENTINEL) == []
     assert len(logs.containing("gateway answer refused")) == 1
+
+
+# --- the reads of TASK-043 ----------------------------------------------------------------
+
+CURSOR = "Ab-_" * 18 + "xyz"
+
+
+def _client(handler: Handler) -> HttpGateway:
+    transport = httpx.MockTransport(handler)
+    return HttpGateway("http://app:8000", SecretStr("s" * 43), 0.2, transport)
+
+
+def test_the_reads_ask_for_what_they_say() -> None:
+    urls: list[str] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        urls.append(str(request.url).removeprefix("http://app:8000/internal/v1/console"))
+        assert request.method == "GET" and request.headers["x-console-session"] == "x"
+        found = {"/overview": gateway_overview(), "/approvals": gateway_queue()}
+        body = found.get(urls[-1].split("?")[0], gateway_approval())
+        return httpx.Response(200, content=body.model_dump_json().encode())
+
+    gateway = _client(answer)
+    assert asyncio.run(gateway.overview("x")) == gateway_overview()
+    assert asyncio.run(gateway.queue("x", None)) == gateway_queue()
+    assert asyncio.run(gateway.queue("x", CURSOR)) == gateway_queue()
+    assert asyncio.run(gateway.approval("x", APPROVAL_ID)) == gateway_approval()
+    assert urls == [
+        "/overview",
+        "/approvals?status=pending&limit=20",
+        f"/approvals?status=pending&limit=20&after={CURSOR}",
+        f"/approvals/{APPROVAL_ID}",
+    ]
+
+
+def test_each_read_has_its_own_refusal_and_no_other() -> None:
+    not_found, invalid_cursor = (404, {"code": "NOT_FOUND"}), (400, {"code": "INVALID_CURSOR"})
+
+    def asked(status: int, body: object) -> list[object]:
+        gateway = _client(_answers(status, body))
+        found: list[object] = []
+        for ask in (
+            lambda: gateway.session("x"),
+            lambda: gateway.overview("x"),
+            lambda: gateway.queue("x", None),
+            lambda: gateway.approval("x", APPROVAL_ID),
+        ):
+            try:
+                found.append(asyncio.run(ask()))  # type: ignore[arg-type]
+            except GatewayUnavailableError:
+                found.append(None)
+        return found
+
+    assert asked(*not_found) == [None, None, None, Refused.NOT_FOUND]
+    assert asked(*invalid_cursor) == [None, None, Refused.INVALID_CURSOR, None]
+    assert asked(401, {"code": "SESSION_INVALID"}) == [SESSION_ENDED] * 4
+    # A 404 without its code is not "no such approval": the route itself may be missing.
+    assert asked(404, {"detail": "Not Found"}) == [None] * 4
+    assert asked(400, {"code": "INVALID_QUERY"}) == [None] * 4
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"extra": SENTINEL},
+        {"args_fingerprint": SENTINEL},
+        {"request_state": SENTINEL},
+        {"approval_status": "pending"},
+        {"request_id": SENTINEL},
+        {"observed_at": "2026-12-13T09:00:00"},  # no zone
+        {"action": {"order_id": str(APPROVAL_ID), "order_label": "x", "amount_minor": "6000"}},
+        {"order": {"total_minor": -1, "refunded_minor": 0, "currency": "EUR"}},
+        {"order": {"total_minor": 1.0, "refunded_minor": 0, "currency": "EUR"}},
+        {"order": {"total_minor": 1, "refunded_minor": 0, "currency": SENTINEL}},
+        {"customer": {"name": "x" * 201, "in_agent_scope": True}},
+    ],
+)
+def test_an_approval_of_another_shape_is_no_answer(changes: dict[str, object]) -> None:
+    body = {**json.loads(gateway_approval().model_dump_json()), **changes}
+    gateway = _client(_answers(200, body))
+    with capture_all_logs() as logs, pytest.raises(GatewayUnavailableError):
+        asyncio.run(gateway.approval("x", APPROVAL_ID))
+    assert logs.containing(SENTINEL) == []
+    assert len(logs.containing("gateway answer refused: ValidationError")) == 1
 
 
 def test_an_unreachable_or_slow_gateway() -> None:

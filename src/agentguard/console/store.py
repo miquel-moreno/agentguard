@@ -8,8 +8,11 @@ Rules that every method keeps:
 
 - **time** is the database's. A deadline is read in its own statement after the locks, and
   with `clock_timestamp()`, so that waiting for a lock cannot stretch it;
-- **locks** are taken in one order: account row, throttle row, session rows. A failed
-  sign-in locks no account: source row, then account throttle row. No lock is held while a
+- **locks** are taken in one order: account row, throttle row, session rows. A password
+  change locks its own session before the throttle row, which is safe: whoever holds a
+  throttle row without the account's lock waits for no session. A failed sign-in locks no
+  account: source row, then account throttle row; a wrong current password, only the
+  account's throttle row. No lock is held while a
   password is hashed or the gateway is called. `console_app` waits 5 s for a lock at most
   (`agentguard.cli.db`);
 - **counters** are moved by one `INSERT … ON CONFLICT DO UPDATE … WHERE not blocked …
@@ -30,6 +33,7 @@ import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from enum import Enum
 from typing import Final, Protocol
 
 from sqlalchemy import Connection, Engine, text
@@ -139,12 +143,28 @@ class SignIn:
 
 
 @dataclass(frozen=True, slots=True)
+class PasswordCheck:
+    """What a password change needs to know before the current password is checked. `blocked`
+    is ACCOUNT_WAIT or HARD_STOPPED: then that password is not checked at all."""
+
+    password_hash: str = field(repr=False)
+    blocked: SignInReason | None
+
+
+@dataclass(frozen=True, slots=True)
 class PasswordChange:
     account_id: uuid.UUID
+    account_key: str = field(repr=False)
     session_id: uuid.UUID
     generation: int
     password_hash: str = field(repr=False)
     token_hash: str = field(repr=False)
+
+
+class ChangeOutcome(Enum):
+    CHANGED = "changed"
+    SESSION_ENDED = "session ended"  # or the credentials changed, since it was admitted
+    BLOCKED = "blocked"  # a limit was crossed since the password was checked
 
 
 class ConsoleDatabase(Protocol):
@@ -170,11 +190,21 @@ class ConsoleDatabase(Protocol):
 
     async def replace_hash(self, account_id: uuid.UUID, verified: str, new: str) -> None: ...
 
-    async def password_hash(self, account_id: uuid.UUID) -> str | None: ...
+    async def password_check(
+        self, account_id: uuid.UUID, account_key: str
+    ) -> PasswordCheck | None: ...
+
+    async def record_wrong_password(
+        self, account_id: uuid.UUID, account_key: str, correlation_id: uuid.UUID
+    ) -> bool: ...
+
+    async def record_password_blocked(
+        self, account_id: uuid.UUID, reason: SignInReason, correlation_id: uuid.UUID
+    ) -> None: ...
 
     async def change_password(
         self, change: PasswordChange, lifetime: Lifetime, correlation_id: uuid.UUID
-    ) -> bool: ...
+    ) -> ChangeOutcome: ...
 
 
 # --- statements ---------------------------------------------------------------------------
@@ -306,14 +336,30 @@ _REPLACE_HASH: Final = text(
     "UPDATE console.accounts SET password_hash = :new_hash "
     "WHERE id = :account_id AND password_hash = :verified_hash"
 )
-_PASSWORD_HASH: Final = text("SELECT password_hash FROM console.accounts WHERE id = :account_id")
+_PASSWORD_CHECK: Final = text(
+    "SELECT a.password_hash, coalesce(k.consecutive_failures, 0) AS failures, "
+    "coalesce(k.blocked_until > clock_timestamp(), false) AS account_waits "
+    "FROM console.accounts a "
+    "LEFT JOIN console.sign_in_throttle k ON k.kind = 'account' AND k.key_hash = :account_key "
+    "WHERE a.id = :account_id"
+)
+# The tenant comes from the account's own row.
+_INSERT_PASSWORD_REFUSED: Final = text(
+    "INSERT INTO console.security_events "
+    "(event_type, account_id, tenant_id, reason_code, correlation_id) "
+    "SELECT CAST(:event_type AS text), a.id, a.tenant_id, CAST(:reason_code AS text), "
+    "CAST(:correlation_id AS uuid) FROM console.accounts a WHERE a.id = :account_id"
+)
 _LOCK_SESSION: Final = text("SELECT id FROM console.sessions WHERE id = :session_id FOR UPDATE")
 _CHANGE_STATE: Final = text(
     "SELECT a.tenant_id, a.status, a.credential_generation AS generation, "
     "s.revoked_at IS NULL AND s.credential_generation = a.credential_generation "
     "AND s.idle_expires_at > clock_timestamp() AND s.absolute_expires_at > clock_timestamp() "
-    "AS session_live "
+    "AS session_live, "
+    "coalesce(k.consecutive_failures, 0) AS failures, "
+    "coalesce(k.blocked_until > clock_timestamp(), false) AS account_waits "
     "FROM console.accounts a JOIN console.sessions s ON s.account_id = a.id "
+    "LEFT JOIN console.sign_in_throttle k ON k.kind = 'account' AND k.key_hash = :account_key "
     "WHERE a.id = :account_id AND s.id = :session_id"
 )
 _CHANGE_PASSWORD: Final = text(
@@ -355,6 +401,20 @@ def _waiting(account_waits: bool, source_waits: bool) -> SignInReason | None:
     if account_waits:
         return SignInReason.ACCOUNT_WAIT
     return SignInReason.SOURCE_WAIT if source_waits else None
+
+
+def _password_blocked(failures: int, account_waits: bool) -> SignInReason | None:
+    """Whether a signed-in person's current password may be checked. The source counter is
+    not asked: it is for people who have not signed in."""
+    if account_waits:
+        return SignInReason.ACCOUNT_WAIT
+    return SignInReason.HARD_STOPPED if failures >= HARD_STOP_FAILURES else None
+
+
+def _count_account_failure(connection: Connection, account_key: str, cap: int) -> bool:
+    """Move the account's counter. False: it was blocked already, so nothing was counted."""
+    parameters = {**_WAITS, "key": account_key, "limit": ACCOUNT_FAILURE_LIMIT, "cap": cap}
+    return connection.execute(_COUNT_ACCOUNT_FAILURE, parameters).one_or_none() is not None
 
 
 class ConsoleStore:
@@ -496,13 +556,8 @@ class ConsoleStore:
             if connection.execute(_COUNT_SOURCE_FAILURE, source).one_or_none() is None:
                 blocked = SignInReason.SOURCE_WAIT
             elif failure.account_key is not None:
-                account = {
-                    **_WAITS,
-                    "key": failure.account_key,
-                    "limit": ACCOUNT_FAILURE_LIMIT,
-                    "cap": HARD_STOP_FAILURES if failure.verified else UNVERIFIED_FAILURES_CAP,
-                }
-                if connection.execute(_COUNT_ACCOUNT_FAILURE, account).one_or_none() is None:
+                cap = HARD_STOP_FAILURES if failure.verified else UNVERIFIED_FAILURES_CAP
+                if not _count_account_failure(connection, failure.account_key, cap):
                     blocked = SignInReason.ACCOUNT_WAIT
             _event(
                 connection,
@@ -633,41 +688,93 @@ class ConsoleStore:
 
     # --- password change ------------------------------------------------------------------
 
-    async def password_hash(self, account_id: uuid.UUID) -> str | None:
-        return await self._run(lambda: self._password_hash(account_id))
+    async def password_check(self, account_id: uuid.UUID, account_key: str) -> PasswordCheck | None:
+        return await self._run(lambda: self._password_check(account_id, account_key))
 
-    def _password_hash(self, account_id: uuid.UUID) -> str | None:
+    def _password_check(self, account_id: uuid.UUID, account_key: str) -> PasswordCheck | None:
+        parameters = {"account_id": account_id, "account_key": account_key}
         with self._engine.connect() as connection:
-            found: str | None = connection.execute(
-                _PASSWORD_HASH, {"account_id": account_id}
-            ).scalar_one_or_none()
-        return found
+            row = connection.execute(_PASSWORD_CHECK, parameters).one_or_none()
+        if row is None:
+            return None
+        return PasswordCheck(row.password_hash, _password_blocked(row.failures, row.account_waits))
+
+    async def record_wrong_password(
+        self, account_id: uuid.UUID, account_key: str, correlation_id: uuid.UUID
+    ) -> bool:
+        """Count a checked and wrong current password, like one at the sign-in, for the
+        account only. False: a limit was crossed meanwhile, so it is recorded as blocked."""
+        return await self._run(
+            lambda: self._record_wrong_password(account_id, account_key, correlation_id)
+        )
+
+    def _record_wrong_password(
+        self, account_id: uuid.UUID, account_key: str, correlation_id: uuid.UUID
+    ) -> bool:
+        self._pause("wrong_password.before")
+        with self._engine.begin() as connection:
+            counted = _count_account_failure(connection, account_key, HARD_STOP_FAILURES)
+            reason = SignInReason.WRONG_PASSWORD if counted else SignInReason.ACCOUNT_WAIT
+            self._password_refused(connection, account_id, reason, correlation_id)
+        return counted
+
+    async def record_password_blocked(
+        self, account_id: uuid.UUID, reason: SignInReason, correlation_id: uuid.UUID
+    ) -> None:
+        """A change asked for during a wait or a hard stop: recorded, never counted."""
+
+        def record() -> None:
+            with self._engine.begin() as connection:
+                self._password_refused(connection, account_id, reason, correlation_id)
+
+        await self._run(record)
+
+    def _password_refused(
+        self,
+        connection: Connection,
+        account_id: uuid.UUID,
+        reason: SignInReason,
+        correlation_id: uuid.UUID,
+    ) -> None:
+        connection.execute(
+            _INSERT_PASSWORD_REFUSED,
+            {
+                "event_type": SecurityEvent.PASSWORD_REFUSED.value,
+                "account_id": account_id,
+                "reason_code": reason.value,
+                "correlation_id": correlation_id,
+            },
+        )
 
     async def change_password(
         self, change: PasswordChange, lifetime: Lifetime, correlation_id: uuid.UUID
-    ) -> bool:
-        """True if the password changed and the new `full` session exists. False: the
-        credentials changed, or the session ended, since it was admitted."""
+    ) -> ChangeOutcome:
+        """CHANGED: the new `full` session exists, and the account's counter is zero again.
+        Nothing is written otherwise."""
         return await self._run(lambda: self._change_password(change, lifetime, correlation_id))
 
     def _change_password(
         self, change: PasswordChange, lifetime: Lifetime, correlation_id: uuid.UUID
-    ) -> bool:
+    ) -> ChangeOutcome:
         account = {"account_id": change.account_id}
         session = {"session_id": change.session_id}
+        key = {"account_key": change.account_key}
         self._pause("change.before")
         with self._engine.begin() as connection:
             connection.execute(_LOCK_ACCOUNT, account)
             connection.execute(_LOCK_SESSION, session)  # against a sign-out at this moment
             self._pause("change.after_locks")
-            row = connection.execute(_CHANGE_STATE, {**account, **session}).one_or_none()
+            row = connection.execute(_CHANGE_STATE, {**account, **session, **key}).one_or_none()
             if (
                 row is None
                 or row.generation != change.generation
                 or row.status != AccountStatus.ACTIVE.value
                 or not row.session_live
             ):
-                return False
+                return ChangeOutcome.SESSION_ENDED
+            if _password_blocked(row.failures, row.account_waits) is not None:
+                return ChangeOutcome.BLOCKED
+            connection.execute(_CLEAR_ACCOUNT_FAILURES, key)
             generation: int = connection.execute(
                 _CHANGE_PASSWORD, {**account, "password_hash": change.password_hash}
             ).scalar_one()
@@ -689,7 +796,7 @@ class ConsoleStore:
                 row.tenant_id,
                 correlation_id,
             )
-        return True
+        return ChangeOutcome.CHANGED
 
 
 def console_store(settings: Settings) -> ConsoleStore:

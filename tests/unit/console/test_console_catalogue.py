@@ -1,18 +1,19 @@
-"""Both languages say the same things, and `Accept-Language` picks one (TASK-039; ADR-004 §11)."""
+"""Both languages say the same things, and `Accept-Language` picks one (TASK-039; ADR-004 §11).
 
-import dataclasses
+What is particular to the strings of the review screens (`review.*`) is in
+`test_console_review_catalogue.py`; the tests of every string here cover them too."""
+
 import json
 import re
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
-from agentguard.console.catalogue import CATALOGUE, Strings, path_language
+from agentguard.console.catalogue import CATALOGUE, path_language
 from agentguard.console.credentials import ChangeRefusal
 from agentguard.console.language import choose_language
 from agentguard.console.passwords import Refusal
-from tests.unit.console.support import call, console
+from tests.unit.console.support import call, console, flat
 
 ROOT = Path(__file__).resolve().parents[3]
 ERROR_STATUSES = {400, 403, 404, 405, 413, 415, 500, 503}
@@ -36,26 +37,10 @@ NOT_IN_THE_APPROVED_COPY = {
     "new_password",
     "confirm_password",
     "save_password",
+    "change_password",  # the words of TASK-043's brief
 }
 # The canvas shows one person's name; the console shows whoever is signed in.
 APPROVED_WITH_A_NAME = {"account_and_preferences": "Alicia Torres"}
-
-
-def _flat(strings: Strings) -> Iterator[tuple[str, str]]:
-    for field in dataclasses.fields(strings):
-        value = getattr(strings, field.name)
-        if field.name == "errors":
-            for status, text in value.items():
-                yield f"errors.{status}.title", text.title
-                yield f"errors.{status}.message", text.message
-        elif field.name == "password_refusals":
-            for code, text in value.items():
-                yield f"password_refusals.{code}", text
-        elif field.name == "password_rules":
-            for number, text in enumerate(value):
-                yield f"password_rules.{number}", text
-        else:
-            yield field.name, value
 
 
 def _placeholders(text: str) -> list[str]:
@@ -64,7 +49,7 @@ def _placeholders(text: str) -> list[str]:
 
 def test_the_catalogues_have_the_same_keys_and_placeholders() -> None:
     assert set(CATALOGUE) == {"es", "en"}
-    spanish, english = dict(_flat(CATALOGUE["es"])), dict(_flat(CATALOGUE["en"]))
+    spanish, english = dict(flat(CATALOGUE["es"])), dict(flat(CATALOGUE["en"]))
     assert spanish.keys() == english.keys()
     for key, text in spanish.items():
         assert _placeholders(text) == _placeholders(english[key]), key
@@ -74,7 +59,7 @@ def test_the_catalogues_have_the_same_keys_and_placeholders() -> None:
 def test_the_catalogue_strings(language: str) -> None:
     strings = CATALOGUE[language]
     assert set(strings.errors) == ERROR_STATUSES
-    for key, text in _flat(strings):
+    for key, text in flat(strings):
         assert text == text.strip() != "", key
         assert not re.search(r"[<>&]", text), key  # no HTML, no entity
         if language == "es":
@@ -82,7 +67,7 @@ def test_the_catalogue_strings(language: str) -> None:
 
 
 def test_the_languages_really_differ() -> None:
-    spanish, english = dict(_flat(CATALOGUE["es"])), dict(_flat(CATALOGUE["en"]))
+    spanish, english = dict(flat(CATALOGUE["es"])), dict(flat(CATALOGUE["en"]))
     assert {key for key, text in spanish.items() if english[key] == text} == {"brand"}
 
 
@@ -91,7 +76,7 @@ def test_the_approved_strings_are_used_as_approved() -> None:
     for name in ("signin.json", "states.json"):
         document = json.loads((ROOT / "docs/design/v0.2/copy" / name).read_text("utf-8"))
         approved |= {(item["es"], item["en"]) for item in document}
-    spanish, english = dict(_flat(CATALOGUE["es"])), dict(_flat(CATALOGUE["en"]))
+    spanish, english = dict(flat(CATALOGUE["es"])), dict(flat(CATALOGUE["en"]))
     for key, text in spanish.items():
         if "." not in key and key not in NOT_IN_THE_APPROVED_COPY:
             name = APPROVED_WITH_A_NAME.get(key, "")
@@ -109,7 +94,8 @@ def test_the_session_ended_copy_is_the_amendments() -> None:
 @pytest.mark.parametrize("language", ["es", "en"])
 def test_every_password_refusal_has_one_sentence(language: str) -> None:
     sentences = CATALOGUE[language].password_refusals
-    shown = {*Refusal, *ChangeRefusal} - {ChangeRefusal.SESSION_ENDED}  # a redirect instead
+    # SESSION_ENDED is a redirect; WAIT has the sign-in page's sentence, above the form.
+    shown = {*Refusal, *ChangeRefusal} - {ChangeRefusal.SESSION_ENDED, ChangeRefusal.WAIT}
     assert set(sentences) == {str(code) for code in shown}
     assert len(set(sentences.values())) == len(sentences)
     rules = " ".join(CATALOGUE[language].password_rules)

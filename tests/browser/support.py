@@ -8,6 +8,7 @@ import secrets
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.cookies import SimpleCookie
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
 import pytest
@@ -15,6 +16,7 @@ import pytest
 from agentguard.console.catalogue import CATALOGUE, Strings
 from agentguard.console.cookies import SESSION_COOKIE, session_cookie
 from agentguard.console.routes_matrix import LANGUAGES
+from tests.browser.summary import Summary
 
 if TYPE_CHECKING:
     from playwright.sync_api import BrowserContext, Page, Response
@@ -74,6 +76,25 @@ PEOPLE: Final = {
     "es": Named("browser-es", "reviewer-alice", "AGENTGUARD_BROWSER_PASSWORD_ES"),
     "en": Named("browser-en", "reviewer-carol", "AGENTGUARD_BROWSER_PASSWORD_EN"),
 }
+
+
+# The refund requests that scripts/console-browser-requests made, for each language's tenant:
+# `waiting` (the first to expire) and `waiting_too`, on the same order, and one in each state
+# that the stack can be brought to without SQL. The other names are those of
+# `agentguard.console.states.Situation`.
+REQUESTS_VARIABLE: Final = "AGENTGUARD_BROWSER_REQUESTS"
+WAITING_AMOUNT: Final = 8_000
+WAITING_TOO_AMOUNT: Final = 6_500
+FINISHED: Final = ("refunded", "not_carried_out", "rejected", "revoked", "unknown")
+
+
+def read_requests(lines: str) -> dict[str, dict[str, str]]:
+    """Approval ids by language and name."""
+    found: dict[str, dict[str, str]] = {language: {} for language in LANGUAGES}
+    for line in lines.splitlines():
+        language, name, approval_id, _request_id = line.split()
+        found[language][name] = approval_id
+    return found
 
 
 @dataclass
@@ -248,6 +269,14 @@ class Visit(Protocol):
 
 
 OpenView = Callable[[View], Visitor]
+
+
+def take_screenshot(visitor: Visitor, summary: Summary, out_dir: Path, name: str) -> None:
+    visitor.page.evaluate("() => document.fonts.ready.then(() => true)")
+    file = out_dir / f"{name}.png"
+    visitor.page.screenshot(path=file, full_page=True, caret="initial")
+    assert file.stat().st_size > 0
+    summary.screenshots.append(file.name)
 
 
 def assert_no_horizontal_scroll(visitor: Visitor) -> None:

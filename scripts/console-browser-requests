@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""The refund requests that the browser tests look at (TASK-043; docs/BROWSER_TESTS.md).
+
+    python3 scripts/console-browser-requests GATEWAY create
+    python3 scripts/console-browser-requests GATEWAY lose APPROVAL_ES APPROVAL_EN
+
+Started only by scripts/console-browser, on the host, against the fresh stack of that run.
+Everything goes through the gateway's public API: an agent key asks for the refunds and a
+reviewer key decides, as the demo agent and a reviewer would. No SQL.
+
+Standard input: four API keys, one for each line: the agent's and a reviewer's of acme (the
+Spanish tests), then those of globex (the English tests). They are in no argument, file or
+output of this process.
+
+`create` prints one line for each request that has an approval:
+
+    <language> <name> <approval id> <request id>
+
+The names are those of the console's state matrix (agentguard.console.states.Situation):
+`waiting`, `refunded`, `not_carried_out` and `rejected` are in that state already; `revoked` and
+`unknown` still wait, for the operator CLI and for `lose`. The first `waiting` is the request
+with an earlier refund on its order.
+
+`lose` approves two requests while the executor is stopped, so nobody knows what happened to
+them: the gateway must answer UNKNOWN.
+
+Exit 0, or 1 with the name of the step that failed (never an answer, never a key).
+Python standard library only.
+"""
+
+import json
+import re
+import sys
+import urllib.error
+import urllib.request
+import uuid
+from collections.abc import Sequence
+from typing import Any
+
+# --- seeded data (agentguard.seed; unit-tested equal) ---------------------------------------
+SEED_NAMESPACE = uuid.UUID("6f1c2a7e-3b4d-4e8f-9a1b-2c3d4e5f6a7b")
+TENANTS = (("es", "acme"), ("en", "globex"))
+AUTOMATIC_AMOUNT = 4_000  # the policy allows it: order-4 has this much refunded first
+# (name, order, amount): each one between 50.01 and 200 EUR on its order, so a person decides.
+WAITING = (("waiting", "order-4", 8_000), ("waiting_too", "order-4", 6_500))
+REJECTED = ("rejected", "order-3", 6_000)
+REVOKED = ("revoked", "order-3", 7_000)
+REFUNDED = ("refunded", "order-2", 9_000)
+NOT_CARRIED_OUT = ("not_carried_out", "order-1", 6_000)  # more than the order's total
+UNKNOWN = ("unknown", "order-4", 1_000)
+
+TIMEOUT = 60.0
+_KEY = re.compile(r"ag_[a-z0-9]{12}_[A-Za-z0-9_-]{43}")
+_GATEWAY = re.compile(r"http://127\.0\.0\.1:[0-9]{1,5}")
+
+
+class StepFailedError(Exception):
+    """Its text is fixed: the name of a step."""
+
+
+def order_id(tenant: str, order: str) -> str:
+    return str(uuid.uuid5(SEED_NAMESPACE, f"{tenant}/{order}"))
+
+
+def call(gateway: str, method: str, path: str, key: str, body: Any = None) -> tuple[int, Any]:
+    """(status, JSON or None); status 0 if there was no answer. No proxy."""
+    headers = {"Accept": "application/json", "Authorization": f"Bearer {key}"}
+    data = None
+    if body is not None:
+        headers |= {"Content-Type": "application/json", "Idempotency-Key": str(uuid.uuid4())}
+        data = json.dumps(body).encode("utf-8")
+    request = urllib.request.Request(gateway + path, data=data, method=method, headers=headers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=TIMEOUT) as answer:
+            return answer.status, json.loads(answer.read())
+    except urllib.error.HTTPError as error:
+        return error.code, None
+    except (OSError, ValueError):
+        return 0, None
+
+
+class Tenant:
+    def __init__(self, gateway: str, slug: str, agent: str, reviewer: str) -> None:
+        self.gateway = gateway
+        self.slug = slug
+        self._agent = agent
+        self._reviewer = reviewer
+
+    def refund(self, name: str, order: str, amount: int, expected: str) -> str:
+        """The request's id."""
+        arguments = {
+            "order_id": order_id(self.slug, order),
+            "amount_minor": amount,
+            "currency": "EUR",
+        }
+        body = {"tool": "refund.create", "version": 1, "arguments": arguments}
+        status, answer = call(self.gateway, "POST", "/v1/actions", self._agent, body)
+        if status != 201 or not isinstance(answer, dict) or answer.get("state") != expected:
+            raise StepFailedError(f"{self.slug}: ask for {name}")
+        return str(answer["id"])
+
+    def approval(self, name: str, request_id: str) -> str:
+        status, page = call(self.gateway, "GET", "/v1/approvals?limit=50", self._reviewer)
+        items = page.get("items", []) if status == 200 and isinstance(page, dict) else []
+        found = [str(item["id"]) for item in items if item["request"]["id"] == request_id]
+        if len(found) != 1:
+            raise StepFailedError(f"{self.slug}: find {name}")
+        return found[0]
+
+    def decide(self, name: str, approval_id: str, verdict: str, expected: str) -> None:
+        path = f"/v1/approvals/{approval_id}/{verdict}"
+        status, answer = call(self.gateway, "POST", path, self._reviewer)
+        if status != 200 or not isinstance(answer, dict) or answer.get("state") != expected:
+            raise StepFailedError(f"{self.slug}: {verdict} {name}")
+
+    def create(self) -> list[tuple[str, str, str]]:
+        """(name, approval id, request id) of each request, in the order they were made."""
+        made = []
+
+        def ask(wanted: tuple[str, str, int]) -> str:
+            name, order, amount = wanted
+            request_id = self.refund(name, order, amount, "PENDING_APPROVAL")
+            approval_id = self.approval(name, request_id)
+            made.append((name, approval_id, request_id))
+            return approval_id
+
+        self.refund("automatic", "order-4", AUTOMATIC_AMOUNT, "SUCCEEDED")
+        for wanted in WAITING:
+            ask(wanted)
+        self.decide("rejected", ask(REJECTED), "reject", "REJECTED")
+        ask(REVOKED)
+        self.decide("refunded", ask(REFUNDED), "approve", "SUCCEEDED")
+        self.decide("not_carried_out", ask(NOT_CARRIED_OUT), "approve", "FAILED")
+        ask(UNKNOWN)
+        return made
+
+
+def main(argv: Sequence[str]) -> int:
+    if len(argv) < 2 or _GATEWAY.fullmatch(argv[0]) is None:
+        print("console-browser-requests: bad arguments", file=sys.stderr)
+        return 1
+    gateway, mode, approvals = argv[0], argv[1], argv[2:]
+    keys = sys.stdin.read().split()
+    if len(keys) != 2 * len(TENANTS) or not all(_KEY.fullmatch(key) for key in keys):
+        print("console-browser-requests: four API keys are needed", file=sys.stderr)
+        return 1
+    tenants = [
+        (language, Tenant(gateway, slug, *keys[2 * n : 2 * n + 2]))
+        for n, (language, slug) in enumerate(TENANTS)
+    ]
+    try:
+        if mode == "create" and not approvals:
+            for language, tenant in tenants:
+                for name, approval_id, request_id in tenant.create():
+                    print(language, name, approval_id, request_id)
+        elif mode == "lose" and len(approvals) == len(tenants):
+            for (_language, tenant), approval_id in zip(tenants, approvals, strict=True):
+                tenant.decide("unknown", approval_id, "approve", "UNKNOWN")
+        else:
+            print("console-browser-requests: bad arguments", file=sys.stderr)
+            return 1
+    except StepFailedError as error:
+        print(f"console-browser-requests: failed: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

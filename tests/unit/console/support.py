@@ -7,8 +7,9 @@ a test runs; none is written here.
 """
 
 import asyncio
+import dataclasses
 import secrets
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from urllib.parse import unquote, urlencode
 
@@ -29,6 +30,23 @@ ORIGIN = f"http://{HOST}"
 LANGUAGES = ("es", "en")
 FORM = "application/x-www-form-urlencoded"
 Headers = Sequence[tuple[str, str]]
+
+
+def flat(value: object, path: str = "") -> Iterator[tuple[str, str]]:
+    """Every string of a catalogue with its path, such as `review.situations.waiting.chip`."""
+    if isinstance(value, str):
+        yield path, value
+        return
+    if dataclasses.is_dataclass(value):
+        fields = dataclasses.fields(value)
+        items = [(field.name, getattr(value, field.name)) for field in fields]
+    elif isinstance(value, Mapping):
+        items = [(str(key), item) for key, item in value.items()]
+    else:
+        assert isinstance(value, tuple | list), path
+        items = [(str(index), item) for index, item in enumerate(value)]
+    for name, item in items:
+        yield from flat(item, f"{path}.{name}" if path else name)
 
 
 class FakeGatewayProbe:

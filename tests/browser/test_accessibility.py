@@ -8,7 +8,7 @@ nobody has used the page with a screen reader here.
 import pytest
 
 from tests.browser.summary import Summary, axe_findings, describe
-from tests.browser.support import OpenView, View, Visitor, wide_and_narrow
+from tests.browser.support import FINISHED, NARROW, OpenView, View, Visitor, wide_and_narrow
 
 PAGES = {"sign-in": 200, "no-such-page": 404}
 
@@ -37,9 +37,13 @@ PASSWORD_TAB_ORDER = (
     ".auth-foot a",
     ".auth-foot button",
 )
-HOME_TAB_ORDER = ("a.skip", "a.brand", ".account summary")
+# The navigation is in the header, and at 880 px and below in the account panel instead.
+WIDE_HEADER = ("a.skip", "a.brand", ".hdr > .nav a", ".account summary")
+NARROW_HEADER = ("a.skip", "a.brand", ".account summary")
+NARROW_NAVIGATION = ".account .panel .only-narrow nav a"
 PANEL_TAB_ORDER = (
-    *(f".account .panel {stop}" for stop in PREFERENCES),
+    *(f".account .panel .prow {stop}" for stop in PREFERENCES),
+    ".account .panel a.signout",
     ".account form[action$='/session/extend'] button",
     ".account form[action$='/sign-out'] button",
 )
@@ -94,6 +98,22 @@ def test_axe_finds_nothing_serious_signed_in(
     _axe(visitor, summary, view, "password, refused")
 
 
+@wide_and_narrow
+def test_axe_finds_nothing_serious_in_the_review_pages(
+    open_signed_in: OpenView,
+    approvals: dict[str, dict[str, str]],
+    summary: Summary,
+    view: View,
+) -> None:
+    visitor, mine = open_signed_in(view), approvals[view.language]
+    visitor.open(f"/{view.language}/approvals")
+    _axe(visitor, summary, view, "inbox")
+    for name in ("waiting", *FINISHED):
+        assert visitor.open(f"/{view.language}/approvals/{mine[name]}").status == 200
+        visitor.page.locator("details.tech summary").click()
+        _axe(visitor, summary, view, f"decision, {name}")
+
+
 def _assert_tab_order(visitor: Visitor, order: tuple[str, ...]) -> None:
     """Each press of Tab goes to the next element of `order`, and it can be seen there."""
     stops = [visitor.page.locator(selector) for selector in order]
@@ -121,8 +141,34 @@ def test_the_keyboard_order_signed_in(open_signed_in: OpenView, view: View) -> N
     visitor = open_signed_in(view)
     visitor.open(f"/{view.language}/password")
     _assert_tab_order(visitor, PASSWORD_TAB_ORDER)
+    narrow = view.width == NARROW
     visitor.open_home()
-    _assert_tab_order(visitor, HOME_TAB_ORDER)
+    _assert_tab_order(visitor, NARROW_HEADER if narrow else WIDE_HEADER)
     visitor.page.keyboard.press("Enter")  # the panel opens without a mouse
     assert visitor.page.locator(".account .panel").is_visible()
-    _assert_tab_order(visitor, PANEL_TAB_ORDER)
+    panel = (NARROW_NAVIGATION, *PANEL_TAB_ORDER) if narrow else PANEL_TAB_ORDER
+    _assert_tab_order(visitor, (*panel, "main a.btn-primary"))
+
+
+@wide_and_narrow
+def test_the_keyboard_order_of_the_review_pages(
+    open_signed_in: OpenView, approvals: dict[str, dict[str, str]], view: View
+) -> None:
+    """The two disabled buttons are no stop of the Tab key: their note says why."""
+    visitor = open_signed_in(view)
+    header = NARROW_HEADER if view.width == NARROW else WIDE_HEADER
+    visitor.open(f"/{view.language}/approvals")
+    # The list first, then the request beside it.
+    order = (
+        *header,
+        *(f".inbox li:nth-child({n}) a.row" for n in (1, 2)),
+        "details.tech summary",
+    )
+    _assert_tab_order(visitor, order)
+    visitor.page.locator(".inbox a.row").last.focus()
+    with visitor.page.expect_navigation():
+        visitor.page.keyboard.press("Enter")
+    assert visitor.at(f"approvals/{approvals[view.language]['waiting_too']}")
+    _assert_tab_order(visitor, order)
+    visitor.page.keyboard.press("Enter")
+    assert visitor.page.locator("details.tech dl").is_visible()

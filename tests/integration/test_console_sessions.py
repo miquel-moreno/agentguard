@@ -6,6 +6,7 @@ The races are in `test_console_races.py`.
 
 import re
 import secrets
+import uuid
 from collections.abc import Callable, Iterator
 
 import argon2
@@ -40,7 +41,7 @@ from tests.integration.services import Tenant, make_reviewer, make_tenant
 pytestmark = pytest.mark.integration
 
 SESSION_ROUTES = [
-    (row.method, row.path.replace("{lang}", language))
+    (row.method, row.path.replace("{lang}", language).replace("{id}", str(uuid.uuid4())))
     for row in ROUTE_MATRIX
     for language in ("es", "en")
     if row.implemented and row.auth is Auth.SESSION
@@ -462,6 +463,50 @@ def test_a_temporary_passwords_session_reaches_nothing_else(stack: Stack, newcom
         assert answer.status == 401 and '"code":"SESSION_INVALID"' in answer.text
     assert browser.cookie == token  # still good for the password page
     assert browser.get("password").status == 200
+
+
+# --- the current password of a change is throttled (TASK-043) -----------------------------
+
+
+def test_guessing_the_current_password_leads_to_the_accounts_wait(
+    stack: Stack, alice: Person, module_engine: Engine
+) -> None:
+    browser = _signed_in(stack, alice)
+    for _ in range(5):
+        assert browser.change_password(new_password(), new_password()).status == 422
+    for current in (alice.password, new_password()):
+        answer = browser.change_password(current, new_password())
+        assert answer.status == 429 and CATALOGUE["es"].sign_in_wait in answer.text
+    # One counter for both pages, and only the account's.
+    assert Browser(stack).sign_in(alice.login, alice.password).status == 429
+    assert alice.failures() == 5
+    kinds = "SELECT string_agg(DISTINCT kind, ',') FROM console.sign_in_throttle"
+    assert scalar(module_engine, kinds) == "account"
+    assert alice.events()[1:] == [
+        *[("password.refused", "WRONG_PASSWORD")] * 5,
+        *[("password.refused", "ACCOUNT_WAIT")] * 2,
+        ("sign_in.throttled", "ACCOUNT_WAIT"),
+    ]
+    # The session goes on, and after the wait the right password clears the counter.
+    assert browser.on_home()
+    as_admin(
+        module_engine,
+        "UPDATE console.sign_in_throttle SET blocked_until = clock_timestamp()",
+    )
+    assert browser.change_password(alice.password, new_password()).location == "/es/"
+    assert alice.failures() == 0
+
+
+def test_the_hard_stop_holds_for_a_signed_in_person(stack: Stack, alice: Person) -> None:
+    browser = _signed_in(stack, alice)
+    alice.set_failures(99)
+    assert browser.change_password(new_password(), new_password()).status == 422
+    assert alice.failures() == 100
+    alice.set_failures(100)  # its last wait is over
+    stored = alice.row().password_hash
+    assert browser.change_password(alice.password, new_password()).status == 429
+    assert alice.events()[-1] == ("password.refused", "HARD_STOPPED")
+    assert alice.row().password_hash == stored and alice.row().credential_generation == 1
 
 
 # --- the idle expiry ----------------------------------------------------------------------

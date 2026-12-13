@@ -16,11 +16,13 @@ from tests.browser.support import (
     LOCALES,
     OPPOSITE,
     PEOPLE,
+    REQUESTS_VARIABLE,
     OpenView,
     Person,
     View,
     Visit,
     Visitor,
+    read_requests,
 )
 
 if TYPE_CHECKING:
@@ -30,6 +32,7 @@ OUT_VARIABLE: Final = "AGENTGUARD_BROWSER_OUT"
 _SUMMARY: Final = pytest.StashKey[Summary]()
 FIRST: Final = "test_the_first_sign_in"
 LAST: Final = "test_no_password_is_in_the_results"
+REVIEW: Final = "_review_"  # in the name of every test about the inbox or a decision
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -37,11 +40,13 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    """A temporary password works once, so the test about it comes first. The one that reads
-    what the others left comes last."""
+    """A temporary password works once, so the test about it comes first. Then everything that
+    needs a request that still waits: an approval lasts 15 minutes. The one that reads what
+    the others left comes last."""
 
     def place(item: pytest.Item) -> int:
-        return {FIRST: 0, LAST: 2}.get(item.name.partition("[")[0], 1)
+        name = item.name.partition("[")[0]
+        return {FIRST: 0, LAST: 3}.get(name, 1 if REVIEW in name else 2)
 
     items.sort(key=place)  # stable: the others keep their order
 
@@ -78,6 +83,12 @@ def people() -> dict[str, Person]:
         language: Person(named.login, named.reviewer, os.environ.pop(named.password_variable))
         for language, named in PEOPLE.items()
     }
+
+
+@pytest.fixture(scope="session")
+def approvals() -> dict[str, dict[str, str]]:
+    """The ids of the approvals in this stack, by language and name (support.FINISHED)."""
+    return read_requests(os.environ[REQUESTS_VARIABLE])
 
 
 @pytest.fixture(scope="session")

@@ -1,3 +1,4 @@
+{# The overview: counts from one read of the gateway, and when it was. #}
 {% extends "shell.html" %}
 {% block title %}{{ [t.home, t.brand] | join(" · ") }}{% endblock %}
 {% block main %}
@@ -5,4 +6,37 @@
   <h1>{{ greeting }}</h1>
   <p>{{ session_ends }}</p>
 </div>
+<div class="grid">
+  <section class="card" aria-labelledby="pending">
+    <h2 class="cap" id="pending">{{ r.pending }}</h2>
+    <p class="figure">{{ overview.pending }}</p>
+    {% if overview.pending %}
+    <p class="muted">{{ r.pending_note }}</p>
+    {% else %}
+    <p class="muted">{{ r.nothing_waiting }}</p>
+    {% endif %}
+    <div><a class="btn btn-primary" href="{{ inbox_path }}">{{ r.go_to_inbox }}</a></div>
+  </section>
+  <section class="card" aria-labelledby="operator">
+    <h2 class="cap" id="operator">{{ r.needs_operator }}</h2>
+    <p class="figure">{{ overview.needs_operator }}</p>
+    {% if overview.needs_operator %}
+    <p class="muted">{{ r.needs_operator_note }}</p>
+    {% endif %}
+  </section>
+  <section class="card" aria-labelledby="decided">
+    <h2 class="cap" id="decided">{{ r.decided }}</h2>
+    {% if overview.decided %}
+    <dl class="kv">
+      {% for state in overview.decided %}
+      <dt>{{ state.label }}</dt>
+      <dd>{{ state.count }}</dd>
+      {% endfor %}
+    </dl>
+    {% else %}
+    <p class="muted">{{ r.nothing_decided }}</p>
+    {% endif %}
+  </section>
+</div>
+<p class="foot"><time datetime="{{ overview.read_at.utc }}">{{ overview.read_at.text }}</time></p>
 {% endblock %}

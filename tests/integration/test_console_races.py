@@ -449,6 +449,49 @@ def test_a_good_password_that_was_checked_before_the_wait_began(
     assert alice.sessions() == [] and alice.failures() == 5
 
 
+def test_parallel_wrong_current_passwords_cross_5_once(stack: Stack, alice: Person) -> None:
+    """The password page (TASK-043): 12 wrong ones, all checked before one is counted."""
+    browser = _signed_in(stack, alice)
+    store, row = stack.store, alice.row()
+    store.points = {"wrong_password.before": _meeting(12)}
+    key = account_throttle_key(alice.login)
+    with ThreadPoolExecutor(max_workers=12) as threads:
+        counted = list(
+            threads.map(
+                lambda _: store._record_wrong_password(row.id, key, uuid.uuid4()), range(12)
+            )
+        )
+    store.points = {}
+    assert sum(counted) == 5 and alice.failures() == 5
+    assert sorted(alice.events()) == [
+        *[("password.refused", "ACCOUNT_WAIT")] * 7,
+        *[("password.refused", "WRONG_PASSWORD")] * 5,
+        ("sign_in.succeeded", "FULL_SESSION"),
+    ]
+    assert browser.change_password(alice.password, new_password()).status == 429
+
+
+def test_a_good_current_password_that_was_checked_before_the_wait_began(
+    stack: Stack, alice: Person, pool: ThreadPoolExecutor
+) -> None:
+    """Judged again under the account's lock: the answer does not say that it was right."""
+    browser = _signed_in(stack, alice)
+    other_tab = Browser(stack)
+    other_tab.cookie = browser.cookie
+    gate, change = _held(
+        stack,
+        pool,
+        "change.before",
+        lambda: browser.change_password(alice.password, new_password()),
+    )
+    for _ in range(5):
+        assert other_tab.change_password(new_password(), new_password()).status == 422
+    gate.release()
+    assert change.result(TIMEOUT).status == 429
+    assert alice.row().credential_generation == 1 and alice.failures() == 5
+    assert browser.on_home()
+
+
 # --- 9. the hashing gate ------------------------------------------------------------------
 
 

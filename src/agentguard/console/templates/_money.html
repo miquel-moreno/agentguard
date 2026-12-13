@@ -1,0 +1,4 @@
+{# A figure: the amount and, if the amount does not say it, its currency code beside it. #}
+{% macro figure(amount) %}
+{{ amount.text }}{% if amount.code_beside %} <span class="code-beside">{{ amount.code_beside }}</span>{% endif %}
+{% endmacro %}

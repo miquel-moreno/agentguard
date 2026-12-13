@@ -49,6 +49,66 @@
 .rules{margin:0;padding-left:20px;font-size:13px;color:var(--text2)}
 .app a.btn-ghost{color:var(--text);text-decoration:none}
 
+/* a link that looks like the panel's buttons, and a page that belongs to the inbox */
+.app a.signout{display:flex;align-items:center;color:var(--text);text-decoration:none}
+.app .nav a,.app .panel nav a{color:var(--text2)}
+.app .nav a:hover,.app .nav a[aria-current],.app .panel nav a{color:var(--text)}
+.nav a[aria-current=true]{box-shadow:inset 0 -2px 0 var(--line-strong)}
+
+/* the overview */
+.figure{margin:0;font-size:36px;line-height:1.1;font-weight:500;letter-spacing:-.02em}
+.card p{margin:0}
+.code-beside{font-size:.75em;font-weight:500;letter-spacing:0;color:var(--text2)}
+
+/* the inbox: the approved list, with links as rows. A name is cut with an ellipsis, an amount
+   never is */
+.inbox .rows{list-style:none;margin:0;padding:0}
+.app a.row{color:var(--text);text-decoration:none}
+.row:focus-visible{outline-offset:-2px}
+.row[aria-current=true] .rname{font-weight:600}
+.rname{min-width:0}
+.ramt .code-beside{font-weight:400}
+.urgent{color:var(--danger);font-weight:600}
+.pages{display:flex;flex-wrap:wrap;gap:12px;padding:14px 20px 0}
+
+/* the decision screen */
+.amt .code-beside{font-size:18px}
+.amt{white-space:normal;overflow-wrap:anywhere}
+.who,.why{margin:0}
+.why{font-size:14px;color:var(--text2)}
+.life li{border-top:2px solid var(--line-strong)}
+.life .done{border-top-color:var(--accent)}
+.life .current,.life .open{border-top-color:var(--warn)}
+.life .stopped{border-top-color:var(--danger)}
+.life .none{border-top-style:dashed}
+.banner p{margin:0}
+.banner p+p{margin-top:6px}
+p.banner{margin:0}
+.decide h3,.expo h3{margin:0;font-size:15px;font-weight:600}
+.expo h3{font-size:14px;font-weight:500;color:var(--text2)}
+.reading{display:flex;flex-direction:column;gap:10px}
+.reading+.reading{border-top:1px solid var(--line);padding-top:14px}
+.reading p{margin:0}
+.reading .sub{display:block;font-size:13px;color:var(--text2)}
+.sum{font-size:18px;font-weight:600}
+.sums dt{display:flex;align-items:center;gap:8px}
+.sums dd{text-align:right;white-space:nowrap}
+.sums{grid-template-columns:minmax(0,1fr) auto;gap:8px 16px}
+.scale-drawing svg{display:block;overflow:visible}
+.scale-drawing text{fill:var(--text2);font:12px "IBM Plex Sans",sans-serif}
+.track{fill:var(--sunken);stroke:var(--line-strong)}
+.tick{fill:var(--text2)}
+.bar-refunded{fill:var(--text)}
+.bar-reserved{fill:var(--text2)}
+/* this request: the approved hatch. tokens.css has the ruler's geometry and not the pattern */
+.bar-own{height:10px;border:1px solid var(--accent);background:repeating-linear-gradient(135deg,var(--accent) 0 3px,var(--accent-soft) 3px 6px)}
+.sw-refunded{background:var(--text)}
+.sw-reserved{background:var(--text2)}
+.sw-own{background:var(--accent)}
+/* not a wait: the buttons do nothing in this version */
+.choices .btn:disabled{cursor:not-allowed}
+@media (max-width:620px){.sums{gap:8px 16px;grid-template-columns:minmax(0,1fr) auto}.sums dd{margin-bottom:0}}
+
 .app a.btn-primary{color:var(--on-accent);text-decoration:none}
 .reference{overflow-wrap:anywhere}
 main:focus{outline:none}

@@ -234,14 +234,15 @@ The full statement (G1–G8: wording, scope, evidence; deferred hardening with r
 
 ## v0.2 (in progress)
 The design is [ADR-004](adr/ADR-004-reviewer-console.md) (accepted, with Amendments 1 to
-4); the plan and gates are in [`ROADMAP.md`](ROADMAP.md), "Phase 5 — v0.2".
+5); the plan and gates are in [`ROADMAP.md`](ROADMAP.md), "Phase 5 — v0.2".
 
-### The reviewer console: what exists (TASK-039, TASK-041, TASK-042)
+### The reviewer console: what exists (TASK-039, TASK-041 to TASK-043)
 A third process, `console` (`src/agentguard/console/`, `python -m agentguard.serve console`,
 Dockerfile target `console`). A reviewer with an account ("Reviewer accounts" below) can sign
-in, choose a password, see a home page with their name, and sign out ("Sign-in and sessions"
-below). **No page shows a request or an approval yet** (TASK-043), and nothing can be decided
-(TASK-044).
+in, choose a password, see the counts of their tenant, the inbox of pending refunds and
+everything about one of them, and sign out ("Sign-in and sessions" and "The inbox and the
+decision screen" below). **Nothing can be decided yet**: the two buttons are disabled until
+TASK-044.
 
 | Property | Value |
 |---|---|
@@ -259,7 +260,9 @@ shared by the three services; each brings its own fixed 500.
 
 **Residual: the console can open outbound connections (DR-10).** A container on internal
 networks only cannot publish a port, so `console-front` is not internal, and nothing
-constrains what the console sends out through it. It shows no request data today, but it holds two secrets, the service token and its database password, and its role can read the
+constrains what the console sends out through it. Since TASK-043 the requests of its reviewers
+pass through it: customer names, amounts and order ids, which it never stores or logs. It also
+holds two secrets, the service token and its database password, and its role can read the
 password hashes. The console shares no network with the executor, the agent or the egress
 proxy; the reachability test by real address, with positive controls, is TASK-049's.
 
@@ -344,24 +347,60 @@ counter is one for everybody.
 
 **A new password** needs the current one. It raises the generation, ends every session of the
 account and opens a new one, in one transaction, with the locks in the order account, session.
+A wrong current password counts in the account's counter (TASK-043), with the same waits and
+the same hard stop, and never in the source's; during a wait the answer is 429 with the
+sign-in's general message. A change that succeeds clears the counter.
 
 **The idle expiry** moves when the person opens a page or sends a form, at most once a minute,
 and never for the theme, static files or health. The session's row is locked before the
 conditional update, so an ended session is never revived.
 
 `security_events` has one row for each `sign_in.succeeded | .failed | .throttled`,
-`session.revoked` (sign-out) and `password.changed`: ids and a fixed reason code, never what was
-typed, a token or a digest of either.
+`session.revoked` (sign-out), `password.changed` and `password.refused` (a wrong current
+password, or one sent during a wait): ids and a fixed reason code, never what was typed, a
+token or a digest of either.
 
 `AGENTGUARD_CONSOLE_SESSION_IDLE_SECONDS` and `AGENTGUARD_CONSOLE_SESSION_ABSOLUTE_SECONDS`
 shorten a session in tests: the browser stack uses 60 and 300 seconds; the integration tests
 set the absolute one, and otherwise move a row's dates. `AGENTGUARD_ENV=prod` refuses to start
 with anything but the defaults.
 
+### The inbox and the decision screen (TASK-043)
+Read-only. ADR-004 §5 and §8 have the contract, and its Amendment 5 how it was read. The gateway
+has three more routes for the console, `GET` only, with the credentials of `/session`:
+
+| Route | Answer |
+|---|---|
+| `/internal/v1/console/overview` | How many wait, what was decided in the last 24 hours by the state of each request now, and how many need an operator |
+| `/internal/v1/console/approvals?status=pending&limit=&after=` | The pending approvals by `(expires_at, id)`, at most 50, and a signed cursor. One past its deadline is not in it |
+| `/internal/v1/console/approvals/{id}` | One approval with the facts of its request, the two readings of the cumulative amount, the limits to draw, the decision, the events, and `missing` |
+
+- **Scope.** The tenant and the reviewer come from the live session. Every statement that finds
+  a request filters by that tenant and by the reviewer's permitted tools: counts, queue and
+  detail. Another tenant's id, an unpermitted tool's, an unknown one and a malformed one are the
+  same 404. The cursor is signed for one tenant.
+- **One snapshot.** Each route is one `REPEATABLE READ, READ ONLY` transaction
+  (`persistence/console_reads.py`), without locks, and its `now()` is the `observed_at` of the
+  answer. PostgreSQL refuses a write in it.
+- **Facts.** The amount, the currency and the order come from the stored canonical arguments. A
+  fact that is missing is `null` with a reason code in `missing`, never zero.
+- **The cumulative amount** has two readings: what T1 recorded at the request, and T4's prefix
+  now (`cumulative_parts` in `persistence/cumulative.py`). The second one is advisory: T4 computes
+  its own under its locks.
+
+The console's pages are `/{lang}/` (the counts) and the review screen: the list of pending
+requests on the left and one request on the right, or below the list at 880 px and less.
+`/{lang}/approvals` opens the first request of the list, `/{lang}/approvals/{id}` that one, and
+its row is marked. They work without JavaScript. The pure modules
+`console/states.py` (the state matrix), `formatting.py` and `review.py` turn the gateway's
+answer into texts, and `catalogue_review.py` has the words in both languages, with a sentence
+for every reason code. A page shows only what the gateway answered for that visit: if the
+gateway does not answer, the page is the fixed 503.
+
 ### Planned
-- **Reviewer console**: its screens (TASK-043 on). It decides nothing: approve
-  and reject go through the gateway's existing T2 and dispatch, and the gateway derives the
-  reviewer from the live session.
+- **Decisions in the console** (TASK-044), then History, Audit and the Policy Lab. The console
+  decides nothing: approve and reject will go through the gateway's existing T2 and dispatch,
+  and the gateway derives the reviewer from the live session.
 - **Sealed audit trail**: an operator-run sealer chains committed audit events outside the
   core transactions, and an offline verifier checks them against signed checkpoints.
 - **Policy Lab**: a read-only comparison of a draft policy with the published one, on

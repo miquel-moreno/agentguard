@@ -14,11 +14,15 @@
         <span class="muted">{{ account.role }}</span>
       </div>
     </section>
+    <section class="only-narrow">
+      <nav aria-label="{{ r.main_navigation }}">{% include "_nav.html" %}</nav>
+    </section>
     <section>
       <div class="prow"><span>{{ t.language }}</span>{% include "_language.html" %}</div>
       <div class="prow"><span>{{ t.theme }}</span>{% include "_theme.html" %}</div>
     </section>
     <section>
+      <a class="signout" href="{{ password_path }}">{{ t.change_password }}</a>
       <form method="post" action="{{ extend_action }}">
         {% include "_csrf.html" %}
         <input type="hidden" name="next" value="{{ next_path }}">

@@ -82,9 +82,9 @@ ROUTE_MATRIX: Final[tuple[Row, ...]] = (
     Row("POST", "/{lang}/password", Auth.ANY_SESSION, Csrf.ORIGIN_AND_TOKEN),
     Row("POST", "/{lang}/session/extend", Auth.SESSION, Csrf.ORIGIN_AND_TOKEN),
     Row("POST", "/{lang}/theme", Auth.ANY, Csrf.ORIGIN_AND_SESSION_TOKEN),
-    Row("GET", "/{lang}/", Auth.SESSION),  # the shell (TASK-042); its counts: TASK-045
-    Row("GET", "/{lang}/approvals", Auth.SESSION, planned_in="TASK-043"),
-    Row("GET", "/{lang}/approvals/{id}", Auth.SESSION, planned_in="TASK-043"),
+    Row("GET", "/{lang}/", Auth.SESSION),
+    Row("GET", "/{lang}/approvals", Auth.SESSION),
+    Row("GET", "/{lang}/approvals/{id}", Auth.SESSION),
     Row("GET", "/{lang}/approvals/{id}/approve", Auth.SESSION, planned_in="TASK-044"),
     Row("GET", "/{lang}/approvals/{id}/reject", Auth.SESSION, planned_in="TASK-044"),
     Row("POST", "/{lang}/approvals/{id}/approve", Auth.SESSION, Csrf.CONFIRMATION, "TASK-044"),

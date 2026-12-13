@@ -291,8 +291,8 @@ def test_the_wheel_contains_the_templates_and_the_static_files(tmp_path: Path) -
         for path in sorted((CONSOLE_ROOT / folder).rglob("*"))
         if path.is_file()
     ]
-    # 12 templates, 2 CSS, FONTS.md, the 13 owner files and the list of common passwords.
-    assert len(expected) == 29
+    # 16 templates, 2 CSS, FONTS.md, the 13 owner files and the list of common passwords.
+    assert len(expected) == 33
     for path in expected:
         name = path.relative_to(ROOT / "src").as_posix()
         assert packed.get(name) == path.read_bytes(), name

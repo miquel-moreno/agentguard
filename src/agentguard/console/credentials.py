@@ -19,6 +19,13 @@ source only, so that they can never be part of the 100:
 
 `BUSY` (the hashing gate is full) counts nothing: the password was not checked.
 
+**Changing a password** (TASK-043) checks the current one under the same account counter: a
+stolen session is no way to guess it. A wrong one counts like a wrong one at the sign-in, up
+to the hard stop; during a wait or a hard stop nothing is checked against the real hash, and
+the answer is the wait. The source does not count: the person has signed in. The counter is
+read again after the check, and once more under the account's lock, so a request that ran
+beside the one that crossed the limit learns nothing either.
+
 Nothing here logs. The operator's record is `console.security_events`, with ids and fixed
 codes.
 """
@@ -41,6 +48,7 @@ from agentguard.console.passwords import (
 )
 from agentguard.console.session import SessionView, new_session_token, token_hash
 from agentguard.console.store import (
+    ChangeOutcome,
     ConsoleDatabase,
     Failure,
     Lifetime,
@@ -77,11 +85,13 @@ class NewSession:
 
 class ChangeRefusal(StrEnum):
     """Why a password was not changed, besides the rules of `Refusal`. `catalogue` has a
-    sentence for each; SESSION_ENDED leads to the sign-in page instead."""
+    sentence for each; WAIT has the sign-in page's one, and SESSION_ENDED leads to the sign-in
+    page instead."""
 
     CURRENT_IS_WRONG = "CURRENT_IS_WRONG"
     CONFIRMATION_DIFFERS = "CONFIRMATION_DIFFERS"
     SAME_AS_CURRENT = "SAME_AS_CURRENT"
+    WAIT = "WAIT"
     SESSION_ENDED = "SESSION_ENDED"
 
 
@@ -203,12 +213,31 @@ class Credentials:
         confirmation: str,
         correlation_id: uuid.UUID,
     ) -> NewSession | Refusal | ChangeRefusal | Busy:
-        stored = await self._database.password_hash(session.account_id)
-        verified = await self._verify(stored, current)
+        account_id = session.account_id
+        account_key = account_throttle_key(session.login_name)
+
+        async def blocked(reason: SignInReason) -> ChangeRefusal:
+            await self._database.record_password_blocked(account_id, reason, correlation_id)
+            return ChangeRefusal.WAIT
+
+        check = await self._database.password_check(account_id, account_key)
+        usable = check is not None and check.blocked is None
+        verified = await self._verify(check.password_hash if check and usable else None, current)
         if isinstance(verified, Busy):
             return verified
+        if check is None:  # accounts are never deleted
+            return ChangeRefusal.SESSION_ENDED
+        if check.blocked is not None:
+            return await blocked(check.blocked)
         if not verified:
-            return ChangeRefusal.CURRENT_IS_WRONG
+            counted = await self._database.record_wrong_password(
+                account_id, account_key, correlation_id
+            )
+            return ChangeRefusal.CURRENT_IS_WRONG if counted else ChangeRefusal.WAIT
+        # The answers below say that the current password was right.
+        again = await self._database.password_check(account_id, account_key)
+        if again is not None and again.blocked is not None:
+            return await blocked(again.blocked)
         if new != confirmation:
             return ChangeRefusal.CONFIRMATION_DIFFERS
         refusal = check_new_password(new, session.login_name)
@@ -221,12 +250,16 @@ class Credentials:
             return new_hash
         token = new_session_token()
         change = PasswordChange(
-            account_id=session.account_id,
+            account_id=account_id,
+            account_key=account_key,
             session_id=session.session_id,
             generation=session.generation,
             password_hash=new_hash,
             token_hash=token_hash(token),
         )
-        if not await self._database.change_password(change, self._lifetime, correlation_id):
+        outcome = await self._database.change_password(change, self._lifetime, correlation_id)
+        if outcome is ChangeOutcome.SESSION_ENDED:
             return ChangeRefusal.SESSION_ENDED
+        if outcome is ChangeOutcome.BLOCKED:
+            return await blocked(SignInReason.ACCOUNT_WAIT)
         return NewSession(token, SessionKind.FULL)

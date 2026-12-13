@@ -3,6 +3,7 @@ the home page (TASK-042; ADR-004 §6, §7, §8). The store and the gateway are f
 
 import re
 import secrets
+import uuid
 from collections.abc import Callable
 from datetime import timedelta
 
@@ -11,10 +12,19 @@ import pytest
 from agentguard.console.catalogue import CATALOGUE
 from agentguard.console.gateway import SESSION_ENDED, GatewayUnavailableError
 from agentguard.console.session import SessionView, csrf_token, token_hash
-from agentguard.console.store import StoreUnavailableError
-from agentguard.domain.accounts import AccountStatus, SessionKind
+from agentguard.console.store import ChangeOutcome, PasswordCheck, StoreUnavailableError
+from agentguard.domain.accounts import (
+    ACCOUNT_FAILURE_LIMIT,
+    FIRST_WAIT_SECONDS,
+    HARD_STOP_FAILURES,
+    AccountStatus,
+    SessionKind,
+    account_throttle_key,
+)
 from tests.support import capture_all_logs
 from tests.unit.console.fakes import (
+    APPROVAL_ID,
+    Counter,
     CountingHasher,
     FakeGateway,
     FakeSession,
@@ -78,7 +88,12 @@ def newcomer() -> Browser:
     return Browser(SessionKind.PASSWORD_CHANGE)
 
 
-FULL_ROUTES = [("GET", "/{}/"), ("POST", "/{}/session/extend")]
+FULL_ROUTES = [
+    ("GET", "/{}/"),
+    ("GET", "/{}/approvals"),
+    ("GET", f"/{{}}/approvals/{APPROVAL_ID}"),
+    ("POST", "/{}/session/extend"),
+]
 ANY_ROUTES = [("GET", "/{}/password"), ("POST", "/{}/password")]
 
 
@@ -287,8 +302,18 @@ def test_the_home_page(alice: Browser, language: str, greeting: str, ends: str, 
         assert text in html
     assert strings.account_and_preferences.format(name="reviewer-alice") in html
     assert '<span class="avatar wide" aria-hidden="true">RA</span>' in html
-    assert "<details" in html and 'class="nav"' not in html  # no link to a page that is not there
-    assert alice.gateway.tokens == [alice.token]
+    # The inbox is the only page in the navigation: History, Audit and Policies do not exist yet.
+    main = rf'<nav[^>]* aria-label="{strings.review.main_navigation}">.*?</nav>'
+    navigations = re.findall(main, html, re.DOTALL)
+    assert len(navigations) == 2  # the header's, and the panel's for a narrow screen
+    for navigation in navigations:
+        assert re.findall(r'href="([^"]*)"', navigation) == [f"/{language}/approvals"]
+        assert strings.review.inbox in navigation and "aria-current" not in navigation
+    # "Change password" is in the account panel.
+    panel = html.split("<details", 1)[1].split("</details>", 1)[0]
+    assert re.search(rf'href="/{language}/password">{strings.change_password}</a>', panel)
+    assert alice.gateway.tokens == [alice.token] * 2
+    assert [name for name, _ in alice.gateway.calls] == ["session", "overview"]
 
 
 def test_the_time_shown_is_the_one_after_the_extension(alice: Browser) -> None:
@@ -406,7 +431,8 @@ def test_a_refused_change_says_why_next_to_the_field(
         assert typed not in answer.text
     assert alice.hasher.calls == ["verify"]  # the current one, always; the new one, never
     assert alice.account.generation == 1 and alice.session.revoked is None
-    assert alice.database.events == []
+    refused = [("password.refused", "WRONG_PASSWORD")] if field == "current" else []
+    assert _events(alice) == refused
 
 
 def test_the_current_password_is_checked_first(alice: Browser) -> None:
@@ -428,13 +454,121 @@ def test_the_same_password_in_another_unicode_form_is_the_same(alice: Browser) -
 def test_a_change_that_lost_a_race_leads_to_the_sign_in_page(
     alice: Browser, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def refused(*_args: object) -> bool:
-        return False
+    async def refused(*_args: object) -> ChangeOutcome:
+        return ChangeOutcome.SESSION_ENDED
 
     monkeypatch.setattr(alice.database, "change_password", refused)
     answer = alice.change()
     assert (answer.status, answer.one("location")) == (303, "/es/sign-in?ended=1")
     assert answer.one("set-cookie") == CLEARED
+
+
+# --- the current password is throttled (TASK-043) -----------------------------------------
+
+
+def _events(browser: Browser) -> list[tuple[str, str]]:
+    return [(event.event_type, event.reason_code) for event in browser.database.events]
+
+
+def _counter(browser: Browser) -> Counter:
+    return browser.database.counters["account", account_throttle_key(LOGIN)]
+
+
+def _wait_page(answer: Answer, language: str) -> str:
+    """The page of a wait, without what differs in any two pages."""
+    assert answer.status == 429 and answer.all("set-cookie") == []
+    assert CATALOGUE[language].sign_in_wait in answer.text
+    assert answer.text.count('role="alert"') == 1 and "aria-invalid" not in answer.text
+    return answer.text
+
+
+@pytest.mark.parametrize("kind", SessionKind)
+def test_wrong_current_passwords_lead_to_a_wait(kind: SessionKind) -> None:
+    browser = Browser(kind)
+    for _ in range(ACCOUNT_FAILURE_LIMIT):
+        assert browser.change(current=WRONG).status == 422
+    # Now the right one is refused like the wrong one, and the real hash is not used.
+    pages = {_wait_page(browser.change(current=typed), "es") for typed in (PASSWORD, WRONG)}
+    assert len(pages) == 1
+    assert "{" not in pages.pop()
+    assert browser.hasher.calls == ["verify"] * (ACCOUNT_FAILURE_LIMIT + 2)  # the same work
+    assert _events(browser) == [
+        *[("password.refused", "WRONG_PASSWORD")] * ACCOUNT_FAILURE_LIMIT,
+        *[("password.refused", "ACCOUNT_WAIT")] * 2,
+    ]
+    assert _counter(browser).failures == ACCOUNT_FAILURE_LIMIT  # a blocked one does not count
+    assert [kind for kind, _ in browser.database.counters] == ["account"]  # never the source
+    assert browser.account.generation == 1 and browser.session.revoked is None
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_the_words_of_a_wait_are_the_sign_in_pages(alice: Browser, language: str) -> None:
+    for _ in range(ACCOUNT_FAILURE_LIMIT):
+        alice.change(current=WRONG)
+    fields = [("current", PASSWORD), ("new", NEW), ("confirm", NEW)]
+    html = _wait_page(alice.post(f"/{language}/password", *fields), language)
+    for typed in (PASSWORD, NEW):
+        assert typed not in html
+
+
+def test_after_the_wait_the_right_password_works_and_clears_the_counter(alice: Browser) -> None:
+    for _ in range(ACCOUNT_FAILURE_LIMIT):
+        alice.change(current=WRONG)
+    alice.database.wait(FIRST_WAIT_SECONDS)
+    assert alice.change().one("location") == "/es/"
+    assert _counter(alice).failures == 0 and _counter(alice).blocked_until is None
+
+
+def test_the_hard_stop_holds_for_the_password_page(alice: Browser) -> None:
+    alice.database.counters["account", account_throttle_key(LOGIN)] = Counter(HARD_STOP_FAILURES)
+    _wait_page(alice.change(), "es")  # no wait is running: only an operator ends it
+    assert _events(alice) == [("password.refused", "HARD_STOPPED")]
+    assert alice.account.password_hash == CountingHasher.encoded(PASSWORD.encode())
+
+
+def test_wrong_current_passwords_reach_the_hard_stop(alice: Browser) -> None:
+    alice.database.counters["account", account_throttle_key(LOGIN)] = Counter(
+        HARD_STOP_FAILURES - 1
+    )
+    assert alice.change(current=WRONG).status == 422
+    assert _counter(alice).failures == HARD_STOP_FAILURES
+    alice.database.wait(1200)
+    _wait_page(alice.change(), "es")
+
+
+def test_the_counter_is_the_sign_in_pages_counter(alice: Browser) -> None:
+    """Both pages ask for the same password, so a guess in one is a guess in the other."""
+    for number in range(ACCOUNT_FAILURE_LIMIT):
+        if number % 2:
+            alice.change(current=WRONG)
+        else:
+            fields = [("login", LOGIN), ("password", WRONG), ("next", "/es/")]
+            assert post_form(alice.app, "/es/sign-in", fields).status == 403
+    _wait_page(alice.change(), "es")
+    fields = [("login", LOGIN), ("password", PASSWORD), ("next", "/es/")]
+    assert post_form(alice.app, "/es/sign-in", fields).status == 429
+
+
+@pytest.mark.parametrize("late", [1, 2])
+def test_a_right_password_beside_the_one_that_crossed_the_limit(
+    alice: Browser, monkeypatch: pytest.MonkeyPatch, late: int
+) -> None:
+    """The limit is crossed while the password is hashed: after the first check (1), or after
+    the second one and before the account's lock (2). Neither says that it was right."""
+    check, seen = alice.database.password_check, []
+
+    async def crossed(account_id: uuid.UUID, account_key: str) -> PasswordCheck | None:
+        found = await check(account_id, account_key)
+        seen.append(found)
+        if len(seen) == late:
+            until = alice.database.now + timedelta(seconds=60)
+            alice.database.counters["account", account_key] = Counter(5, until)
+        return found
+
+    monkeypatch.setattr(alice.database, "password_check", crossed)
+    _wait_page(alice.change(), "es")
+    assert _events(alice) == [("password.refused", "ACCOUNT_WAIT")]
+    assert alice.account.generation == 1
 
 
 # --- sign-out -----------------------------------------------------------------------------

@@ -9,27 +9,35 @@ and `test_console_races.py`.
 
 import base64
 import hashlib
+import json
 import secrets
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 
 from argon2.exceptions import VerifyMismatchError
+from pydantic import BaseModel
 
 from agentguard.console.gateway import (
+    GatewayApproval,
+    GatewayOverview,
+    GatewayQueue,
     GatewayReviewer,
     GatewaySession,
     GatewayTenant,
+    Refused,
     SessionEnded,
 )
 from agentguard.console.passwords import Passwords
 from agentguard.console.session import token_hash
 from agentguard.console.store import (
     AccountRow,
+    ChangeOutcome,
     Failure,
     Lifetime,
     Lookup,
     PasswordChange,
+    PasswordCheck,
     SignIn,
     StoredSession,
     ThrottleKeys,
@@ -322,18 +330,50 @@ class MemoryDatabase:
             if account.account_id == account_id and account.password_hash == verified:
                 account.password_hash = new
 
-    async def password_hash(self, account_id: uuid.UUID) -> str | None:
-        self._call("password_hash")
-        [found] = [a.password_hash for a in self.accounts.values() if a.account_id == account_id]
+    def _by_id(self, account_id: uuid.UUID) -> FakeAccount:
+        [found] = [a for a in self.accounts.values() if a.account_id == account_id]
         return found
+
+    def _password_blocked(self, key: str) -> SignInReason | None:
+        if self._blocked("account", key):
+            return SignInReason.ACCOUNT_WAIT
+        failures = self.counters.get(("account", key), Counter()).failures
+        return SignInReason.HARD_STOPPED if failures >= HARD_STOP_FAILURES else None
+
+    async def password_check(self, account_id: uuid.UUID, account_key: str) -> PasswordCheck | None:
+        self._call("password_check")
+        return PasswordCheck(
+            self._by_id(account_id).password_hash, self._password_blocked(account_key)
+        )
+
+    async def record_wrong_password(
+        self, account_id: uuid.UUID, account_key: str, correlation_id: uuid.UUID
+    ) -> bool:
+        self._call("record_wrong_password")
+        counted = self._count(
+            "account", account_key, ACCOUNT_FAILURE_LIMIT, HARD_STOP_FAILURES, None
+        )
+        reason = SignInReason.WRONG_PASSWORD if counted else SignInReason.ACCOUNT_WAIT
+        self._event("password.refused", reason.value, self._by_id(account_id))
+        return counted
+
+    async def record_password_blocked(
+        self, account_id: uuid.UUID, reason: SignInReason, correlation_id: uuid.UUID
+    ) -> None:
+        self._call("record_password_blocked")
+        self._event("password.refused", reason.value, self._by_id(account_id))
 
     async def change_password(
         self, change: PasswordChange, lifetime: Lifetime, correlation_id: uuid.UUID
-    ) -> bool:
+    ) -> ChangeOutcome:
         self._call("change_password")
-        [account] = [a for a in self.accounts.values() if a.account_id == change.account_id]
+        account = self._by_id(change.account_id)
         if account.generation != change.generation:
-            return False
+            return ChangeOutcome.SESSION_ENDED
+        if self._password_blocked(change.account_key) is not None:
+            return ChangeOutcome.BLOCKED
+        if ("account", change.account_key) in self.counters:
+            self.counters["account", change.account_key] = Counter(updated_at=self.now)
         account.password_hash = change.password_hash
         account.must_change = False
         account.temporary_expires_at = None
@@ -343,21 +383,165 @@ class MemoryDatabase:
                 session.revoked = "PASSWORD_CHANGED"
         self._open(account, change.token_hash, SessionKind.FULL, lifetime)
         self._event("password.changed", "PASSWORD_CHANGED", account)
-        return True
+        return ChangeOutcome.CHANGED
+
+
+def _given[Found](answer: Found | Exception) -> Found:
+    if isinstance(answer, Exception):
+        raise answer
+    return answer
 
 
 class FakeGateway:
-    """Answers with one fixed reviewer, or with what the test sets."""
+    """Answers with one fixed reviewer and one pending approval, or with what the test sets."""
 
     def __init__(self) -> None:
         self.answer: GatewaySession | SessionEnded | Exception = gateway_session()
+        self.overview_answer: GatewayOverview | SessionEnded | Exception = gateway_overview()
+        self.queue_answer: GatewayQueue | SessionEnded | Refused | Exception = gateway_queue()
+        self.approval_answer: GatewayApproval | SessionEnded | Refused | Exception = (
+            gateway_approval()
+        )
         self.tokens: list[str] = []
+        self.calls: list[tuple[str, object]] = []
+
+    def _called(self, name: str, session_token: str, argument: object = None) -> None:
+        self.tokens.append(session_token)
+        self.calls.append((name, argument))
 
     async def session(self, session_token: str) -> GatewaySession | SessionEnded:
-        self.tokens.append(session_token)
-        if isinstance(self.answer, Exception):
-            raise self.answer
-        return self.answer
+        self._called("session", session_token)
+        return _given(self.answer)
+
+    async def overview(self, session_token: str) -> GatewayOverview | SessionEnded:
+        self._called("overview", session_token)
+        return _given(self.overview_answer)
+
+    async def queue(
+        self, session_token: str, after: str | None
+    ) -> GatewayQueue | SessionEnded | Refused:
+        self._called("queue", session_token, after)
+        return _given(self.queue_answer)
+
+    async def approval(
+        self, session_token: str, approval_id: uuid.UUID
+    ) -> GatewayApproval | SessionEnded | Refused:
+        self._called("approval", session_token, approval_id)
+        return _given(self.approval_answer)
+
+
+# --- the gateway's answers ----------------------------------------------------------------
+
+ORDER_ID = uuid.UUID("0a1b2c3d-0000-4000-8000-000000000001")
+APPROVAL_ID = uuid.UUID("11111111-0000-4000-8000-000000000001")
+REQUEST_ID = uuid.UUID("22222222-0000-4000-8000-000000000001")
+
+
+def _json(value: object) -> str:
+    return value.isoformat() if isinstance(value, datetime) else str(value)
+
+
+def made[Body: BaseModel](model: type[Body], values: dict[str, object]) -> Body:
+    """Through JSON, as the console gets it: the strict models refuse anything else."""
+    return model.model_validate_json(json.dumps(values, default=_json))
+
+
+def action(amount_minor: int = 6000, currency: str = "EUR") -> dict[str, object]:
+    return {
+        "order_id": ORDER_ID,
+        "order_label": str(ORDER_ID)[:8],
+        "amount_minor": amount_minor,
+        "currency": currency,
+    }
+
+
+def gateway_overview(**changes: object) -> GatewayOverview:
+    values: dict[str, object] = {
+        "pending": 2,
+        "decided_last_24h": {"SUCCEEDED": 3, "REJECTED": 1},
+        "needs_operator": 0,
+        "observed_at": START,
+    }
+    return made(GatewayOverview, values | changes)
+
+
+def queue_item(number: int = 1, minutes: float = 14, **changes: object) -> dict[str, object]:
+    values: dict[str, object] = {
+        "approval_id": uuid.UUID(int=APPROVAL_ID.int + number - 1),
+        "request_id": uuid.UUID(int=REQUEST_ID.int + number - 1),
+        "action": action(),
+        "customer": {"name": "Ana Ruiz"},
+        "expires_at": START + timedelta(minutes=minutes),
+    }
+    return values | changes
+
+
+def gateway_queue(
+    *items: dict[str, object], next_cursor: str | None = None, empty: bool = False
+) -> GatewayQueue:
+    return made(
+        GatewayQueue,
+        {
+            "items": [] if empty else list(items) or [queue_item()],
+            "next_cursor": next_cursor,
+            "observed_at": START,
+        },
+    )
+
+
+def gateway_approval(**changes: object) -> GatewayApproval:
+    """€60 asked for an order with €20 refunded and €10 reserved, and 14 minutes to decide."""
+    requested = START - timedelta(minutes=1)
+    values: dict[str, object] = {
+        "approval_id": APPROVAL_ID,
+        "request_id": REQUEST_ID,
+        "args_fingerprint": "ab" * 32,
+        "agent": {"name": "support-bot"},
+        "tool": {"id": "refund.create", "version": 1},
+        "action": action(),
+        "customer": {"name": "Ana Ruiz", "in_agent_scope": True},
+        "order": {"total_minor": 25000, "refunded_minor": 2000, "currency": "EUR"},
+        "policy": {
+            "version": 3,
+            "rule_id": "refund-require-approval",
+            "status": "published",
+            "sha256": "cd" * 32,
+        },
+        "scale": {
+            "currency": "EUR",
+            "automatic_limit_minor": 5000,
+            "approval_limit_minor": 20000,
+        },
+        "reason_code": "REFUND_NEEDS_APPROVAL",
+        "approval_status": "PENDING",
+        "request_state": "PENDING_APPROVAL",
+        "requested_at": requested,
+        "expires_at": START + timedelta(minutes=14),
+        "observed_at": START,
+        "approval_window_seconds": 900,
+        "cumulative": {
+            "at_request": {"amount_minor": 8500, "observed_at": requested},
+            "now": {
+                "refunded_before_minor": 2000,
+                "in_flight_before_minor": 1000,
+                "own_minor": 6000,
+                "total_minor": 9000,
+                "observed_at": START,
+            },
+        },
+        "decided": None,
+        "outcome_reason_code": None,
+        "events": [
+            {"event": "action.requested", "at": requested, "reason_code": None},
+            {
+                "event": "action.approval_requested",
+                "at": requested,
+                "reason_code": "REFUND_NEEDS_APPROVAL",
+            },
+        ],
+        "missing": {"decided.channel": "NOT_RECORDED"},
+    }
+    return made(GatewayApproval, values | changes)
 
 
 def gateway_session(reviewer: str = "reviewer-alice", tenant: str = "Acme") -> GatewaySession:

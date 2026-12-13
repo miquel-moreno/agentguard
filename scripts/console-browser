@@ -17,14 +17,19 @@
 #   4. creates two console accounts with the account CLI, one for each language's tests. Their
 #      temporary passwords stay in this shell's memory: they go to the suite on its standard
 #      input, never to a file, an argument, a container's configuration or the screen;
-#   5. runs the suite (tests/browser) in the `browser` service, with one mount, /out;
-#   6. copies the screenshots and summary.json to --out (default ./browser-out, git-ignored);
-#   7. looks for both passwords in the results and in the services' logs (TASK-042, DR-07);
-#   8. removes the project (`down -v`), also on error or Ctrl-C, unless --keep.
-# Exit 0 only if every test passed, summary.json exists and no password was found; 1 a test
-# failed, the suite did not finish (its own exit code is printed) or a password was found;
-# 2 a bad argument or environment (a taken port, a build or start failure, an account that
-# could not be made); 3 a host check failed.
+#   5. issues an agent key and a reviewer key for each tenant and makes the refund requests
+#      that the tests look at through the gateway's API (scripts/console-browser-requests,
+#      TASK-043), the operator CLI for one revocation and a stopped executor for one unknown
+#      result. No SQL. The keys stay in this shell's memory too;
+#   6. runs the suite (tests/browser) in the `browser` service, with one mount, /out;
+#   7. looks for the passwords and the keys in the results and in the services' logs
+#      (TASK-042, DR-07);
+#   8. copies the screenshots and summary.json to --out (default ./browser-out, git-ignored);
+#   9. removes the project (`down -v`), also on error or Ctrl-C, unless --keep.
+# Exit 0 only if every test passed, summary.json exists and no password or key was found; 1 a
+# test failed, the suite did not finish (its own exit code is printed) or a password or key
+# was found; 2 a bad argument or environment (a taken port, a build or start failure, an
+# account or a request that could not be made); 3 a host check failed.
 #
 # --out may be a new or empty folder, or one that an earlier run of this script created (its
 # old results are replaced); any other folder is refused, so nothing of yours is deleted.
@@ -38,6 +43,7 @@ set -euo pipefail
 
 PROJECT="agentguard-browser"
 HEALTH_URL="http://127.0.0.1:8002/healthz"
+GATEWAY_URL="http://127.0.0.1:8000"
 MARKER=".console-browser"
 # The variables compose.yaml interpolates; unset so that its dev defaults apply.
 COMPOSE_VARIABLES=(
@@ -63,6 +69,8 @@ DOCKER_CMD=()
 OUT="browser-out"
 KEEP=0
 STARTED=0
+KEYS=()
+REQUESTS=""
 
 usage() {
   echo "usage: bash scripts/console-browser --docker \"sudo docker\" [--out DIR] [--keep]" >&2
@@ -241,19 +249,76 @@ create_accounts() {
   done
 }
 
+issue_key() {
+  # $1 tenant, then `--agent` or `--reviewer` and a name of the seed. Prints an API key, which
+  # is all that the CLI writes to stdout: call it only inside $(…).
+  compose run --rm -T --no-deps migrate python -m agentguard.cli.keys issue \
+    --tenant "$@" </dev/null
+}
+
+ask_gateway() {
+  # The keys go on standard input: `printf` is part of this shell.
+  printf '%s\n' "${KEYS[@]}" |
+    python3 "${ROOT}/scripts/console-browser-requests" "$GATEWAY_URL" "$@"
+}
+
+create_requests() {
+  # Sets KEYS and REQUESTS: the refund requests that the tests look at, made through the
+  # gateway's API with development keys of this stack, never with SQL. The reviewers who
+  # decide are not the ones who sign in.
+  local key tenant reviewer language name approval request
+  local -a lost=()
+  for tenant in acme globex; do
+    reviewer=reviewer-bob
+    if [[ "$tenant" == globex ]]; then
+      reviewer=reviewer-dave
+    fi
+    key="$(issue_key "$tenant" --agent support-bot)" || return 2
+    KEYS+=("$key")
+    key="$(issue_key "$tenant" --reviewer "$reviewer")" || return 2
+    KEYS+=("$key")
+  done
+  for key in "${KEYS[@]}"; do
+    if [[ ! "$key" =~ ^ag_[a-z0-9]{12}_[A-Za-z0-9_-]{43}$ ]]; then
+      echo "console-browser: the key command did not print a key" >&2
+      return 2
+    fi
+  done
+  REQUESTS="$(ask_gateway create)" || return 2
+  while read -r language name approval request; do
+    tenant=acme
+    if [[ "$language" == en ]]; then
+      tenant=globex
+    fi
+    case "$name" in
+      revoked)
+        compose run --rm -T --no-deps migrate python -m agentguard.cli.revoke action \
+          --tenant "$tenant" --request "$request" --reason-code CUSTOMER_REQUEST \
+          --operator console-browser </dev/null >/dev/null || return 2
+        ;;
+      unknown) lost+=("$approval") ;;
+    esac
+  done <<<"$REQUESTS"
+  # Nobody knows what happened to a refund that was approved while the executor was away.
+  compose stop executor || return 2
+  ask_gateway lose "${lost[@]}" || return 2
+  compose start executor || return 2
+}
+
 run_suite() {
   printf '%s\n' "$PASSWORD_ES" "$PASSWORD_EN" |
-    compose run --rm -T -v "${RESULTS}:/out" browser \
-      sh -c "$RECEIVE_PASSWORDS" sh pytest -p no:cacheprovider tests/browser
+    compose run --rm -T -v "${RESULTS}:/out" -e "AGENTGUARD_BROWSER_REQUESTS=${REQUESTS}" \
+      browser sh -c "$RECEIVE_PASSWORDS" sh pytest -p no:cacheprovider tests/browser
 }
 
 no_password_left() {
-  # 0 only if neither password is in a file of the results or in a service's log. `printf`
-  # and `[[` are part of this shell, so no argument of a process has one either.
+  # 0 only if no password and no API key is in a file of the results or in a service's log.
+  # `printf` and `[[` are part of this shell, so no argument of a process has one either.
   local logs password status=0
-  printf '%s\n' "$PASSWORD_ES" "$PASSWORD_EN" | grep -rqaF -f - -- "$RESULTS" || status=$?
+  local -a hidden=("$PASSWORD_ES" "$PASSWORD_EN" "${KEYS[@]}")
+  printf '%s\n' "${hidden[@]}" | grep -rqaF -f - -- "$RESULTS" || status=$?
   if [[ "$status" -ne 1 ]]; then # 0: found; 2: grep could not look
-    echo "console-browser: a temporary password is in the results, or they cannot be read" >&2
+    echo "console-browser: a temporary password or a key is in the results, or they cannot be read" >&2
     return 1
   fi
   logs="$(compose logs --no-color migrate executor app console)" || return 1
@@ -261,9 +326,9 @@ no_password_left() {
     echo "console-browser: the services' logs cannot be checked" >&2
     return 1
   fi
-  for password in "$PASSWORD_ES" "$PASSWORD_EN"; do
+  for password in "${hidden[@]}"; do
     if [[ "$logs" == *"$password"* ]]; then
-      echo "console-browser: a temporary password is in a service's log" >&2
+      echo "console-browser: a temporary password or a key is in a service's log" >&2
       return 1
     fi
   done
@@ -317,6 +382,10 @@ main() {
 
   if ! create_accounts; then
     echo "console-browser: the test accounts could not be made" >&2
+    exit 2
+  fi
+  if ! create_requests; then
+    echo "console-browser: the test requests could not be made" >&2
     exit 2
   fi
 

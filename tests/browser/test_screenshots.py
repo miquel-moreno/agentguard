@@ -1,5 +1,6 @@
 """The screenshots a person looks at (TASK-040 §5.6, TASK-042 §8): five pages in 16 views,
-synthetic data only. They go to the run's output folder, never into the repository.
+synthetic data only. They go to the run's output folder, never into the repository. Those of
+the inbox and the decision screen are in `test_review.py`.
 
 The page of a failed sign-in is the test of that page too: each failure counts for the address
 they all come from, so the suite makes few of them.
@@ -13,19 +14,11 @@ from tests.browser.summary import Summary
 from tests.browser.support import (
     OpenView,
     View,
-    Visitor,
     assert_logo,
     assert_no_horizontal_scroll,
     every_view,
+    take_screenshot,
 )
-
-
-def _take(visitor: Visitor, summary: Summary, out_dir: Path, name: str) -> None:
-    visitor.page.evaluate("() => document.fonts.ready.then(() => true)")
-    file = out_dir / f"{name}.png"
-    visitor.page.screenshot(path=file, full_page=True, caret="initial")
-    assert file.stat().st_size > 0
-    summary.screenshots.append(file.name)
 
 
 @every_view
@@ -35,7 +28,7 @@ def test_screenshot(
 ) -> None:
     visitor = open_view(view)
     visitor.open(f"/{view.language}/{path}")
-    _take(visitor, summary, out_dir, f"{name}-{view}")
+    take_screenshot(visitor, summary, out_dir, f"{name}-{view}")
 
 
 @every_view
@@ -51,7 +44,7 @@ def test_screenshot_signed_in(
     if name == "home":
         visitor.open_account_panel()
         assert_no_horizontal_scroll(visitor)
-    _take(visitor, summary, out_dir, f"{name}-{view}")
+    take_screenshot(visitor, summary, out_dir, f"{name}-{view}")
 
 
 @every_view
@@ -63,4 +56,4 @@ def test_a_failed_sign_in(open_view: OpenView, summary: Summary, out_dir: Path, 
     for field in ("#login", "#password"):  # what was typed never comes back
         assert visitor.page.locator(field).get_attribute("value") is None
     assert_no_horizontal_scroll(visitor)
-    _take(visitor, summary, out_dir, f"failure-{view}")
+    take_screenshot(visitor, summary, out_dir, f"failure-{view}")

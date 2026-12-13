@@ -20,6 +20,7 @@ In a `POST` the form token is checked before anything else is done with the requ
 """
 
 import asyncio
+import re
 import uuid
 from collections.abc import Awaitable, Callable, Set
 from datetime import datetime
@@ -51,10 +52,18 @@ from agentguard.console.gateway import (
     Gateway,
     GatewayUnavailableError,
     HttpGateway,
+    Refused,
 )
 from agentguard.console.headers import PAGE_HEADERS, STATIC_HEADERS
 from agentguard.console.language import choose_language
-from agentguard.console.pages import Notice, Pages, home_path, password_path, sign_in_path
+from agentguard.console.pages import (
+    AFTER,
+    Notice,
+    Pages,
+    home_path,
+    password_path,
+    sign_in_path,
+)
 from agentguard.console.passwords import Passwords, new_password_gate
 from agentguard.console.readiness import GatewayProbe, HttpGatewayProbe
 from agentguard.console.routes_matrix import Auth, auth_of, safe_next, safe_next_after_sign_in
@@ -80,6 +89,7 @@ PASSWORD_FIELDS: Final = frozenset({"current", "new", "confirm"})
 EXTEND_FIELDS: Final = frozenset({"next"})
 NO_FIELDS: Final[frozenset[str]] = frozenset()
 ENDED_QUERY: Final = "ended=1"
+_CURSOR: Final = re.compile(r"[A-Za-z0-9_-]{1,200}")
 # If the error page itself cannot be rendered. No markup, both languages.
 _PLAIN_INTERNAL_ERROR: Final = "Error interno. / Internal error.\n"
 _NOT_READY: Final = {
@@ -97,6 +107,16 @@ def _see_other(target: str, set_cookie: str | None = None) -> Response:
     if set_cookie is not None:
         response.headers["Set-Cookie"] = set_cookie
     return response
+
+
+def _cursor(query: list[tuple[str, str]]) -> str | None:
+    """The review screen's query is empty or one cursor; anything else is a 400."""
+    if not query:
+        return None
+    [(name, value), *more] = query
+    if more or name != AFTER or _CURSOR.fullmatch(value) is None:
+        raise HTTPException(400)
+    return value
 
 
 def _correlation_id() -> uuid.UUID:
@@ -143,6 +163,8 @@ class ConsoleApp(GuardedFastAPIBase):
                 self._route("POST", "/{lang}/session/extend", self.extend_session),
                 Route("/{lang}/theme", self.set_theme, methods=["POST"]),
                 self._route("GET", "/{lang}/", self.home),
+                self._route("GET", "/{lang}/approvals", self.inbox),
+                self._route("GET", "/{lang}/approvals/{id}", self.decision_page),
                 Route("/static/{digest}/{name}", self.static_file, methods=["GET"]),
                 Route("/healthz", self.healthz, methods=["GET"]),
                 Route("/readyz", self.readyz, methods=["GET"]),
@@ -232,6 +254,10 @@ class ConsoleApp(GuardedFastAPIBase):
         stale = bool(cookie_values(request.headers, SESSION_COOKIE))
         return _see_other(target, cleared_session_cookie() if stale else None)
 
+    def _ended_by_gateway(self, request: Request) -> Response:
+        logger.info("session refused by the gateway")
+        return self._to_sign_in(request)
+
     async def _form(
         self, request: Request, session: SessionView, fields: frozenset[str]
     ) -> dict[str, str]:
@@ -313,7 +339,8 @@ class ConsoleApp(GuardedFastAPIBase):
             raise HTTPException(503)
         if result is ChangeRefusal.SESSION_ENDED:
             return self._to_sign_in(request)
-        return self.pages.password(request.scope, language, session.kind, result, 422)
+        status = 429 if result is ChangeRefusal.WAIT else 422
+        return self.pages.password(request.scope, language, session.kind, result, status)
 
     async def extend_session(self, request: Request, session: SessionView) -> Response:
         """ "Stay signed in". The page it returns to shows the session's end."""
@@ -328,11 +355,63 @@ class ConsoleApp(GuardedFastAPIBase):
         ends_at = session.ends_at
         if request.method == "GET":
             ends_at = await self._still_here(session)
-        answer = await self.gateway.session(session.token)
-        if answer is SESSION_ENDED:
-            logger.info("session refused by the gateway")
-            return self._to_sign_in(request)
-        return self.pages.home(request.scope, request.path_params["lang"], answer, ends_at)
+        who = await self.gateway.session(session.token)
+        if who is SESSION_ENDED:
+            return self._ended_by_gateway(request)
+        overview = await self.gateway.overview(session.token)
+        if overview is SESSION_ENDED:
+            return self._ended_by_gateway(request)
+        language = request.path_params["lang"]
+        return self.pages.home(request.scope, language, who, ends_at, overview)
+
+    async def inbox(self, request: Request, session: SessionView) -> Response:
+        """The queue, with its first request beside it."""
+        return await self._review_screen(request, session, None)
+
+    async def decision_page(self, request: Request, session: SessionView) -> Response:
+        """The queue, with this request beside it."""
+        # `GateMiddleware` let only the canonical form of a UUID through.
+        return await self._review_screen(request, session, uuid.UUID(request.path_params["id"]))
+
+    async def _review_screen(
+        self, request: Request, session: SessionView, chosen: uuid.UUID | None
+    ) -> Response:
+        """The queue as the gateway orders it, and one approval as it is stored now. It shows
+        and does not decide (TASK-044). The cursor is the gateway's: the console only refuses
+        what cannot be one."""
+        after = _cursor(request.query_params.multi_items())
+        if request.method == "GET":
+            await self._still_here(session)
+        who = await self.gateway.session(session.token)
+        if who is SESSION_ENDED:
+            return self._ended_by_gateway(request)
+        queue = await self.gateway.queue(session.token, after)
+        if queue is SESSION_ENDED:
+            return self._ended_by_gateway(request)
+        if isinstance(queue, Refused):
+            raise HTTPException(400)
+        shown = chosen
+        if shown is None and queue.items:
+            shown = queue.items[0].approval_id
+        approval = None
+        if shown is not None:
+            answer = await self.gateway.approval(session.token, shown)
+            if answer is SESSION_ENDED:
+                return self._ended_by_gateway(request)
+            if isinstance(answer, Refused):
+                # The first of the list went away between the two reads: nobody asked for it
+                # by its id, so this is not a 404. The page is right again when it is reloaded.
+                raise HTTPException(503 if chosen is None else 404)
+            approval = answer
+        return self.pages.inbox(
+            request.scope,
+            request.path_params["lang"],
+            who,
+            queue,
+            after,
+            approval,
+            chosen=chosen is not None,
+        )
 
     async def set_theme(self, request: Request) -> Response:
         """Stores the theme and goes back. `next` is followed only if it is a local path of

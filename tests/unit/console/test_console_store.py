@@ -17,11 +17,13 @@ from agentguard.config import ConfigurationError, Settings
 from agentguard.console import store
 from agentguard.console.store import (
     AccountRow,
+    ChangeOutcome,
     ConsoleStore,
     Failure,
     Lifetime,
     Lookup,
     PasswordChange,
+    PasswordCheck,
     SignIn,
     StoreUnavailableError,
     ThrottleKeys,
@@ -152,7 +154,7 @@ CORRELATION = uuid.uuid4()
 LIFETIME = Lifetime(1800, 28800)
 ACCOUNT = AccountRow(uuid.uuid4(), uuid.uuid4(), "stored hash", 3, True)
 SIGN_IN = SignIn(ACCOUNT, "a" * 64, "b" * 64, "c" * 64, ["d" * 64])
-CHANGE = PasswordChange(ACCOUNT.account_id, uuid.uuid4(), 3, "new hash", "c" * 64)
+CHANGE = PasswordChange(ACCOUNT.account_id, "e" * 64, uuid.uuid4(), 3, "new hash", "c" * 64)
 SIGN_IN_STATE = {
     "password_hash": "stored hash",
     "status": "active",
@@ -208,30 +210,84 @@ def test_a_sign_in_that_is_refused_under_the_lock_writes_nothing(
     assert engine.writes() == []
 
 
-CHANGE_STATE = {"tenant_id": uuid.uuid4(), "status": "active", "generation": 3}
+CHANGE_STATE = {
+    "tenant_id": uuid.uuid4(),
+    "status": "active",
+    "generation": 3,
+    "failures": 99,
+    "account_waits": False,
+}
 
 
 def test_a_password_change_locks_the_account_then_the_session() -> None:
     state = SimpleNamespace(**CHANGE_STATE, session_live=True)
     answers = {"SELECT a.tenant_id": state, "UPDATE console.accounts": 4}
     store, engine = _store(answers)
-    assert asyncio.run(store.change_password(CHANGE, LIFETIME, CORRELATION)) is True
+    outcome = asyncio.run(store.change_password(CHANGE, LIFETIME, CORRELATION))
+    assert outcome is ChangeOutcome.CHANGED
     locks = [s for s in engine.statements if s.endswith("FOR UPDATE")]
     assert engine.statements[:2] == locks
     assert "console.accounts" in locks[0] and "console.sessions" in locks[1]
+    assert engine.writes()[0].startswith("UPDATE console.sign_in_throttle")  # zero again
     [session] = [v for v in engine.values if "idle" in v]
     assert (session["generation"], session["kind"]) == (4, "full")  # the new generation
 
 
 @pytest.mark.parametrize(
-    "changes", [{"generation": 4}, {"status": "disabled"}, {"session_live": False}, None]
+    ("changes", "expected"),
+    [
+        ({"generation": 4}, ChangeOutcome.SESSION_ENDED),
+        ({"status": "disabled"}, ChangeOutcome.SESSION_ENDED),
+        ({"session_live": False}, ChangeOutcome.SESSION_ENDED),
+        (None, ChangeOutcome.SESSION_ENDED),
+        ({"account_waits": True}, ChangeOutcome.BLOCKED),
+        ({"failures": 100}, ChangeOutcome.BLOCKED),
+        # The end of the session says nothing about the counter.
+        ({"session_live": False, "failures": 100}, ChangeOutcome.SESSION_ENDED),
+    ],
 )
-def test_a_refused_password_change_writes_nothing(changes: dict[str, object] | None) -> None:
+def test_a_refused_password_change_writes_nothing(
+    changes: dict[str, object] | None, expected: ChangeOutcome
+) -> None:
     good = {**CHANGE_STATE, "session_live": True}
     state = None if changes is None else SimpleNamespace(**{**good, **changes})
     store, engine = _store({"SELECT a.tenant_id": state})
-    assert asyncio.run(store.change_password(CHANGE, LIFETIME, CORRELATION)) is False
+    assert asyncio.run(store.change_password(CHANGE, LIFETIME, CORRELATION)) is expected
     assert engine.writes() == []
+
+
+@pytest.mark.parametrize(
+    ("waits", "failures", "blocked"),
+    [
+        (False, 0, None),
+        (False, 99, None),
+        (True, 12, SignInReason.ACCOUNT_WAIT),
+        (False, 100, SignInReason.HARD_STOPPED),
+    ],
+)
+def test_the_password_check_says_whether_the_account_is_blocked(
+    waits: bool, failures: int, blocked: SignInReason | None
+) -> None:
+    stored = uuid.uuid4().hex
+    row = SimpleNamespace(password_hash=stored, failures=failures, account_waits=waits)
+    store, engine = _store({"SELECT a.password_hash, coalesce": row})
+    found = asyncio.run(store.password_check(ACCOUNT.account_id, "e" * 64))
+    assert found == PasswordCheck(stored, blocked)
+    assert "source" not in engine.statements[0]  # the person has signed in
+    assert stored not in repr(found)
+
+
+@pytest.mark.parametrize("counted", [True, False])
+def test_a_wrong_current_password_moves_the_accounts_counter_only(counted: bool) -> None:
+    store, engine = _store({"VALUES ('account'": 1} if counted else {})
+    given = (ACCOUNT.account_id, "e" * 64, CORRELATION)
+    assert asyncio.run(store.record_wrong_password(*given)) is counted
+    counter, event = engine.statements
+    assert "'account'" in counter and "ON CONFLICT" in counter and "'source'" not in counter
+    assert (engine.values[0]["key"], engine.values[0]["cap"]) == ("e" * 64, 100)
+    assert event.startswith("INSERT INTO console.security_events")
+    assert engine.values[1]["event_type"] == "password.refused"
+    assert engine.values[1]["reason_code"] == ("WRONG_PASSWORD" if counted else "ACCOUNT_WAIT")
 
 
 def test_the_idle_extension_is_judged_after_the_lock() -> None:
@@ -280,10 +336,14 @@ def test_every_other_statement_gets_its_parameters() -> None:
         assert found == Lookup(None, "b" * 64, True, SignInReason.SOURCE_WAIT)
         await store.record_waiting(found, SignInReason.SOURCE_WAIT, CORRELATION)
         await store.replace_hash(ACCOUNT.account_id, "stored hash", "new hash")
-        assert await store.password_hash(ACCOUNT.account_id) is None
+        assert await store.password_check(ACCOUNT.account_id, "a" * 64) is None
+        await store.record_password_blocked(
+            ACCOUNT.account_id, SignInReason.HARD_STOPPED, CORRELATION
+        )
 
     asyncio.run(all_of_them())
-    assert len(engine.statements) == 6
+    assert len(engine.statements) == 7
+    assert engine.values[-1]["reason_code"] == "HARD_STOPPED"
 
 
 def test_a_database_error_in_a_transaction_is_one_fixed_line() -> None:
@@ -299,7 +359,7 @@ def test_a_database_error_in_a_transaction_is_one_fixed_line() -> None:
 
 def test_no_hash_key_or_login_in_a_repr() -> None:
     shown = repr((ACCOUNT, SIGN_IN, CHANGE, ThrottleKeys("a" * 64, "b" * 64, "c" * 64)))
-    for secret in ("stored hash", "new hash", "a" * 64, "b" * 64, "c" * 64, "d" * 64):
+    for secret in ("stored hash", "new hash", *(letter * 64 for letter in "abcde")):
         assert secret not in shown
 
 

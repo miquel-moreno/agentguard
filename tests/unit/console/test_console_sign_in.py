@@ -125,7 +125,8 @@ NEXT = [
     ("https://evil.example/", "/es/"),
     ("/\\evil.example", "/es/"),
     ("/es/?x=1", "/es/"),
-    ("/es/approvals", "/es/"),  # planned
+    ("/es/approvals", "/es/approvals"),
+    ("/es/requests", "/es/"),  # planned
     ("/es/session/extend", "/es/"),  # a POST row
 ]
 

@@ -1,6 +1,6 @@
 {# The page with the console's header. With an account (a page that asked the gateway who is
-   signed in) it has the tenant and the account panel; an error page never has them. The
-   navigation stays out until its pages exist (TASK-043). #}
+   signed in) it has the navigation, the tenant and the account panel; an error page never has
+   them. On a narrow screen the navigation is in the panel. #}
 {% extends "base.html" %}
 {% block body %}
 <header class="hdr{% if not account %} hdr-anonymous{% endif %}">
@@ -8,6 +8,9 @@
     <img class="logo-light" src="{{ static('actarven-wordmark-original.png') }}" width="102" height="26" alt="{{ t.brand }}">
     <img class="logo-dark" src="{{ static('actarven-wordmark-original-on-dark.png') }}" width="102" height="26" alt="{{ t.brand }}">
   </a>
+  {% if account %}
+  <nav class="nav" aria-label="{{ r.main_navigation }}">{% include "_nav.html" %}</nav>
+  {% endif %}
   <div class="util">
     {% if account %}
     <span class="tenant">{{ account.tenant }}</span>
@@ -19,7 +22,7 @@
     {% endif %}
   </div>
 </header>
-<main id="content" class="main" tabindex="-1">
+<main id="content" class="{{ layout }}" tabindex="-1">
   {% block main %}{% endblock %}
 </main>
 {% endblock %}

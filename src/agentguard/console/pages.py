@@ -27,9 +27,16 @@ from starlette.types import Scope
 from agentguard.console.catalogue import CATALOGUE, LANGUAGE_LABELS, Strings, path_language
 from agentguard.console.cookies import DEFAULT_THEME, read_session_cookie, read_theme
 from agentguard.console.credentials import ChangeRefusal
-from agentguard.console.gateway import GatewaySession
+from agentguard.console.formatting import Clock
+from agentguard.console.gateway import (
+    GatewayApproval,
+    GatewayOverview,
+    GatewayQueue,
+    GatewaySession,
+)
 from agentguard.console.headers import PAGE_HEADERS
 from agentguard.console.passwords import MAX_CHARACTERS, MIN_CHARACTERS, Refusal
+from agentguard.console.review import decision_view, inbox_view, overview_view
 from agentguard.console.routes_matrix import LANGUAGES
 from agentguard.console.session import csrf_token
 from agentguard.console.static_files import StaticFiles
@@ -41,6 +48,8 @@ TEMPLATES_ROOT: Final = Path(__file__).resolve().parent / "templates"
 _HOME: Final = ""
 _SIGN_IN: Final = "sign-in"
 _PASSWORD: Final = "password"  # noqa: S105 - a path
+_INBOX: Final = "approvals"
+AFTER: Final = "after"  # the inbox's one query parameter: a cursor of the gateway's
 _NAME_SEPARATORS: Final = re.compile(r"[._-]+")
 
 
@@ -106,12 +115,27 @@ def password_path(language: str) -> str:
     return f"/{language}/{_PASSWORD}"
 
 
+def inbox_path(language: str) -> str:
+    return f"/{language}/{_INBOX}"
+
+
 def _language_links(current: str, page: str) -> list[LanguageLink]:
     """The same page in each language."""
     return [
         LanguageLink(code, *LANGUAGE_LABELS[code], f"/{code}/{page}", code == current)
         for code in LANGUAGES
     ]
+
+
+def _account(strings: Strings, session: GatewaySession) -> Account:
+    name = session.reviewer.name
+    return Account(
+        name=name,
+        initials=_initials(name),
+        role=strings.reviewer_role.format(tenant=session.tenant.name),
+        tenant=session.tenant.name,
+        label=strings.account_and_preferences.format(name=name),
+    )
 
 
 def _theme_choices(strings: Strings, current: str) -> list[ThemeChoice]:
@@ -168,10 +192,12 @@ class Pages:
         language: str,
         page: str,
         *,
+        query: str = "",
         status: int = 200,
         headers: Mapping[str, str] | None = None,
         **context: object,
     ) -> HTMLResponse:
+        """`query` is kept by the language links only: `next` never has one (`safe_next`)."""
         strings = CATALOGUE[language]
         request_headers = Headers(scope=scope)
         theme = read_theme(request_headers)
@@ -181,13 +207,17 @@ class Pages:
                 "t": strings,
                 "lang": language,
                 "theme": None if theme == DEFAULT_THEME else theme,
-                "languages": _language_links(language, page),
+                "r": strings.review,
+                "languages": _language_links(language, f"{page}{query}"),
                 "themes": _theme_choices(strings, theme),
                 "theme_action": f"/{language}/theme",
                 "csrf": None if token is None else csrf_token(token),
                 "next_path": f"/{language}/{page}",
                 "start_path": sign_in_path(language) if token is None else home_path(language),
                 "home_path": home_path(language),
+                "inbox_path": inbox_path(language),
+                "inbox_current": None,
+                "layout": "main",  # the class of <main>: one column, or the list and a panel
                 "sign_in_path": sign_in_path(language),
                 "password_path": password_path(language),
                 "sign_out_action": f"/{language}/sign-out",
@@ -224,6 +254,8 @@ class Pages:
         strings = CATALOGUE[language]
         temporary = kind is SessionKind.PASSWORD_CHANGE
         limits = {"minimum": MIN_CHARACTERS, "maximum": MAX_CHARACTERS}
+        wait = refusal is ChangeRefusal.WAIT
+        at_fault = None if wait else refusal
         return self._render(
             "password.html",
             scope,
@@ -232,32 +264,77 @@ class Pages:
             status=status,
             lead=strings.password_lead_temporary if temporary else strings.password_lead,
             rules=[rule.format(**limits) for rule in strings.password_rules],
-            fields=_password_fields(strings, refusal),
+            fields=_password_fields(strings, at_fault),
+            # The sign-in page's words: they say neither what is counted nor for how long.
+            notice=NoticeText(strings.sign_in_wait, is_error=True) if wait else None,
             can_go_home=not temporary,
         )
 
     def home(
-        self, scope: Scope, language: str, session: GatewaySession, ends_at: datetime
+        self,
+        scope: Scope,
+        language: str,
+        session: GatewaySession,
+        ends_at: datetime,
+        overview: GatewayOverview,
     ) -> HTMLResponse:
         strings = CATALOGUE[language]
-        name = session.reviewer.name
-        account = Account(
-            name=name,
-            initials=_initials(name),
-            role=strings.reviewer_role.format(tenant=session.tenant.name),
-            tenant=session.tenant.name,
-            label=strings.account_and_preferences.format(name=name),
-        )
+        clock = Clock(self._timezone, overview.observed_at)
         return self._render(
             "home.html",
             scope,
             language,
             _HOME,
-            account=account,
-            greeting=strings.greeting.format(name=name),
+            account=_account(strings, session),
+            greeting=strings.greeting.format(name=session.reviewer.name),
             session_ends=strings.session_ends.format(
                 time=ends_at.astimezone(self._timezone).strftime("%H:%M")
             ),
+            overview=overview_view(overview, strings.review, clock),
+        )
+
+    def inbox(
+        self,
+        scope: Scope,
+        language: str,
+        session: GatewaySession,
+        queue: GatewayQueue,
+        after: str | None,
+        approval: GatewayApproval | None,
+        *,
+        chosen: bool,
+    ) -> HTMLResponse:
+        """One screen (DESIGN_REFERENCE §4): a page of the queue and, beside it, one request.
+        `after` is the cursor the queue was asked with: the rows and the language links keep
+        it. `chosen` if the request is the path's own, and not the first of the list. The
+        queue and the request are two reads, each with its own time."""
+        strings = CATALOGUE[language]
+        text = strings.review
+        query = "" if after is None else f"?{AFTER}={after}"
+        following = queue.next_cursor
+        selected = detail = None
+        if approval is not None:
+            selected = approval.approval_id
+            clock = Clock(self._timezone, approval.observed_at)
+            detail = decision_view(approval, session.tenant.slug, text, language, clock)
+        listed = Clock(self._timezone, queue.observed_at)
+        return self._render(
+            "inbox.html" if detail is None else "decision.html",
+            scope,
+            language,
+            f"{_INBOX}/{selected}" if chosen else _INBOX,
+            query=query,
+            account=_account(strings, session),
+            inbox_current="true" if chosen else "page",
+            layout="split",
+            inbox=inbox_view(queue.items, text, language, listed, selected),
+            row_query=query,
+            next_page=(
+                None if following is None else f"{inbox_path(language)}?{AFTER}={following}"
+            ),
+            is_first_page=after is None,
+            this_path=f"{inbox_path(language)}/{selected}{query}",  # only a request's page
+            d=detail,
         )
 
     def error(

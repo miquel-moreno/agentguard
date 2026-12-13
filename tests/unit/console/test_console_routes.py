@@ -16,8 +16,9 @@ from starlette.routing import Route
 
 from agentguard.console import headers as security
 from agentguard.console.app import ConsoleApp
+from agentguard.console.gateway import Refused
 from agentguard.console.routes_matrix import ROUTE_MATRIX, Auth, Csrf, Row, implemented_rows
-from tests.unit.console.fakes import MemoryDatabase
+from tests.unit.console.fakes import FakeGateway, MemoryDatabase, made_up_password
 from tests.unit.console.support import (
     LANGUAGES,
     ORIGIN,
@@ -116,12 +117,14 @@ def test_what_this_task_implements() -> None:
         "POST /{lang}/session/extend",
         "POST /{lang}/theme",
         "GET /{lang}/",
+        "GET /{lang}/approvals",
+        "GET /{lang}/approvals/{id}",
         "GET /static/{digest}/{name}",
         "GET /healthz",
         "GET /readyz",
     ]
     assert all(row.status == "implemented" for row in IMPLEMENTED)
-    assert all(re.fullmatch(r"planned \(TASK-04[3-8]\)", row.status) for row in PLANNED)
+    assert all(re.fullmatch(r"planned \(TASK-04[4-8]\)", row.status) for row in PLANNED)
 
 
 def test_every_post_has_a_csrf_rule_and_no_get_has_one() -> None:
@@ -275,14 +278,21 @@ def test_any_other_path_is_the_fixed_404(app: ConsoleApp, target: str) -> None:
     assert answer.all("location") == []
 
 
-def test_a_malformed_id_is_the_same_404(app: ConsoleApp) -> None:
-    ids = (str(uuid.uuid4()), "1", "x" * 500, "%27%20OR%201=1")
+def test_a_malformed_id_is_the_404_of_an_unknown_one() -> None:
+    database, gateway = MemoryDatabase(), FakeGateway()
+    token, _ = database.open_session(database.add("alice.console", made_up_password()))
+    gateway.approval_answer = Refused.NOT_FOUND
+    app = console(database=database, gateway=gateway)
+    known = str(uuid.uuid4())
+    ids = (known, "1", "x" * 500, "%27%20OR%201=1", known.upper(), f"{{{known}}}", f"{known}%0A")
     bodies = set()
     for value in ids:
-        answer = call(app, "GET", f"/en/approvals/{value}")
+        answer = call(app, "GET", f"/en/approvals/{value}", [("cookie", f"ag_console={token}")])
         assert answer.status == 404
         bodies.add(answer.text.replace(answer.one("x-correlation-id"), ""))
     assert len(bodies) == 1
+    # The first one only.
+    assert [name for name, _ in gateway.calls] == ["session", "queue", "approval"]
 
 
 # --- health -------------------------------------------------------------------------------

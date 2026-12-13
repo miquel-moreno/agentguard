@@ -143,15 +143,14 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   Public name Actarven at the v0.2 publication (brand only). The evidence clarification
   `docs/evidence/2026-12-12_P4-B3_clarification.md`. v0.1.1 = `c4d301a` (TASK-036).
 
-## v0.2 rules (TASK-037 on; `docs/adr/ADR-004-reviewer-console.md`, Accepted with Amendments 1 to 4)
+## v0.2 rules (TASK-037 on; `docs/adr/ADR-004-reviewer-console.md`, Accepted with Amendments 1 to 5)
 **Console skeleton (TASK-039)**, `src/agentguard/console/`: `python -m agentguard.serve console
 --host 0.0.0.0 --port 8002` (compose service `console`, image target `console`, uv group
-`console`; `http://127.0.0.1:8002/` after `sudo docker compose up -d`, owner). No request data
-yet (TASK-043). A route exists only if
+`console`; `http://127.0.0.1:8002/` after `sudo docker compose up -d`, owner). A route exists only if
 `routes_matrix.ROUTE_MATRIX` has its row as `implemented` **and** it is mounted in `app.py` (a
 test compares both, and the ADR's table). The gateway's console routes go on the `router` of
 `agentguard/api/console.py`. The shared outermost layer is `agentguard.asgi`. Visible text only
-in `catalogue.py`; `static/css/tokens.css` is a byte copy of the approved file, changes go in
+in `catalogue.py` and `catalogue_review.py`; `static/css/tokens.css` is a byte copy of the approved file, changes go in
 `console.css`; never edit the fonts or the brand files. Settings `AGENTGUARD_CONSOLE_TOKEN`
 (43 characters, `secrets.token_urlsafe(32)`; optional in the gateway), `_ORIGIN`, `_TIMEZONE`,
 `_GATEWAY_URL`. Tests `tests/unit/console/`, integration `tests/integration/test_console_stack.py`.
@@ -185,6 +184,22 @@ the image). The idle extension locks the row in its own statement first. Setting
 Integration `test_console_sessions.py` (marker sweep: a new `console.*` table must join it) and
 `test_console_races.py`.
 
+**Inbox and decision screen, read-only (TASK-043)**, `docs/ARCHITECTURE.md` ("The inbox and the
+decision screen"), ADR-004 Amendment 5. Gateway: `GET /overview`, `/approvals` (only `pending`),
+`/approvals/{id}` under `/internal/v1/console`; SQL in `persistence/console_reads.py`, each route one
+`REPEATABLE READ, READ ONLY` transaction, every statement that finds a request filtered by tenant
+**and** permitted tools; bodies in `api/console_bodies.py`, signed cursor in `api/console_cursor.py`,
+pure facts in `domain/review_facts.py`. A missing fact is `null` plus a reason code in `missing`,
+never zero. `T4_CUMULATIVE_PARTS` must keep the terms of `T4_CUMULATIVE_BEFORE` (tested); change
+neither alone. Console: **one screen** (`DESIGN_REFERENCE.md` §4, approved; never split it), the list
+(372 px) beside the request, stacked at ≤ 880 px: `inbox.html` has the list and the empty state,
+`decision.html` extends it with the request; both paths keep the cursor in the row links. Pure `states.py` (state matrix), `formatting.py`, `review.py`; a new reason
+code needs a sentence in both languages (the test reads the enums). The total is the gateway's, never
+added up in the console. Approve and reject are disabled buttons until TASK-044; the page carries
+`data-request-id` and the fingerprint for it. Navigation shows a link only when its page exists.
+`/password`: a wrong current password counts for the account only. Integration
+`test_console_reads.py`.
+
 **Browser tests (TASK-040)**, `docs/BROWSER_TESTS.md`: `tests/browser/`, run only by
 `bash scripts/console-browser --docker "sudo docker" [--out DIR] [--keep]` (owner and CI; **agents
 never run it**: it uses Docker; other stacks must be down). Not in `testpaths`: a new test folder
@@ -196,7 +211,10 @@ in this container only (accepted residual); no custom seccomp profile, capabilit
 A cookie value, token or password is never asserted on, printed or written to `browser-out/`
 (compare digests; type with `Visitor._type`, never `fill`, whose errors repeat the value). Since
 TASK-042 the script makes two accounts (`browser-es`, `browser-en`) and passes their passwords on
-stdin; sessions last 60 s there; the suite makes 20 failed sign-ins and must stay below 30.
+stdin; sessions last 60 s there; the suite makes 20 failed sign-ins and must stay below 30. Since
+TASK-043 it also makes refund requests through the gateway's API (`scripts/console-browser-requests`,
+keys on stdin, never SQL); an approval lasts 15 minutes, so tests with `_review_` in their name run
+early (`conftest.py`).
 
 Checkpoint 1 held 2026-12-13 on `51c8fe7` (APTO CON CORRECCIONES). Plan TASK-039 to TASK-052, checkpoint 2 after TASK-044 and 3
 after TASK-051 (`docs/ROADMAP.md`, "Phase 5 — v0.2"; the review result cites the old numbers: add

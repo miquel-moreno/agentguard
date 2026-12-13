@@ -24,14 +24,28 @@ from dataclasses import dataclass
 from typing import Annotated, Final, NoReturn
 
 from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, SecretStr
 from sqlalchemy import Engine
 
+from agentguard.api.console_bodies import (
+    PENDING,
+    detail_body,
+    invalid_cursor,
+    overview_body,
+    parse_id,
+    parse_queue_query,
+    queue_body,
+    refuse_query,
+)
+from agentguard.api.console_cursor import decode_cursor, encode_cursor
 from agentguard.api.problems import ProblemError
 from agentguard.auth.principal import Principal
 from agentguard.auth.service_token import token_matches
+from agentguard.config import Settings
 from agentguard.correlation import get_logger
 from agentguard.domain.sessions import FULL_ONLY, session_refusal
+from agentguard.persistence.console_reads import ConsoleReadStore, EngineConsoleReadStore
 from agentguard.persistence.console_sessions import (
     ConsoleSessionStore,
     EngineConsoleSessionStore,
@@ -141,6 +155,76 @@ def get_session(
         reviewer=SessionReviewer(name=caller.principal.name),
         tools=store.permitted_tools(caller.principal),
     )
+
+
+# --- reads (TASK-043) ---------------------------------------------------------------------
+
+# `caller` comes first in each: FastAPI resolves dependencies in order, so nothing of the
+# request is parsed before the session is admitted. Only reads: each is one read-only
+# transaction (`persistence.console_reads`).
+
+
+def get_console_read_store(request: Request) -> ConsoleReadStore:
+    engine: Engine = request.app.state.engine
+    return EngineConsoleReadStore(engine)
+
+
+def _not_found() -> ProblemError:
+    """One answer for an unknown or malformed id, another tenant's approval and a tool the
+    reviewer may not decide on."""
+    return ProblemError(404, "Not Found", "No such approval.", extensions={"code": "NOT_FOUND"})
+
+
+@router.get("/overview", response_model=None)
+def get_overview(
+    caller: Annotated[ConsoleCaller, Depends(require_console_caller)],
+    request: Request,
+    store: Annotated[ConsoleReadStore, Depends(get_console_read_store)],
+) -> Response:
+    """Counts, never rows."""
+    refuse_query(request.query_params.multi_items())
+    settings: Settings = request.app.state.settings
+    overview = store.overview(caller.principal, settings.reconcile_grace_seconds)
+    return JSONResponse(overview_body(overview))
+
+
+@router.get("/approvals", response_model=None)
+def list_pending_approvals(
+    caller: Annotated[ConsoleCaller, Depends(require_console_caller)],
+    request: Request,
+    store: Annotated[ConsoleReadStore, Depends(get_console_read_store)],
+) -> Response:
+    """The queue: what can still be decided, the first to expire first."""
+    query = parse_queue_query(request.query_params.multi_items())
+    key: bytes = request.app.state.console_token
+    tenant_id = caller.principal.tenant_id
+    after = None
+    if query.cursor is not None:
+        after = decode_cursor(key, tenant_id, PENDING, query.cursor)
+        if after is None:
+            raise invalid_cursor()
+    page = store.queue(caller.principal, query.limit, after)
+    following = page.next_after
+    cursor = None if following is None else encode_cursor(key, tenant_id, PENDING, following)
+    return JSONResponse(queue_body(page, cursor))
+
+
+@router.get("/approvals/{approval_id}", response_model=None)
+def get_approval(
+    approval_id: str,
+    caller: Annotated[ConsoleCaller, Depends(require_console_caller)],
+    request: Request,
+    store: Annotated[ConsoleReadStore, Depends(get_console_read_store)],
+) -> Response:
+    """Everything the decision screen shows, from one snapshot. Also when the approval can no
+    longer be decided."""
+    refuse_query(request.query_params.multi_items())
+    parsed = parse_id(approval_id)
+    detail = None if parsed is None else store.detail(caller.principal, parsed)
+    if detail is None:
+        raise _not_found()
+    settings: Settings = request.app.state.settings
+    return JSONResponse(detail_body(detail, settings.approval_ttl_seconds))
 
 
 def mount_console_routes(app: FastAPI, token: SecretStr | None) -> None:

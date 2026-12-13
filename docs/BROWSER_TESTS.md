@@ -2,8 +2,9 @@
 
 Added by TASK-040 (ADR-004 §15). They open the reviewer console in a real Chromium and check
 what only a browser enforces: the content policy, cookies, framing, the layout and the
-keyboard. Today that means signing in and out, the password and home pages, the theme, the
-languages and the error pages; each later screen adds its tests here.
+keyboard. Today that means signing in and out, the password and home pages, the inbox, the
+decision screen, the theme, the languages and the error pages; each later screen adds its tests
+here.
 
 ## Run them (owner)
 
@@ -26,8 +27,8 @@ redirected. The first run downloads Chromium and takes several minutes.
 | Exit | Meaning |
 |---|---|
 | 0 | Every test passed |
-| 1 | A test failed, the suite did not finish (its own exit code is printed), or a temporary password was found in the results or the logs (then nothing is copied) |
-| 2 | A bad argument or environment: a taken port, a failed build or start, an account that could not be made |
+| 1 | A test failed, the suite did not finish (its own exit code is printed), or a temporary password or an API key was found in the results or the logs (then nothing is copied) |
+| 2 | A bad argument or environment: a taken port, a failed build or start, an account or a request that could not be made |
 | 3 | A host check failed; the suite did not run |
 
 The stack is new every time, under its own Compose project `agentguard-browser`, with
@@ -51,6 +52,29 @@ The script makes two accounts with the account CLI, one for each language's test
 - **The suite makes 20 failed sign-ins.** All come from one address, which has to wait after 30.
   `tests/unit/test_browser_suite.py` counts them.
 
+### The refund requests (TASK-043)
+
+The seed has no requests, so the script makes them in the fresh stack, for each tenant, through
+the gateway's public API and never with SQL. It issues an agent key and a reviewer key with
+the key CLI (`reviewer-bob` and `reviewer-dave`, not the two who sign in), keeps them in memory
+like the passwords, and looks for them afterwards in the same places.
+`scripts/console-browser-requests` sends the calls.
+
+| Request | How it gets there |
+|---|---|
+| Two that wait, on an order with an earlier refund | An agent asks |
+| Refunded | A reviewer approves |
+| Approved, not carried out | A reviewer approves more than the order's total |
+| Rejected | A reviewer rejects |
+| Revoked | The operator CLI (`agentguard.cli.revoke action`) |
+| Result unknown | A reviewer approves while the executor is stopped; then it starts again |
+
+The other rows of the state matrix need a deadline to pass, a crash at one exact moment or a
+change in the database. Their pages are tested without a browser
+(`tests/unit/console/test_console_review_pages.py`).
+
+**An approval lasts 15 minutes.** The tests that need one run right after the first sign-in.
+
 ## What is in `browser-out/`
 
 | File | Content |
@@ -58,6 +82,8 @@ The script makes two accounts with the account CLI, one for each language's test
 | `host-check.json` | Checked **from the host**, not from a container (DR-10): the address of the console's port, the answer of `/healthz`, every port the project publishes, and the commit |
 | `summary.json` | Tests run, passed and failed; the browser and axe-core versions; `second_port_receives_session_cookie` and `second_port_receives_real_session_cookie`; the accessibility findings: `accessibility_blocking` (`serious` and `critical`, which fail the run) and `accessibility_advisory` (the others) |
 | `sign-in-*.png`, `404-*.png`, `failure-*.png`, `password-*.png`, `home-*.png` | 80 screenshots: five pages, two languages, two themes, four widths (1440, 1024, 768, 390). `failure` is a refused sign-in; `home` has the account panel open |
+| `inbox-*.png`, `decision-waiting-*.png` | 32 screenshots of the review screen (the list and one request) in the same 16 views: `inbox`, as the link "Inbox" opens it, with the first request; `decision-waiting`, with the second one chosen, its row marked and three parts on the ruler, this request's hatched |
+| `decision-refunded-*.png`, `-not_carried_out-`, `-rejected-`, `-revoked-`, `-unknown-` | 40 screenshots of the same screen with five requests that are over or unknown, so no row is marked; two languages, two themes, widths 1440 and 390 |
 | `second-port-*.png` | The page of the second listener used by the DR-01 test |
 
 ## The second port (DR-01)
@@ -111,7 +137,7 @@ checked from the host instead.
   run fails on `serious` and `critical` findings and lists the others. Nobody has used a
   screen reader here.
 - One browser engine (the Chromium build that Playwright 1.66.0 pins), not Firefox or Safari.
-- No request data and no decision yet (TASK-043, TASK-044).
+- No decision yet (TASK-044): the two buttons are checked to be disabled, and nothing more.
 
 ## Where the code is
 

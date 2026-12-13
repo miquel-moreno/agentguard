@@ -1,0 +1,57 @@
+{# The review screen (DESIGN_REFERENCE §4, §5): the queue on the left, the first to expire
+   first, and one request on the right. On a narrow screen the list is above it.
+   `decision.html` fills the `detail` block; this file alone is the empty state. A long name is
+   cut by the CSS only: all of it is in the document. An urgent row says so in words. #}
+{% extends "shell.html" %}
+{% from "_money.html" import figure %}
+{% block title %}{{ [r.inbox, t.brand] | join(" · ") }}{% endblock %}
+{% block main %}
+<section class="list inbox" aria-labelledby="pending">
+  <div class="lh">
+    <h2 id="pending">{{ r.pending }}</h2>
+    <span class="muted">{{ r.by_expiry }}</span>
+  </div>
+  {% if inbox.rows %}
+  <ol class="rows">
+    {% for row in inbox.rows %}
+    <li>
+      <a class="row" href="{{ inbox_path }}/{{ row.approval_id }}{{ row_query }}"{% if row.selected %} aria-current="true"{% endif %}>
+        {% if row.customer %}
+        <bdi class="rname" dir="auto">{{ row.customer }}</bdi>
+        {% else %}
+        <span class="rname">{{ r.not_available }}</span>
+        {% endif %}
+        <span class="ramt">{% if row.amount %}{{ figure(row.amount) }}{% else %}{{ r.not_available }}{% endif %}</span>
+        <span class="rsub">{% if row.order %}{{ row.order }}{% else %}{{ r.not_available }}{% endif %}</span>
+        <span class="rexp{% if row.urgent %} urgent{% endif %}">{% if row.urgent %}{{ [r.urgent, row.left] | join(" · ") }}{% else %}{{ row.left }}{% endif %}</span>
+      </a>
+    </li>
+    {% endfor %}
+  </ol>
+  {% elif is_first_page and d %}
+  <p class="lnote">{{ r.nothing_waiting }}</p>
+  {% endif %}
+  {% if next_page or not is_first_page %}
+  <div class="pages">
+    {% if not is_first_page %}
+    <a class="btn btn-ghost" href="{{ inbox_path }}">{{ r.first_page }}</a>
+    {% endif %}
+    {% if next_page %}
+    <a class="btn btn-ghost" href="{{ next_page }}" rel="next">{{ r.next_page }}</a>
+    {% endif %}
+  </div>
+  {% endif %}
+  <p class="lnote">{{ r.inbox_lead }} <time datetime="{{ inbox.read_at.utc }}">{{ inbox.read_at.text }}</time></p>
+</section>
+{# "Nothing is waiting" is said of the first page only: an empty later one proves nothing. #}
+{% block detail %}
+<div class="detail">
+  <div class="ph">
+    <h1>{{ r.inbox }}</h1>
+    {% if is_first_page %}
+    <p>{{ r.nothing_waiting }}</p>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}
+{% endblock %}

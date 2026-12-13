@@ -39,9 +39,12 @@ def test_the_token_mounts_the_console_routes_and_changes_no_other() -> None:
     token = SecretStr(secrets.token_urlsafe(32))
     with_token = create_app(_settings(console_token=token))
     added = _paths(with_token) - _paths(create_app(_settings()))
-    assert added == {"/internal/v1/console/session"}  # TASK-043 adds the next ones
+    assert added == {
+        f"/internal/v1/console{path}"
+        for path in ("/session", "/overview", "/approvals", "/approvals/{approval_id}")
+    }
     client = TestClient(with_token)
-    for path in ("", "/", "/approvals", "/sessions"):
+    for path in ("", "/", "/requests", "/sessions"):
         headers = {"Authorization": f"Bearer {token.get_secret_value()}"}
         assert client.get(f"{console.CONSOLE_PREFIX}{path}", headers=headers).status_code == 404
 

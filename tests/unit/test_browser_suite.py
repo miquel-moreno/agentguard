@@ -18,6 +18,7 @@ import secrets
 import subprocess
 import sys
 import tomllib
+import uuid
 from pathlib import Path
 
 import pytest
@@ -25,17 +26,20 @@ import pytest
 from agentguard.console.cookies import SESSION_COOKIE, theme_cookie
 from agentguard.console.passwords import check_new_password
 from agentguard.console.routes_matrix import LANGUAGES
+from agentguard.console.states import Situation
 from agentguard.domain.accounts import SOURCE_FAILURE_LIMIT
 from agentguard.seed import TENANTS
 from tests.browser.second_port import SecondPort, names_session_cookie
 from tests.browser.summary import Counts, Summary, axe_findings, count, describe
 from tests.browser.support import (
     CONSOLE,
+    FINISHED,
     PEOPLE,
     Person,
     browser_cookie,
     digest,
     new_password,
+    read_requests,
     synthetic_session_cookie,
     views,
 )
@@ -97,20 +101,45 @@ def test_the_suite_runs_everything_in_both_languages() -> None:
         "test_an_unknown_page_is_the_fixed_404",
         "test_a_failed_sign_in",
         "test_a_form_from_a_second_port_is_refused",
+        "test_the_review_inbox",
+        "test_a_review_that_waits",
     ):
         assert cases[name] == every, name
     for name in ("test_screenshot", "test_screenshot_signed_in"):
         assert len(cases[name]) == 32  # 2 pages each
     assert len(cases["test_axe_finds_nothing_serious"]) == 16  # 2 pages, 1440 and 390 only
-    for name in ("test_axe_finds_nothing_serious_signed_in", "test_the_keyboard_order_signed_in"):
+    for name in (
+        "test_axe_finds_nothing_serious_signed_in",
+        "test_the_keyboard_order_signed_in",
+        "test_axe_finds_nothing_serious_in_the_review_pages",
+        "test_the_keyboard_order_of_the_review_pages",
+        "test_a_review_that_is_over",
+    ):
         assert len(cases[name]) == 8, name
 
 
-def test_the_order_of_the_tests_with_a_temporary_password() -> None:
+def test_the_order_of_the_tests() -> None:
     names = [test_id.partition("[")[0].rpartition("::")[2] for test_id in _collected()]
     assert names[:2] == ["test_the_first_sign_in"] * 2
     assert names[-2:] == ["test_no_password_is_in_the_results"] * 2
     assert len(names) > 100
+    # An approval lasts 15 minutes: every test that needs one runs before the others.
+    using = {
+        node.name
+        for path in SUITE.glob("test_*.py")
+        for node in ast.parse(path.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.FunctionDef) and "approvals" in {a.arg for a in node.args.args}
+    }
+    assert len(using) == 6
+    early = names[2 : 2 + sum(name in using for name in names)]
+    assert set(early) == using
+
+
+def test_the_requests_of_the_stack() -> None:
+    ids = [str(uuid.uuid4()) for _ in range(4)]
+    lines = f"es waiting {ids[0]} {ids[1]}\nen unknown {ids[2]} {ids[3]}"
+    assert read_requests(lines) == {"es": {"waiting": ids[0]}, "en": {"unknown": ids[2]}}
+    assert {"waiting", *FINISHED} <= {situation.value for situation in Situation}
 
 
 def test_the_suite_makes_fewer_failures_than_one_address_may() -> None:

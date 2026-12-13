@@ -552,12 +552,45 @@ the session cookie ([`BROWSER_TESTS.md`](BROWSER_TESTS.md), "The second port").
 3. Open `http://127.0.0.1:8002/`, exactly: `localhost` is refused.
 4. Sign in as `alice` with the printed password. The console asks for a password of your own:
    15 characters or more. A long phrase is fine.
-5. The home page greets `reviewer-alice` and says when the session ends. The account panel, at
-   the top right, has the language, the theme, "Stay signed in" and "Sign out".
+5. The home page greets `reviewer-alice`, says when the session ends and counts what waits. The
+   account panel, at the top right, has the language, the theme, "Change password", "Stay
+   signed in" and "Sign out".
 
-A session ends after 30 minutes without use and after 8 hours in any case. There is nothing to
-review yet: the queue comes with TASK-043.
+A session ends after 30 minutes without use and after 8 hours in any case. To have something to
+review, continue with the next section.
 
 After 5 wrong passwords in a row the page asks for a wait, from 1 to 15 minutes; after 30 from
 the same machine too, whoever typed them. A lost password, or an account that 100 wrong
-passwords have disabled, needs `reset`.
+passwords have disabled, needs `reset`. A wrong *current* password on the password page counts
+in the same way.
+
+## See a pending refund in the console (TASK-043)
+
+Owner-run, on the stack of the section above, with Alice signed in. The console only shows
+requests; an agent has to make one. `scripts/smoke` is not a way to do it: it deletes its stack
+when it ends.
+
+1. Ask for 80.00 EUR on acme's order-4 as the agent. The key goes into a variable of this
+   terminal only (as in the [README](../README.md)'s quickstart, which explains the limits of
+   that):
+   ```sh
+   AGENT_KEY="$(sudo docker compose run --rm -T migrate python -m agentguard.cli.keys issue --tenant acme --agent support-bot)"
+   curl -s -X POST http://127.0.0.1:8000/v1/actions \
+     -H "Authorization: Bearer $AGENT_KEY" -H "Idempotency-Key: console-$(date +%s)" \
+     -H 'Content-Type: application/json' \
+     -d '{"tool":"refund.create","version":1,"arguments":{"order_id":"9949323e-be05-587a-97c3-f24f11dabb4c","amount_minor":8000,"currency":"EUR"}}'; echo
+   unset AGENT_KEY
+   ```
+   The answer says `PENDING_APPROVAL`. The order keeps count: a third request of this size
+   would pass 200.00 EUR and be `DENIED`. On the demo profile, the agent's own request of
+   scenario S2 does the same.
+2. Open the inbox: "Ir a la bandeja" / "Go to the inbox" on the home page, or
+   `http://127.0.0.1:8002/es/approvals`. The list on the left has the request with the customer,
+   the amount, the order and the time left; the first one of the list is open beside it.
+3. If it is not the first, choose it in the list. The panel has the request in one sentence, its status, what Actarven checked, the
+   order's cumulative amount at the request and now, the next steps, the audit events and the
+   technical details.
+
+**Approve and Reject are disabled until TASK-044**; the page says so. To decide, use the reviewer
+API of the README's quickstart and reload the page: it shows the stored result. A request that
+nobody decides in 15 minutes leaves the inbox; its page then says that it expired.
