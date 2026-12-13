@@ -255,6 +255,11 @@ is the service token. The console shares no network with the database, the execu
 or the egress proxy; the reachability test by real address, with positive controls, is
 TASK-049's.
 
+**Browser tests (TASK-040).** The Compose service `browser` (profile `browser`, Dockerfile
+target `browser`) is test-only and never part of a running stack. It joins the console's
+network namespace and has no network, port or secret of its own
+([`BROWSER_TESTS.md`](BROWSER_TESTS.md)).
+
 ### Planned
 - **Reviewer console**: its accounts, sessions and database role. It decides nothing: approve
   and reject go through the gateway's existing T2 and dispatch, and the gateway derives the

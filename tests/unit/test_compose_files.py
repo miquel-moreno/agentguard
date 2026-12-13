@@ -25,7 +25,10 @@ the agent's cage.
 - TASK-039 (ADR-004 §3, Amendment 1 DR-01 and DR-10): the reviewer console. Published on
   exactly `127.0.0.1:8002`, hardened like the sandbox, on `console-front` (not internal, it
   alone) and `console-gw` (internal, with the gateway and the test runner) and on nothing
-  else; no database URL and no executor token in its environment.
+  else; no database URL and no executor token in its environment;
+- TASK-040 (ADR-004 §15, DR-10): the browser tests. Profile `browser` only, in the console's
+  network namespace and on no network, hardened like the console, no port, no mount, and an
+  environment without a secret.
 """
 
 import functools
@@ -42,6 +45,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SANDBOX = "agent-sandbox"
 PROXY = "egress-proxy"
 CONSOLE = "console"
+BROWSER = "browser"
 JOURNAL_VOLUME = "agent-journal"
 # The cage (TASK-031) and the console (TASK-039): network -> (internal, members in the
 # merged demo configuration).
@@ -257,6 +261,50 @@ def test_the_test_runner_waits_for_the_console() -> None:
     assert _services(_base())["tests"]["depends_on"][CONSOLE] == {"condition": "service_healthy"}
 
 
+# --- the browser tests (TASK-040) ---------------------------------------------------------
+
+
+def test_the_browser_service_never_starts_with_the_stack() -> None:
+    assert _merged(BROWSER)["profiles"] == ["browser"]
+    for document in (_base(), _demo()):
+        for name, service in _services(document).items():
+            assert BROWSER not in service.get("depends_on", {}), name
+    assert BROWSER not in _services(_demo())
+
+
+def test_the_browser_shares_the_consoles_namespace_and_has_no_network_of_its_own() -> None:
+    browser = _merged(BROWSER)
+    assert browser["network_mode"] == f"service:{CONSOLE}"  # never `host`
+    assert browser["depends_on"] == {CONSOLE: {"condition": "service_healthy"}}
+    for absent in ("networks", "ports", "expose", "extra_hosts", "dns"):
+        assert absent not in browser, absent
+    # The published address of the console is the same with the harness in the file.
+    assert _merged(CONSOLE)["ports"] == ["127.0.0.1:8002:8002"]
+
+
+def test_the_browser_hardening() -> None:
+    browser = _merged(BROWSER)
+    assert browser["build"] == {"context": ".", "target": "browser"}
+    assert browser["user"] == "10001:10001"
+    assert browser["read_only"] is True
+    assert browser["tmpfs"] == ["/tmp"]  # noqa: S108 - the tmpfs mount under test
+    assert browser["cap_drop"] == ["ALL"]
+    # No custom seccomp profile: Docker's default applies (Tech Lead decision, TASK-040).
+    assert browser["security_opt"] == ["no-new-privileges:true"]
+    assert "volumes" not in browser  # scripts/console-browser adds /out on its command line
+    for absent in HARDENING_ABSENT:
+        if absent != "network_mode":
+            assert absent not in browser, absent
+    assert browser["command"] == ["pytest", "-p", "no:cacheprovider", "tests/browser"]
+
+
+def test_the_browser_environment_has_no_secret() -> None:
+    assert _merged(BROWSER)["environment"] == {
+        "HOME": "/tmp",  # noqa: S108 - the only writable folder of the container
+        "AGENTGUARD_BROWSER_OUT": "/out",
+    }
+
+
 # --- the sandbox --------------------------------------------------------------------------
 
 
@@ -350,8 +398,11 @@ def test_no_service_mounts_the_docker_socket_or_runs_privileged() -> None:
     assert "docker.sock" not in _base_text() and "docker.sock" not in _demo_text()
     for document in (_base(), _demo()):
         for name, service in _services(document).items():
-            for key in ("privileged", "cap_add", "network_mode"):
+            for key in ("privileged", "cap_add"):
                 assert key not in service, (name, key)
+            # Only the browser tests have one, and it is another container's, not the host's.
+            expected = f"service:{CONSOLE}" if name == BROWSER else None
+            assert service.get("network_mode") == expected, name
             assert all(not v.startswith(("/", ".")) for v in service.get("volumes", [])), name
 
 

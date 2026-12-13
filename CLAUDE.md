@@ -157,6 +157,16 @@ in `catalogue.py`; `static/css/tokens.css` is a byte copy of the approved file, 
 `_GATEWAY_URL`. Tests `tests/unit/console/`, integration `tests/integration/test_console_stack.py`.
 History has the state filter and cursor only (Amendment 2).
 
+**Browser tests (TASK-040)**, `docs/BROWSER_TESTS.md`: `tests/browser/`, run only by
+`bash scripts/console-browser --docker "sudo docker" [--out DIR] [--keep]` (owner and CI; **agents
+never run it**: it uses Docker; other stacks must be down). Not in `testpaths`: a new test folder
+must be added there. The suite imports Playwright/axe only inside fixtures and tests, so
+`tests/unit/test_browser_suite.py` can collect it without them. Group `browser` is never in `dev` nor
+a service image. Every test runs in es and en; page tests in all 16 views (`every_view`), theme set by
+the form `POST`. The `visit` fixture fails a test on any CSP violation. Chromium has `--no-sandbox`
+in this container only (accepted residual); no custom seccomp profile, capability, port or secret.
+A cookie value or token is never asserted on, printed or written to `browser-out/`.
+
 Checkpoint 1 held 2026-12-13 on `51c8fe7` (APTO CON CORRECCIONES). Plan TASK-039 to TASK-052, checkpoint 2 after TASK-044 and 3
 after TASK-051 (`docs/ROADMAP.md`, "Phase 5 — v0.2"; the review result cites the old numbers: add
 one). Each task meets its rows of "Checkpoint 1 conditions by task" there. A deviation from the
@@ -236,7 +246,7 @@ transaction (`agentguard.persistence.roles`); a refused role → fixed line, exi
 - Evidence folder `docs/evidence/`: owner-run results per gate, no secrets
   (`2026-12-09_C7_isolation_probe.md`; C8 per `docs/RELEASE_CHECKLIST.md`).
 - CI `.github/workflows/ci.yml` (`docs/CI.md`): jobs `verify`, `integration`, `smoke`,
-  `secret-scan`; `permissions: contents: read`; no `secrets.`; actions pinned to full SHAs
+  `browser` (TASK-040, not a required check yet), `secret-scan`; `permissions: contents: read`; no `secrets.`; actions pinned to full SHAs
   with `# vX.Y.Z` (TASK-033); Dependabot weekly. `tests/unit/test_ci_workflow.py` guards it.
   TASK-025: `defaults: run: shell: bash` (`-eo pipefail`), `set -o pipefail` first in every piped
   `run:`, substitutions only as `v="$(cmd)"`; `exit-codes.txt` of runs #1–#11 is not proof (JUnit/logs are).

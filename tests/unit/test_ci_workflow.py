@@ -3,7 +3,8 @@ parsed with `yaml.safe_load`.
 
 - triggers `push` and `pull_request`; `permissions: contents: read` at the top and no job
   widens it; `concurrency` per ref;
-- the jobs `verify`, `integration`, `smoke` and `secret-scan` exist on ubuntu-24.04;
+- the jobs `verify`, `integration`, `smoke`, `browser` and `secret-scan` exist on
+  ubuntu-24.04;
 - `verify` installs uv 0.13.13 (the Dockerfile's pin), takes Python from
   `.python-version`, runs `uv sync --frozen` and `make verify`, writes JUnit and
   `versions.txt` and uploads them;
@@ -12,6 +13,8 @@ parsed with `yaml.safe_load`.
   AGENTGUARD_EVIDENCE_DIR, uploads always and runs `docker compose … down -v` with
   `if: always()`;
 - `smoke` runs `python3 scripts/smoke --docker docker` and uploads its JSON lines;
+- `browser` (TASK-040) runs the owner's `scripts/console-browser`, whose exit status is the
+  step's, and uploads its output folder always;
 - `secret-scan` checks out with `fetch-depth: 0` and runs gitleaks with `.gitleaks.toml`;
 - no `secrets.` reference anywhere; every action in every workflow is pinned to a full
   commit SHA with its `# vX.Y.Z` comment, the four actions to the SHAs looked up by the
@@ -34,7 +37,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 DEPENDABOT = ROOT / ".github" / "dependabot.yml"
-JOBS = ("verify", "integration", "smoke", "secret-scan")
+JOBS = ("verify", "integration", "smoke", "browser", "secret-scan")
 BASH = shutil.which("bash") or "/bin/bash"
 
 
@@ -262,6 +265,33 @@ def test_integration_uploads_and_tears_down_always() -> None:
     ]
     assert teardown and all(s["if"] == "always()" for s in teardown)
     assert _steps("integration")[-1] in teardown  # the very last step
+
+
+# --- browser (TASK-040) ---------------------------------------------------------------------
+
+BROWSER_STEP = "Browser tests (owner procedure)"
+
+
+def test_browser_runs_the_owner_script_and_nothing_hides_its_status() -> None:
+    assert _job("browser")["name"] == "browser (Playwright)"
+    # The whole step is this command: no pipe, no `||`, so its status is the script's.
+    assert _step("browser", BROWSER_STEP)["run"] == (
+        "bash scripts/console-browser --docker docker --out browser-out"
+    )
+    assert (ROOT / "scripts" / "console-browser").is_file()
+    for step in _steps("browser"):
+        assert "continue-on-error" not in step, step["name"]
+    assert "continue-on-error" not in _job("browser")
+
+
+def test_browser_uploads_and_tears_down_always() -> None:
+    [upload] = _uses("browser", "actions/upload-artifact")
+    assert upload["if"] == "always()"
+    assert upload["with"]["path"] == "browser-out/"
+    assert upload["with"]["if-no-files-found"] == "error"
+    last = _steps("browser")[-1]
+    assert last["if"] == "always()"
+    assert "-p agentguard-browser --profile browser down -v" in str(last["run"])
 
 
 # --- smoke and secret scan ----------------------------------------------------------------
@@ -562,7 +592,7 @@ def test_tolerated_failures_are_only_in_the_evidence_collection_and_say_so() -> 
 # Behavioural tests: run a step's own script as GitHub would, with fake tools on PATH (no
 # Docker, no network). Every path is under tmp_path; the argv is fixed.
 
-FAKE_TOOLS = ("docker", "make", "uv", "python", "python3", "git", "jq")
+FAKE_TOOLS = ("docker", "make", "uv", "python", "python3", "git", "jq", "bash")
 SAFE = re.compile(r"[\w./=-]+")
 
 
@@ -659,6 +689,7 @@ FAILURES: list[tuple[str, str, dict[str, tuple[str, ...]], list[str]]] = [
     ),
     ("smoke", "Record versions", {"docker": ("version",)}, []),
     ("smoke", "Smoke", {"python3": ("scripts/smoke",)}, ["smoke exit=1"]),
+    ("browser", BROWSER_STEP, {"bash": ("scripts/console-browser",)}, []),
 ]
 SHELLS = {"github": None, "without-the-default": GITHUB_DEFAULT}
 

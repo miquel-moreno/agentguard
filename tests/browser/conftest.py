@@ -1,0 +1,140 @@
+"""Fixtures of the browser tests. Playwright is imported inside the fixture that starts it."""
+
+import os
+from collections.abc import Iterator
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Final
+
+import pytest
+
+from tests.browser.second_port import SecondPort
+from tests.browser.summary import Summary, count
+from tests.browser.support import (
+    CONSOLE,
+    CSP_LISTENER,
+    HEIGHT,
+    LOCALES,
+    OPPOSITE,
+    OpenView,
+    View,
+    Visit,
+    Visitor,
+)
+
+if TYPE_CHECKING:
+    from playwright.sync_api import Browser
+
+OUT_VARIABLE: Final = "AGENTGUARD_BROWSER_OUT"
+_SUMMARY: Final = pytest.StashKey[Summary]()
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.stash[_SUMMARY] = Summary()
+
+
+def pytest_terminal_summary(terminalreporter: Any, config: pytest.Config) -> None:
+    folder = os.environ.get(OUT_VARIABLE)
+    if folder is None or config.option.collectonly:
+        return
+    ids = {
+        outcome: [report.nodeid for report in terminalreporter.stats.get(outcome, [])]
+        for outcome in ("passed", "failed", "error", "skipped")
+    }
+    counts = count(ids["passed"], ids["failed"], ids["error"], ids["skipped"])
+    summary = config.stash[_SUMMARY]
+    summary.write(Path(folder), counts)
+    terminalreporter.write_line(
+        f"browser: {summary.browser}; "
+        f"second_port_receives_session_cookie: {summary.second_port_receives_session_cookie}"
+    )
+
+
+@pytest.fixture(scope="session")
+def summary(pytestconfig: pytest.Config) -> Summary:
+    return pytestconfig.stash[_SUMMARY]
+
+
+@pytest.fixture(scope="session")
+def out_dir() -> Path:
+    """Where screenshots go: the folder mounted by scripts/console-browser."""
+    return Path(os.environ[OUT_VARIABLE])
+
+
+@pytest.fixture(scope="session")
+def browser(summary: Summary) -> Iterator["Browser"]:
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as playwright:
+        # Explicitly without Chromium's own sandbox (`--no-sandbox`): it needs a user
+        # namespace, which Docker's default seccomp profile refuses to a container without
+        # capabilities. Accepted by the Tech Lead for this test container only
+        # (docs/BROWSER_TESTS.md): it opens nothing but the synthetic console and the
+        # listener of second_port.py.
+        chromium = playwright.chromium.launch(chromium_sandbox=False)
+        summary.browser = f"{chromium.browser_type.name} {chromium.version}"
+        yield chromium
+        chromium.close()
+
+
+@pytest.fixture
+def visit(browser: "Browser") -> Iterator[Visit]:
+    """Opens visitors. Every page has the CSP listener, and the test fails at the end if any
+    violation was reported that the test did not take itself."""
+    opened: list[Visitor] = []
+
+    def open_visitor(
+        language: str,
+        *,
+        width: int = 1440,
+        color_scheme: str = "light",
+        locale: str | None = None,
+    ) -> Visitor:
+        options: dict[str, Any] = {"color_scheme": color_scheme}
+        context = browser.new_context(
+            locale=locale or LOCALES[language],
+            viewport={"width": width, "height": HEIGHT},
+            **options,
+        )
+        context.set_default_timeout(10_000)
+        violations: list[dict[str, str]] = []
+        context.expose_binding(
+            "reportCspViolation", lambda _source, violation: violations.append(violation)
+        )
+        context.add_init_script(CSP_LISTENER)
+        visitor = Visitor(context, context.new_page(), language, violations)
+        opened.append(visitor)
+        return visitor
+
+    yield open_visitor
+    try:
+        left = [violation for visitor in opened for violation in visitor.take_violations()]
+    finally:
+        for visitor in opened:
+            visitor.context.close()
+    assert left == []
+
+
+@pytest.fixture
+def open_view(visit: Visit) -> OpenView:
+    """The sign-in page in a view. The theme is chosen with the page's form, and the system
+    setting is the opposite one, so what is seen is the choice and not the default."""
+
+    def open_one(view: View) -> Visitor:
+        visitor = visit(view.language, width=view.width, color_scheme=OPPOSITE[view.theme])
+        assert visitor.open_sign_in().status == 200
+        visitor.choose_theme(view.theme)
+        return visitor
+
+    return open_one
+
+
+@pytest.fixture(scope="session")
+def _second_port() -> Iterator[SecondPort]:
+    with SecondPort(CONSOLE) as listener:
+        yield listener
+
+
+@pytest.fixture
+def second_port(_second_port: SecondPort) -> SecondPort:
+    _second_port.clear()
+    return _second_port

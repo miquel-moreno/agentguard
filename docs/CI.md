@@ -25,6 +25,7 @@ run on `compose.yaml`'s fake development values, and the workflow references no
 | `verify` | Python from `.python-version` (`actions/setup-python`), uv 0.13.13, `uv sync --frozen`, `make verify` (ruff check, ruff format --check, mypy --strict src, mypy --strict examples/agent (TASK-029), pytest -m "not integration"), then `pytest tests/unit` and `pytest tests/regressions` again with JUnit files | The sandbox-safe gate passes on the full commit in a clean runner, from the lockfile alone |
 | `integration` | The owner's procedure: `docker compose --profile test build`, then `docker compose --profile test run --rm tests` (plus `-T`, the evidence directory and `PYTEST_ADDOPTS`, see below); `docker compose … down -v` always | The whole integration suite (PostgreSQL 17, the service roles, migrations, pause points, the stress test) passes on the commit, in the images built from it |
 | `smoke` | `python3 scripts/smoke --docker docker --evidence artifacts/smoke.jsonl` | Two real processes over TCP: gateway → executor, authentication, refund, replay, approval, denial, the executor's token check, a transport failure and its reconciliation (`scripts/smoke`'s docstring lists every step) |
+| `browser` | `bash scripts/console-browser --docker docker --out browser-out` (TASK-040) | The console's pages, headers, cookies and framing hold in a real Chromium, in both languages; its port is published on `127.0.0.1` only, checked from the host ([`BROWSER_TESTS.md`](BROWSER_TESTS.md)). **Not a required check yet** (below) |
 | `secret-scan` | gitleaks (`ghcr.io/gitleaks/gitleaks:v8.28.0`, by tag) in `git` mode over the full history (`fetch-depth: 0`) with `.gitleaks.toml` | No committed secret in any commit reachable from the checkout, beyond the declared development values |
 
 ### How the integration job differs from the owner's command
@@ -42,9 +43,20 @@ the workflow adds, on the `run` command line only (nothing in `compose.yaml` cha
   one `PASSED`/`FAILED` line per test in the log. The service's own command
   (`pytest -p no:cacheprovider -m integration`) is unchanged.
 
+### The browser job
+
+The job `browser (Playwright)` runs the owner's script unchanged. The step is that one
+command, without a pipe, so its status is the script's. It uses no new third-party action:
+the browser comes from the `browser` image, built from the lockfile.
+
+**Owner step, not done:** it is not in the ruleset's required checks. After a few green runs
+in a row, add `browser (Playwright)` to the ruleset `main` next to the other four, and then
+update [`RELEASE.md`](RELEASE.md) and `tests/unit/test_release_files.py` (`not_required`).
+Until then a red `browser` job does not stop a push to `main`: look at it before pushing.
+
 ## Artifacts
 
-Each job uploads `artifacts/` as `<job>-<commit sha>`, also when it fails
+Each job uploads `artifacts/` (`browser`: `browser-out/`) as `<job>-<commit sha>`, also when it fails
 (`if: always()`). None holds a key, a token or a password: the integration and smoke
 jobs use the fake development values, the smoke script never prints its keys, and
 gitleaks runs with `--redact`.
@@ -66,6 +78,8 @@ gitleaks runs with `--redact`.
 | | `smoke.jsonl` | one JSON line per step: `step`, `result`, `status` or `exit_code`, `state`, `duration_ms`, `reason`; then `summary` |
 | | `smoke-stderr.log` | after a failure only: the last 200 lines of the app and executor logs |
 | | `exit-codes.txt` | `smoke exit=…` |
+| `browser-<sha>` | `host-check.json`, `summary.json` | the checks from the host; the counts, versions, the second-port record and the minor accessibility findings |
+| | `*.png` | the screenshots, synthetic pages only |
 | `secret-scan-<sha>` | `versions.txt` | the gitleaks image, its digest, the number of commits scanned |
 | | `gitleaks.log`, `gitleaks.json` | the scan output and the (redacted) findings report; `[]` when clean |
 | | `exit-codes.txt` | `gitleaks exit=…` (0 clean, 1 leaks found) |

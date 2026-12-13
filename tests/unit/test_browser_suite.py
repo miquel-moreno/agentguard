@@ -1,0 +1,259 @@
+"""U (TASK-040): the browser suite's own parts, without a browser.
+
+- `make verify` does not collect tests/browser, and every other test folder is collected;
+- the suite can be collected where Playwright and axe are not installed, and every test runs
+  in both languages; the page tests run in every width and theme;
+- Chromium is launched in one place, explicitly without its sandbox;
+- the second-port listener notes whether `ag_console` arrived, and never its value;
+- the synthetic cookie has exactly the attributes of the console's own;
+- summary.json: counts, the recorded fact, and which axe findings fail the run.
+"""
+
+import ast
+import collections
+import http.client
+import json
+import re
+import secrets
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+import pytest
+
+from agentguard.console.cookies import SESSION_COOKIE, theme_cookie
+from tests.browser.second_port import SecondPort, names_session_cookie
+from tests.browser.summary import Counts, Summary, axe_findings, count, describe
+from tests.browser.support import CONSOLE, browser_cookie, synthetic_session_cookie, views
+
+ROOT = Path(__file__).resolve().parents[2]
+SUITE = ROOT / "tests" / "browser"
+
+# --- what is collected, and where ---------------------------------------------------------
+
+
+def test_every_test_folder_but_the_browser_one_is_in_testpaths() -> None:
+    document = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    testpaths = document["tool"]["pytest"]["ini_options"]["testpaths"]
+    tests = ROOT / "tests"
+    folders = {
+        f"tests/{path.relative_to(tests).parts[0]}"
+        for path in tests.rglob("test_*.py")
+        if len(path.relative_to(tests).parts) > 1
+    }
+    assert list(tests.glob("test_*.py")) == []  # one directly in tests/ would be missed
+    assert set(testpaths) == folders - {"tests/browser"}
+    assert "tests/browser" in folders
+
+
+def _collected() -> list[str]:
+    """The suite's test ids, collected with Playwright and axe made impossible to import."""
+    program = (
+        "import sys\n"
+        "sys.modules['playwright'] = sys.modules['axe_playwright_python'] = None\n"
+        "import pytest\n"
+        "sys.exit(pytest.main(['-p', 'no:cacheprovider', '--collect-only', '-q', "
+        "'tests/browser']))"
+    )
+    result = subprocess.run(  # noqa: S603 - fixed program, this interpreter
+        [sys.executable, "-c", program],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return [line for line in result.stdout.splitlines() if "::" in line]
+
+
+def test_the_suite_runs_everything_in_both_languages() -> None:
+    cases: dict[str, set[str]] = collections.defaultdict(set)
+    for test_id in _collected():
+        name, _, case = test_id.partition("[")
+        cases[name.rpartition("::")[2]].add(case.removesuffix("]"))
+    for name, found in cases.items():
+        assert {"es", "en"} <= {part for case in found for part in case.split("-")}, name
+    every = {str(view) for view in views()}
+    assert len(every) == 16  # two languages, four widths, two themes
+    for name in (
+        "test_the_sign_in_shell",
+        "test_the_language_links",
+        "test_the_theme_survives_a_reload",
+        "test_an_unknown_page_is_the_fixed_404",
+        "test_the_sign_in_form_is_a_405_until_accounts_exist",
+        "test_a_form_from_a_second_port_is_refused",
+    ):
+        assert cases[name] == every, name
+    assert len(cases["test_screenshot"]) == 32
+    assert len(cases["test_axe_finds_nothing_serious"]) == 16  # 2 pages, 1440 and 390 only
+
+
+def test_chromium_is_launched_once_and_explicitly_without_its_sandbox() -> None:
+    """The accepted residual is visible in the code, not left to Playwright's default."""
+    launches = [
+        node
+        for path in sorted(SUITE.glob("*.py"))
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr.startswith("launch")
+    ]
+    assert len(launches) == 1
+    assert ast.unparse(launches[0]) == "playwright.chromium.launch(chromium_sandbox=False)"
+
+
+def test_no_module_imports_the_browser_at_import_time() -> None:
+    for path in sorted(SUITE.glob("*.py")):
+        for node in ast.parse(path.read_text(encoding="utf-8")).body:
+            if isinstance(node, ast.Import | ast.ImportFrom):
+                assert "playwright" not in ast.unparse(node), path.name
+
+
+# --- the second port ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        ("ag_console=x", True),
+        ("ag_theme=dark; ag_console=x", True),
+        ("ag_console=x;ag_theme=dark", True),
+        ("", False),
+        ("ag_theme=dark", False),
+        ("xag_console=x", False),
+        ("ag_console2=x", False),
+        ("ag_theme=ag_console", False),
+    ],
+)
+def test_only_the_session_cookies_name_counts(header: str, expected: bool) -> None:
+    assert names_session_cookie(header) is expected
+
+
+def _get(listener: SecondPort, path: str, headers: dict[str, str] | None = None) -> tuple[int, str]:
+    connection = http.client.HTTPConnection("127.0.0.1", listener.port, timeout=5)
+    try:
+        connection.request("GET", path, headers=headers or {})
+        answer = connection.getresponse()
+        return answer.status, answer.read().decode("utf-8")
+    finally:
+        connection.close()
+
+
+def test_the_listener_notes_the_cookie_and_never_its_value(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    token = secrets.token_urlsafe(32)
+    with SecondPort(CONSOLE, port=0) as listener:
+        assert _get(listener, "/")[0] == 200
+        assert _get(listener, "/", {"Cookie": f"{SESSION_COOKIE}={token}"})[0] == 200
+        assert _get(listener, "/nothing")[0] == 404
+        assert [request.session_cookie for request in listener.seen("/")] == [False, True]
+        assert listener.seen("/")[0].host == f"127.0.0.1:{listener.port}"
+        kept = token in repr(listener.seen())
+        assert not kept
+        listener.clear()
+        assert listener.seen() == []
+    output = capfd.readouterr()
+    assert output.out + output.err == ""
+
+
+@pytest.mark.parametrize("language", ["es", "en"])
+def test_the_listeners_pages(language: str) -> None:
+    with SecondPort(CONSOLE, port=0) as listener:
+        _, form = _get(listener, f"/form/{language}/dark")
+        _, sandbox = _get(listener, f"/sandbox/{language}/dark")
+        _, frames = _get(listener, f"/frames/{language}")
+    # The form is one the console accepts from itself; only the Origin differs.
+    assert f'action="{CONSOLE}/{language}/theme"' in form
+    assert 'name="theme" value="dark"' in form
+    assert f'name="next" value="/{language}/sign-in"' in form
+    assert 'sandbox="allow-forms allow-scripts"' in sandbox
+    assert "allow-same-origin" not in sandbox
+    assert f'src="{CONSOLE}/{language}/sign-in"' in frames
+
+
+# --- the synthetic cookie -----------------------------------------------------------------
+
+
+def test_the_synthetic_cookie_has_the_consoles_attributes() -> None:
+    cookie = synthetic_session_cookie(secrets.token_urlsafe(32))
+    value = cookie.pop("value")
+    well_formed = re.fullmatch(r"[A-Za-z0-9_-]{43}", value) is not None
+    assert well_formed
+    assert cookie == {  # no `domain`: host-only
+        "name": "ag_console",
+        "url": "http://127.0.0.1:8002/",
+        "httpOnly": True,
+        "secure": False,
+        "sameSite": "Strict",
+    }
+
+
+def test_a_cookie_that_is_not_host_only_is_refused() -> None:
+    assert browser_cookie(theme_cookie("dark"))["name"] == "ag_theme"
+    for wrong in ("Path=/; Domain=example.invalid", "Path=/es"):
+        with pytest.raises(ValueError, match="host-only"):
+            browser_cookie(f"ag_theme=dark; {wrong}")
+
+
+# --- summary.json -------------------------------------------------------------------------
+
+
+def test_a_test_that_passed_but_failed_in_its_teardown_is_failed() -> None:
+    # The CSP listener reports in the teardown: a pass there would hide a violation.
+    assert count(["a", "b"], ["c"], ["b"], ["d"]) == Counts(run=4, passed=1, failed=2, skipped=1)
+    assert count([], [], [], []) == Counts(0, 0, 0, 0)
+
+
+def test_serious_and_critical_findings_fail_and_the_others_are_listed() -> None:
+    violations = [
+        {"id": impact or "none", "impact": impact, "help": "h", "nodes": [{"target": ["#x"]}]}
+        for impact in ("critical", "serious", "moderate", "minor", None)
+    ]
+    blocking, advisory = axe_findings(violations, "sign-in", "es-light-390")
+    assert [finding["rule"] for finding in blocking] == ["critical", "serious"]
+    assert [finding["rule"] for finding in advisory] == ["moderate", "minor", "none"]
+    assert blocking[0] == {
+        "page": "sign-in",
+        "view": "es-light-390",
+        "rule": "critical",
+        "impact": "critical",
+        "help": "h",
+        "targets": ["['#x']"],
+    }
+    assert describe(blocking).splitlines()[1:] == [
+        "critical (critical) on sign-in [es-light-390]: h: [\"['#x']\"]",
+        "serious (serious) on sign-in [es-light-390]: h: [\"['#x']\"]",
+    ]
+
+
+def test_the_findings_reach_the_summary_before_the_assertion() -> None:
+    """The first real run failed on findings that were in no file."""
+    source = (SUITE / "test_accessibility.py").read_text(encoding="utf-8")
+    recorded = source.index("summary.accessibility_blocking.extend(blocking)")
+    assert recorded < source.index("assert not blocking, describe(blocking)")
+    summary = Summary(accessibility_blocking=[{"rule": "r"}])
+    assert summary.document(Counts(1, 0, 1, 0))["accessibility_blocking"] == [{"rule": "r"}]
+
+
+@pytest.mark.parametrize(
+    ("recorded", "expected"), [([], None), ([False, False], False), ([False, True], True)]
+)
+def test_the_second_port_fact(tmp_path: Path, recorded: list[bool], expected: bool | None) -> None:
+    summary = Summary(browser="chromium 1.2.3", screenshots=["b.png", "a.png"])
+    for received in recorded:
+        summary.record_second_port(received)
+    summary.write(tmp_path, Counts(3, 2, 1, 0))
+    document = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+    assert document == {
+        "tests": {"run": 3, "passed": 2, "failed": 1, "skipped": 0},
+        "browser": "chromium 1.2.3",
+        "chromium_sandbox": False,
+        "second_port_receives_session_cookie": expected,
+        "axe_core": None,
+        "accessibility_blocking": [],
+        "accessibility_advisory": [],
+        "screenshots": ["a.png", "b.png"],
+    }

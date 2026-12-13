@@ -45,6 +45,14 @@ agent = [
 console = [
     "jinja2==3.1.6",
 ]
+# The browser tests (tests/browser, ADR-004 §15, TASK-040). Exact pins: Playwright's version
+# also fixes the Chromium build. Only the `browser` image installs it (`--no-dev --group
+# browser`). Not in `dev`: `make verify` needs no browser (tests/unit/test_browser_packaging.py).
+browser = [
+    "axe-playwright-python==0.1.10",
+    "playwright==1.66.0",
+    "pytest==9.2.0",
+]
 
 [build-system]
 requires = ["uv_build>=0.13.13,<0.14"]
@@ -70,7 +78,10 @@ strict = true
 plugins = ["pydantic.mypy"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+# Every test folder but tests/browser (TASK-040), which needs the `browser` image and a running
+# console: `pytest tests/browser`, started by scripts/console-browser. A new folder must be
+# added here (tests/unit/test_browser_suite.py).
+testpaths = ["tests/integration", "tests/regressions", "tests/regressions_db", "tests/unit"]
 # The demo agent example (TASK-029) is not part of the installed package: its package
 # `agentguard_agent` lives in examples/agent (outside the TCB, ADR-003 D1).
 pythonpath = ["examples/agent"]

@@ -17,7 +17,7 @@ input and not a decision), the post-release review
 Owner's decisions of 2026-12-12/13, ADR-001, ADR-002 and ADR-003.
 
 Everything below is **planned**, except what `docs/STATUS.md` records as done (the console
-skeleton, TASK-039). Names of tables, routes, roles and modules are the
+skeleton, TASK-039; the browser tests of that skeleton, TASK-040). Names of tables, routes, roles and modules are the
 contract the implementing tasks follow; a deviation is an amendment to this ADR.
 
 ## 1. Context
@@ -919,6 +919,14 @@ namespace (`network_mode: "service:console"`, not host networking), so the brows
 configured loopback origin. `scripts/console-browser --docker "sudo docker"` starts a fresh
 synthetic stack, runs the tests and removes it. CI runs the same script as a new job;
 making it a required check is an owner step.
+
+**Implemented in TASK-040 for the shell** (the sign-in page, the theme, the languages, the
+error pages): `scripts/console-browser`, `tests/browser/`, the results in
+`browser-out/summary.json` and `browser-out/host-check.json`
+([`BROWSER_TESTS.md`](../BROWSER_TESTS.md)). The second-port test uses a synthetic cookie until
+TASK-042. Chromium runs there with `--no-sandbox`, in that test container only: a residual the
+Tech Lead accepted on 2026-12-13, with its reasons in `BROWSER_TESTS.md`. The rest of the list
+below comes with the screens it needs.
 
 Covered in a real browser, in both languages, at desktop and phone width: sign-in,
 forced password change, fixation, sign-out and the back button, idle and absolute expiry;

@@ -226,6 +226,38 @@ def test_the_sign_in_page(app: ConsoleApp, language: str) -> None:
     assert {image["class"] for image in page.all("img")} == {"logo-light", "logo-dark"}
 
 
+def _words(text: str) -> list[str]:
+    """The words axe compares: without what is in brackets, which it ignores."""
+    return re.findall(r"\w+", re.sub(r"\([^()]*\)", "", text).lower())
+
+
+def _names_its_text(text: str, name: str) -> bool:
+    seen, spoken = _words(text), _words(name)
+    return any(spoken[i : i + len(seen)] == seen for i in range(len(spoken) - len(seen) + 1))
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+@pytest.mark.parametrize("path", ["sign-in", "no-such-page"])
+def test_an_accessible_name_contains_the_visible_text(
+    app: ConsoleApp, language: str, path: str
+) -> None:
+    """WCAG 2.5.3, axe's `label-content-name-mismatch`: whole words, not "es" in "Español"."""
+    html = call(app, "GET", f"/{language}/{path}").text
+    checked = []
+    for match in re.finditer(r"<(a|button)\b([^>]*)>(.*?)</\1>", html, re.DOTALL):
+        label = re.search(r'aria-label="([^"]*)"', match[2])
+        text = re.sub(r"<[^>]*>", "", match[3]).strip()
+        if label and text:
+            assert _names_its_text(text, label[1]), (text, label[1])
+            checked.append((text, label[1]))
+    assert checked == [("ES", "ES · Español"), ("EN", "EN · English")]
+
+
+def test_positive_control_a_name_without_the_visible_text() -> None:
+    assert not _names_its_text("ES", "Español")  # the first version of the language links
+    assert not _names_its_text("ES", "Español (ES)")
+
+
 # --- the static files ---------------------------------------------------------------------
 
 

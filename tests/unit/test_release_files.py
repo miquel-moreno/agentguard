@@ -140,9 +140,9 @@ def _project_sync_stages(text: str) -> list[str]:
 
 def test_every_stage_that_builds_the_project_copies_the_license_files_first() -> None:
     dockerfile = _text("Dockerfile")
-    # Not vacuous: the four stages that build the project, three of them --no-editable.
-    assert _project_sync_stages(dockerfile) == ["runtime", "agent", "console", "test"]
-    assert len(re.findall(r"^RUN uv sync .*--no-editable$", dockerfile, re.MULTILINE)) == 3
+    # Not vacuous: the five stages that build the project, four of them --no-editable.
+    assert _project_sync_stages(dockerfile) == ["runtime", "agent", "console", "browser", "test"]
+    assert len(re.findall(r"^RUN uv sync .*--no-editable$", dockerfile, re.MULTILINE)) == 4
     assert _project_syncs_missing_license_files(dockerfile) == []
 
 
@@ -244,10 +244,17 @@ def test_release_names_the_four_ci_jobs_as_required_checks() -> None:
     release = _text("docs/RELEASE.md")
     jobs = _ci()["jobs"]
     assert isinstance(jobs, dict)
-    names = [job["name"] for job in jobs.values()]
+    # TASK-040: the `browser` job exists but is not required until the owner makes it so
+    # (docs/CI.md, "The browser job"); then it joins the others here and in RELEASE.md.
+    not_required = {"browser"}
+    assert not_required <= set(jobs)
+    names = [job["name"] for key, job in jobs.items() if key not in not_required]
     assert len(names) == 4
     for name in names:
         assert f"`{name}`" in release, name
+    for key in not_required:
+        assert f"`{jobs[key]['name']}`" not in release, key
+        assert f"`{jobs[key]['name']}`" in _text("docs/CI.md"), key
     for setting in (
         "Require status checks to pass",
         "Require linear history",

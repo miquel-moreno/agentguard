@@ -251,6 +251,33 @@ jobs:
         if: always()
         run: docker compose -f compose.yaml down -v --remove-orphans
 
+  # TASK-040. Not a required check yet: an owner step (docs/CI.md, "The browser job").
+  browser:
+    name: browser (Playwright)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Browser tests (owner procedure)
+        # One command, no pipe: the step's status is the script's own.
+        run: bash scripts/console-browser --docker docker --out browser-out
+
+      - name: Upload the screenshots and the summary
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: browser-${{ github.sha }}
+          path: browser-out/
+          if-no-files-found: error
+
+      - name: Tear down (safety net; the script already runs down -v)
+        if: always()
+        run: docker compose -f compose.yaml -p agentguard-browser --profile browser down -v --remove-orphans
+
   secret-scan:
     name: secret scan (gitleaks, full history)
     runs-on: ubuntu-24.04

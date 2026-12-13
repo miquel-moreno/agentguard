@@ -1,0 +1,282 @@
+#!/usr/bin/env bash
+# The browser tests of the reviewer console (TASK-040; ADR-004 §15; docs/BROWSER_TESTS.md):
+# a fresh synthetic stack, two checks from the host, the suite in Chromium, the screenshots.
+#
+#   bash scripts/console-browser --docker "sudo docker" [--out DIR] [--keep]
+#
+# (Scripts are committed without the executable bit, like scripts/gen-demo-secrets.)
+#
+# OWNER-RUN AND CI ONLY, on the host (agents never run it: it runs Docker). It:
+#   1. refuses to start if something answers on 127.0.0.1:8000 or :8002, the two ports the
+#      stack publishes: stop the running stack first (`sudo docker compose down`);
+#   2. builds and starts db, migrate (with the seed), executor, app and console under its
+#      own Compose project, agentguard-browser, never the `agentguard` one or its volumes;
+#   3. checks from the host, not from a container (checkpoint 1, DR-10): `compose port
+#      console 8002` is exactly 127.0.0.1:8002, GET http://127.0.0.1:8002/healthz succeeds,
+#      and every port the project publishes is bound to 127.0.0.1. Result: host-check.json;
+#   4. runs the suite (tests/browser) in the `browser` service, with one mount, /out;
+#   5. copies the screenshots and summary.json to --out (default ./browser-out, git-ignored);
+#   6. removes the project (`down -v`), also on error or Ctrl-C, unless --keep.
+# Exit 0 only if every test passed and summary.json exists; 1 a test failed or the suite did
+# not finish (its own exit code is printed); 2 a bad argument or environment (a taken port, a
+# build or start failure); 3 a host check failed.
+#
+# --out may be a new or empty folder, or one that an earlier run of this script created (its
+# old results are replaced); any other folder is refused, so nothing of yours is deleted.
+#
+# Compose runs with the repository's development defaults only: an empty --env-file, the
+# interpolated variables unset, `-f compose.yaml` only (never `.env`, `.env.demo` or the
+# demo overlay). Nothing here prints an environment or a secret.
+
+set -euo pipefail
+
+PROJECT="agentguard-browser"
+HEALTH_URL="http://127.0.0.1:8002/healthz"
+MARKER=".console-browser"
+# The variables compose.yaml interpolates; unset so that its dev defaults apply.
+COMPOSE_VARIABLES=(
+  POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB
+  AGENTGUARD_GATEWAY_DB_PASSWORD AGENTGUARD_EXECUTOR_DB_PASSWORD AGENTGUARD_EXECUTOR_TOKEN
+  AGENTGUARD_CONSOLE_TOKEN
+)
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+DOCKER=""
+DOCKER_CMD=()
+OUT="browser-out"
+KEEP=0
+STARTED=0
+
+usage() {
+  echo "usage: bash scripts/console-browser --docker \"sudo docker\" [--out DIR] [--keep]" >&2
+}
+
+parse_args() {
+  # Sets DOCKER, DOCKER_CMD, OUT and KEEP; returns 2 on a bad argument.
+  DOCKER=""
+  DOCKER_CMD=()
+  OUT="browser-out"
+  KEEP=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --docker | --out)
+        if [[ $# -lt 2 ]]; then
+          echo "console-browser: $1 needs a value" >&2
+          usage
+          return 2
+        fi
+        case "$1" in
+          --docker) DOCKER="$2" ;;
+          --out) OUT="$2" ;;
+        esac
+        shift 2
+        ;;
+      --keep)
+        KEEP=1
+        shift
+        ;;
+      *)
+        echo "console-browser: unknown argument" >&2
+        usage
+        return 2
+        ;;
+    esac
+  done
+  # A command of plain words (`docker`, `sudo docker`, a path): no shell syntax.
+  if [[ -z "$DOCKER" || ! "$DOCKER" =~ ^[A-Za-z0-9_./][A-Za-z0-9_./\ -]*$ ]]; then
+    echo "console-browser: --docker is required, e.g. --docker \"sudo docker\"" >&2
+    return 2
+  fi
+  read -r -a DOCKER_CMD <<<"$DOCKER"
+  if [[ -z "$OUT" || "$OUT" == -* ]]; then
+    echo "console-browser: --out must be a folder" >&2
+    return 2
+  fi
+  return 0
+}
+
+port_in_use() {
+  # 0 if something on this host answers on 127.0.0.1:$1 (a published port or any process).
+  python3 -c '
+import socket, sys
+with socket.socket() as probe:
+    probe.settimeout(2)
+    sys.exit(0 if probe.connect_ex(("127.0.0.1", int(sys.argv[1]))) == 0 else 1)
+' "$1"
+}
+
+prepare_out() {
+  # Makes OUT an absolute, empty folder of this script; returns 2 if it is someone else's.
+  if [[ -e "$OUT" && ! -d "$OUT" ]]; then
+    echo "console-browser: --out is not a folder" >&2
+    return 2
+  fi
+  if [[ -d "$OUT" && ! -e "${OUT}/${MARKER}" && -n "$(ls -A -- "$OUT")" ]]; then
+    echo "console-browser: --out is not empty and was not created by this script" >&2
+    return 2
+  fi
+  mkdir -p -- "$OUT" || return 2
+  OUT="$(cd -- "$OUT" && pwd)" || return 2
+  rm -f -- "$OUT"/*.png "${OUT}/summary.json" "${OUT}/host-check.json" || return 2
+  : >"${OUT}/${MARKER}" || return 2
+}
+
+compose() {
+  local -a unset_args=()
+  local name
+  for name in "${COMPOSE_VARIABLES[@]}"; do
+    unset_args+=(-u "$name")
+  done
+  (cd "$ROOT" && env "${unset_args[@]}" "${DOCKER_CMD[@]}" compose \
+    --env-file "$EMPTY_ENV" -f compose.yaml -p "$PROJECT" --profile browser "$@")
+}
+
+start_stack() {
+  # What a killed run may have left in this project goes first: the stack is always fresh.
+  compose down -v --remove-orphans || return 2
+  compose build migrate executor app console browser || return 2
+  if ! compose up -d --wait --wait-timeout 180 console; then
+    # The application services only, never `db` (docs/LOGGING.md).
+    compose logs --no-color --tail 50 migrate executor app console >&2 || true
+    return 2
+  fi
+}
+
+host_check() {
+  # Writes host-check.json; 0 only if the three facts hold. Runs on the host.
+  local address containers commit
+  if ! address="$(compose port console 8002)"; then
+    address=""
+  fi
+  if ! containers="$(compose ps --format json)"; then
+    containers=""
+  fi
+  if ! commit="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)"; then
+    commit="unknown"
+  fi
+  python3 -c '
+import json, sys, urllib.request
+
+address, containers, commit, url, path = sys.argv[1:]
+
+try:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(url, timeout=5) as answer:
+        health = answer.status
+except (OSError, ValueError) as exc:
+    health = type(exc).__name__
+
+try:  # an array, or one object per line (it depends on the Compose version)
+    rows = json.loads(containers)
+    rows = rows if isinstance(rows, list) else [rows]
+except ValueError:
+    try:
+        rows = [json.loads(line) for line in containers.splitlines() if line.strip()]
+    except ValueError:
+        rows = []
+published = sorted(
+    {
+        (row["Service"], port["URL"], port["PublishedPort"])
+        for row in rows
+        for port in row.get("Publishers") or []
+        if port.get("PublishedPort")
+    }
+)
+checks = {
+    "console_port_is_loopback": address == "127.0.0.1:8002",
+    "healthz_from_the_host": health == 200,
+    "every_published_port_is_loopback": ("console", "127.0.0.1", 8002) in published
+    and all(host == "127.0.0.1" for _, host, _ in published),
+}
+document = {
+    "commit": commit,
+    "console_port": address,
+    "healthz": health,
+    "published": [f"{service} {host}:{port}" for service, host, port in published],
+    "checks": checks,
+    "result": "PASS" if all(checks.values()) else "FAIL",
+}
+text = json.dumps(document, indent=2)
+with open(path, "w", encoding="utf-8") as file:
+    file.write(text + "\n")
+print(text)
+sys.exit(0 if all(checks.values()) else 3)
+' "$address" "$containers" "$commit" "$HEALTH_URL" "${OUT}/host-check.json"
+}
+
+collect_results() {
+  # Regular files of the two expected kinds only, never a link made inside the container.
+  local file
+  for file in "$RESULTS"/*.png "${RESULTS}/summary.json"; do
+    if [[ -f "$file" && ! -L "$file" ]]; then
+      cp -- "$file" "$OUT/"
+    fi
+  done
+}
+
+main() {
+  local status=0
+  parse_args "$@" || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    exit "$status"
+  fi
+  if ! command -v python3 >/dev/null; then
+    echo "console-browser: python3 is needed on the host" >&2
+    exit 2
+  fi
+  if port_in_use 8000 || port_in_use 8002; then
+    echo "console-browser: port 8000 or 8002 is already published on this host: stop the running stack first" >&2
+    exit 2
+  fi
+  prepare_out || exit 2
+
+  WORKDIR="$(mktemp -d)"
+  trap cleanup EXIT
+  trap 'exit 130' INT TERM
+  EMPTY_ENV="${WORKDIR}/empty.env"
+  : >"$EMPTY_ENV"
+  # The container writes here as uid 10001; the folder above it is private to this user.
+  RESULTS="${WORKDIR}/results"
+  mkdir "$RESULTS"
+  chmod 0777 "$RESULTS"
+
+  STARTED=1
+  if ! start_stack; then
+    echo "console-browser: the stack did not start" >&2
+    exit 2
+  fi
+  if ! host_check; then
+    echo "console-browser: FAIL (host check)" >&2
+    exit 3
+  fi
+
+  compose run --rm -T -v "${RESULTS}:/out" browser || status=$?
+  collect_results
+  if [[ "$status" -eq 0 && -s "${OUT}/summary.json" ]]; then
+    echo "console-browser: PASS (results in ${OUT})"
+    exit 0
+  fi
+  # Only 1 may mean "a test failed": pytest's and Docker's other codes would read as 2 or 3.
+  echo "console-browser: FAIL (the suite exited ${status}; results in ${OUT})" >&2
+  exit 1
+}
+
+cleanup() {
+  if [[ "$STARTED" -eq 1 ]]; then
+    if [[ "$KEEP" -eq 1 ]]; then
+      echo "console-browser: the stack is still running. Remove it with:"
+      echo "  ${DOCKER} compose -f compose.yaml -p ${PROJECT} --profile browser down -v"
+    elif ! compose down -v --remove-orphans; then
+      echo "console-browser: could not remove the project ${PROJECT}" >&2
+    fi
+  fi
+  if [[ -n "${WORKDIR:-}" ]]; then
+    rm -rf -- "$WORKDIR"
+  fi
+}
+
+# Sourcing the file (the unit tests) defines the functions only: `return` succeeds only
+# in a sourced file.
+if ! (return 0 2>/dev/null); then
+  main "$@"
+fi

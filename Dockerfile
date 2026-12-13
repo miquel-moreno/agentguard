@@ -68,6 +68,25 @@ USER app
 EXPOSE 8002
 CMD ["python", "-m", "agentguard.serve", "console", "--host", "0.0.0.0", "--port", "8002"]
 
+# ---- browser: the browser tests (ADR-004 §15, TASK-040), non-root, test-only ----
+# The project (for its catalogue and cookie contract) plus the uv group `browser`, never `dev`.
+# The pinned Playwright version fixes the Chromium build. No secret, and no service: it runs
+# only inside the console's network namespace (compose.yaml, profile `browser`).
+FROM base AS browser
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+RUN uv sync --frozen --no-dev --group browser --no-install-project
+# Playwright's bundled Node.js needs libatomic.so.1, which the slim image lacks. It must be
+# there first: `--with-deps` is itself run by that Node.js.
+RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 && rm -rf /var/lib/apt/lists/*
+RUN playwright install --with-deps chromium && rm -rf /var/lib/apt/lists/*
+COPY src ./src
+COPY tests/__init__.py ./tests/__init__.py
+COPY tests/browser ./tests/browser
+COPY LICENSE NOTICE ./
+RUN uv sync --frozen --no-dev --group browser --no-editable
+USER app
+CMD ["pytest", "-p", "no:cacheprovider", "tests/browser"]
+
 # ---- test: dev group included, runs integration tests against the db service ----
 FROM base AS test
 RUN uv sync --frozen --no-install-project

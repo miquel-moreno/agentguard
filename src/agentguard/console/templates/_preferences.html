@@ -1,9 +1,10 @@
 {# Language: links to the same page. Theme: a form (ADR-004 Amendment 1, DR-06). Both work
-   without JavaScript. #}
+   without JavaScript. A link's accessible name starts with its visible text ("ES"), so that
+   voice control finds it (WCAG 2.5.3). #}
 <div class="preferences">
   <nav class="seg" aria-label="{{ t.language }}">
     {% for link in languages %}
-    <a href="{{ link.href }}" lang="{{ link.code }}" hreflang="{{ link.code }}" aria-label="{{ link.name }}"{% if link.current %} aria-current="true"{% endif %}>{{ link.label }}</a>
+    <a href="{{ link.href }}" lang="{{ link.code }}" hreflang="{{ link.code }}" aria-label="{{ [link.label, link.name] | join(" · ") }}"{% if link.current %} aria-current="true"{% endif %}>{{ link.label }}</a>
     {% endfor %}
   </nav>
   <form class="seg" method="post" action="{{ theme_action }}" aria-label="{{ t.theme }}">

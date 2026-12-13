@@ -156,6 +156,32 @@ services:
     # console-gw: the only way to the console that stays inside the Compose project.
     networks: [backend, console-gw]
 
+  # The browser tests (ADR-004 §15, TASK-040; docs/BROWSER_TESTS.md): test-only, started by
+  # scripts/console-browser, never by `up`. It shares the console's network namespace (not
+  # the host's), so that Chromium uses the configured origin http://127.0.0.1:8002; it has no
+  # network of its own, no port and no secret. Chromium runs with --no-sandbox, here only: a
+  # documented residual. The script adds the one writable mount, /out, on its command line.
+  browser:
+    build:
+      context: .
+      target: browser
+    profiles: ["browser"]
+    init: true
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      HOME: /tmp
+      AGENTGUARD_BROWSER_OUT: /out
+    depends_on:
+      console:
+        condition: service_healthy
+    command: ["pytest", "-p", "no:cacheprovider", "tests/browser"]
+    network_mode: "service:console"
+
 networks:
   # internal: no route to the outside world; db, migrate, executor and tests live only here.
   backend:

@@ -11,13 +11,14 @@
 @font-face{font-family:"IBM Plex Mono";font-style:normal;font-weight:400;font-display:swap;src:url("../7ced53420784c93c/ibm-plex-mono-latin-400-normal.woff2") format("woff2")}
 @font-face{font-family:"IBM Plex Mono";font-style:normal;font-weight:500;font-display:swap;src:url("../6e618344335cc436/ibm-plex-mono-latin-500-normal.woff2") format("woff2")}
 
-/* the logo of the active theme: two files, never a filter */
-.logo-dark{display:none}
-[data-theme="dark"] .logo-light{display:none}
-[data-theme="dark"] .logo-dark{display:block}
+/* the logo of the active theme: two files, never a filter. `.app img` makes every rule here
+   stronger than a container's own, such as `.brand img{display:block}` in tokens.css */
+.app img.logo-dark{display:none}
+[data-theme="dark"] .app img.logo-light{display:none}
+[data-theme="dark"] .app img.logo-dark{display:block}
 @media (prefers-color-scheme:dark){
-  :root:not([data-theme="light"]) .logo-light{display:none}
-  :root:not([data-theme="light"]) .logo-dark{display:block}
+  :root:not([data-theme="light"]) .app img.logo-light{display:none}
+  :root:not([data-theme="light"]) .app img.logo-dark{display:block}
 }
 .lockup img{width:173px;height:44px}
 

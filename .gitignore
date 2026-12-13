@@ -25,3 +25,6 @@ __pycache__/
 .env.local
 # Demo profile secrets (scripts/gen-demo-secrets; TASK-020)
 .env.demo
+
+# Screenshots and results of scripts/console-browser (TASK-040)
+/browser-out/
