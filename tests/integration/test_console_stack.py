@@ -11,6 +11,10 @@ from collections.abc import Iterator
 
 import httpx
 import pytest
+from sqlalchemy import text
+
+from agentguard.config import Settings
+from agentguard.db import build_admin_engine
 
 pytestmark = pytest.mark.integration
 
@@ -37,9 +41,19 @@ def test_healthz(browser: httpx.Client) -> None:
     assert (answer.status_code, answer.json()) == (200, {"status": "ok"})
 
 
-def test_readyz_is_true_with_the_gateway_up(browser: httpx.Client) -> None:
+def test_readyz_is_true_with_the_gateway_and_the_database_up(browser: httpx.Client) -> None:
     answer = browser.get("/readyz")
     assert (answer.status_code, answer.json()) == (200, {"status": "ready"})
+    # The check really used the console's own login (its pool keeps the connection open).
+    engine = build_admin_engine(Settings())
+    try:
+        with engine.connect() as connection:
+            logins = connection.execute(
+                text("SELECT count(*) FROM pg_stat_activity WHERE usename = 'console_app'")
+            ).scalar_one()
+    finally:
+        engine.dispose()
+    assert logins >= 1
 
 
 @pytest.mark.parametrize(

@@ -3,7 +3,8 @@ role with `SET LOCAL ROLE` as the first statement of its transaction, and fails 
 when the database refuses the role.
 
 audit -> agentguard_auditor, keys -> agentguard_key_admin, revoke ->
-agentguard_policy_admin, reconcile -> agentguard_gateway.
+agentguard_policy_admin, reconcile -> agentguard_gateway, accounts ->
+agentguard_console_admin, accounts purge -> agentguard_console_purge (TASK-041).
 
 Each CLI runs end to end (`main`) against a recording engine that answers every
 statement with an empty result, so the real code path issues its real statements. A
@@ -21,6 +22,7 @@ import psycopg
 import pytest
 from sqlalchemy.exc import OperationalError, ProgrammingError
 
+from agentguard.cli import accounts as accounts_cli
 from agentguard.cli import audit as audit_cli
 from agentguard.cli import keys as keys_cli
 from agentguard.cli import reconcile as reconcile_cli
@@ -140,7 +142,31 @@ def _reconcile(engine: Any) -> int:
     return reconcile_cli.main(["run"], engine=engine)
 
 
+_ACCOUNT = ["--tenant", "acme", "--login", "alice.console", "--operator", "olivia"]
+
+
+def _accounts_create(engine: Any) -> int:
+    argv = ["create", *_ACCOUNT, "--reviewer", "reviewer-alice"]
+    return accounts_cli.main(argv, engine=engine)
+
+
+def _accounts_disable(engine: Any) -> int:
+    return accounts_cli.main(["disable", *_ACCOUNT], engine=engine)
+
+
+def _accounts_reset(engine: Any) -> int:
+    return accounts_cli.main(["reset", *_ACCOUNT], engine=engine)
+
+
+def _accounts_purge(engine: Any) -> int:
+    return accounts_cli.main(["purge"], engine=engine)
+
+
 CLIS: dict[str, tuple[Callable[[Any], int], str]] = {
+    "accounts-create": (_accounts_create, "agentguard_console_admin"),
+    "accounts-disable": (_accounts_disable, "agentguard_console_admin"),
+    "accounts-reset": (_accounts_reset, "agentguard_console_admin"),
+    "accounts-purge": (_accounts_purge, "agentguard_console_purge"),
     "audit-trace": (_audit, "agentguard_auditor"),
     "keys-issue": (_keys, "agentguard_key_admin"),
     "keys-revoke": (_keys_revoke, "agentguard_key_admin"),
@@ -162,6 +188,8 @@ def test_the_cli_to_role_mapping() -> None:
         "keys": "agentguard_key_admin",
         "revoke": "agentguard_policy_admin",
         "reconcile": "agentguard_gateway",
+        "accounts": "agentguard_console_admin",
+        "accounts purge": "agentguard_console_purge",
     }
     assert roles.AUDITOR_ROLE == "agentguard_auditor"
     assert roles.KEY_ADMIN_ROLE == "agentguard_key_admin"

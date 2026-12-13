@@ -40,6 +40,9 @@ EXPECTED: dict[EventType, frozenset[str]] = {
     E.CREDENTIAL_ISSUED: frozenset(),
     E.CREDENTIAL_REVOKED: frozenset(),
     E.POLICY_REVOKED: frozenset(),
+    E.CONSOLE_ACCOUNT_CREATED: frozenset(),  # the operator's name (TASK-041)
+    E.CONSOLE_ACCOUNT_DISABLED: frozenset(),
+    E.CONSOLE_ACCOUNT_RESET: frozenset(),
 }
 
 

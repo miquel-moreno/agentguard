@@ -17,6 +17,7 @@ from alembic import command
 from alembic.config import Config
 
 from agentguard import config, seed
+from agentguard.cli import accounts as accounts_cli
 from agentguard.cli import audit as audit_cli
 from agentguard.cli import db as db_cli
 from agentguard.cli import keys as keys_cli
@@ -114,6 +115,7 @@ def test_startup_exits_2_with_the_fixed_line(
 # --- every operator CLI, the seed and bootstrap-logins ------------------------------------
 
 _CLIS: list[tuple[str, Callable[[], object]]] = [
+    ("accounts", lambda: accounts_cli.main(["purge", "--dry-run"])),
     ("audit", lambda: audit_cli.main(["trace", "--tenant", "acme", "--correlation", _ID])),
     ("db", lambda: db_cli.main(["bootstrap-logins"])),
     ("keys", lambda: keys_cli.main(["revoke", "--prefix", "abcdefghijkl"])),
@@ -136,7 +138,7 @@ _CLIS: list[tuple[str, Callable[[], object]]] = [
     ),
     ("seed", seed.main),
 ]
-_MODULES = (audit_cli, db_cli, keys_cli, reconcile_cli, revoke_cli, seed)
+_MODULES = (accounts_cli, audit_cli, db_cli, keys_cli, reconcile_cli, revoke_cli, seed)
 
 
 @pytest.fixture
@@ -155,6 +157,7 @@ def _prod_environment(monkeypatch: pytest.MonkeyPatch, password: str) -> None:
     # bootstrap-logins' own passwords are good: only the owner's URL is at fault.
     monkeypatch.setenv("AGENTGUARD_GATEWAY_DB_PASSWORD", GOOD_PASSWORD)
     monkeypatch.setenv("AGENTGUARD_EXECUTOR_DB_PASSWORD", GOOD_PASSWORD + "x")
+    monkeypatch.setenv("AGENTGUARD_CONSOLE_DB_PASSWORD", GOOD_PASSWORD + "y")
 
 
 @pytest.mark.usefixtures("no_database")

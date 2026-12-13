@@ -34,6 +34,7 @@ from agentguard.domain.reads import ReadReason
 from agentguard.domain.reconcile import Resolve, ResolveReason
 from agentguard.domain.revocation import RevocationReason, RevocationScope
 from agentguard.executor.client import UnavailableCode
+from agentguard.persistence import accounts as accounts_module
 from agentguard.persistence import approvals as approvals_module
 from agentguard.persistence import reconcile as reconcile_module
 from agentguard.persistence import revocation as revocation_module
@@ -152,6 +153,13 @@ def _examples() -> list[tuple[str, Payload]]:
                 revocation_module.policy_payload(uuid.uuid4(), revocation_reason, 0),
             )
         )
+    # Account CLI (pure builder).
+    for account_event in (
+        accounts_module.EVENT_CREATED,
+        accounts_module.EVENT_DISABLED,
+        accounts_module.EVENT_RESET,
+    ):
+        add((account_event, accounts_module.account_payload(uuid.uuid4(), uuid.uuid4())))
     # Key CLI (cli.keys).
     key = generate_key()
     for principal_type, name in (("agent", "support-bot"), ("reviewer", "reviewer-alice")):
@@ -249,6 +257,16 @@ REJECTED: dict[str, tuple[str, Payload, str]] = {
     "nested_value": ("action.executed", {**_T4, "reason_code": {"x": "EXECUTED"}}, "reason_code"),
     "list_value": ("action.executed", {**_T4, "request_id": [_id()]}, "request_id"),
     "unknown_key": ("action.executed", {**_T4, "note": "EXECUTED"}, "note"),
+    "account_login_as_id": (
+        "console_account.created",
+        {"account_id": "AGSENTINEL.login", "reviewer_id": _id()},
+        "account_id",
+    ),
+    "account_login_key": (
+        "console_account.reset",
+        {"account_id": _id(), "reviewer_id": _id(), "login_name": "AGSENTINEL"},
+        "login_name",
+    ),
     "string_tool_version": (
         "action.requested",
         {**_REQUESTED, "tool_version": "1"},

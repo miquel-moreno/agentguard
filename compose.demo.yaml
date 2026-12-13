@@ -6,10 +6,12 @@
 # Overlay on compose.yaml: every secret comes from .env.demo (scripts/gen-demo-secrets;
 # AGENTGUARD_AGENT_KEY appended by the keys CLI; ANTHROPIC_API_KEY added by the owner in
 # TASK-032), with no default: a missing variable stops Compose before anything starts.
-# app, executor, console and migrate run with AGENTGUARD_ENV=prod, so a development secret
-# is refused at startup. Networks: db and executor on the internal `backend` only; the
-# gateway on `backend`, `frontend`, the internal `agent-net` and the internal `console-gw`
-# (with the console, which the agent has no network in common with); the agent sandbox on
+# app, executor, console, console-admin and migrate run with AGENTGUARD_ENV=prod, so a
+# development secret is refused at startup. Networks: the executor on the internal `backend`
+# only, the database there and on the internal `console-db` (with the console and
+# console-admin, TASK-041); the gateway on `backend`, `frontend`, the internal `agent-net`
+# and the internal `console-gw` (with the console). The agent has no network in common with
+# the database, the executor or the console; the agent sandbox is on
 # `agent-net` only; the egress proxy on `agent-net` and `egress`, the one network of the
 # cage with internet access. docs/DEMO.md has the full owner sequence.
 name: agentguard
@@ -26,6 +28,7 @@ services:
       AGENTGUARD_ADMIN_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?missing}:${POSTGRES_PASSWORD:?missing}@db:5432/${POSTGRES_DB:?missing}
       AGENTGUARD_GATEWAY_DB_PASSWORD: ${AGENTGUARD_GATEWAY_DB_PASSWORD:?missing}
       AGENTGUARD_EXECUTOR_DB_PASSWORD: ${AGENTGUARD_EXECUTOR_DB_PASSWORD:?missing}
+      AGENTGUARD_CONSOLE_DB_PASSWORD: ${AGENTGUARD_CONSOLE_DB_PASSWORD:?missing}
       AGENTGUARD_ENV: prod
 
   executor:
@@ -45,10 +48,19 @@ services:
     # + agent-net: the agent reaches the gateway there, and nothing else of the stack.
     networks: [backend, frontend, console-gw, agent-net]
 
-  # The reviewer console (TASK-039): the base service, its token from .env.demo.
+  # The reviewer console (TASK-039): the base service, its token and its own database login
+  # (TASK-041) from .env.demo.
   console:
     environment:
       AGENTGUARD_CONSOLE_TOKEN: ${AGENTGUARD_CONSOLE_TOKEN:?missing}
+      AGENTGUARD_CONSOLE_DATABASE_URL: postgresql+psycopg://console_app:${AGENTGUARD_CONSOLE_DB_PASSWORD:?missing}@db:5432/${POSTGRES_DB:?missing}
+      AGENTGUARD_DEBUG: "false"
+      AGENTGUARD_ENV: prod
+
+  # The account CLI (TASK-041): the base service with the demo's owner URL.
+  console-admin:
+    environment:
+      AGENTGUARD_ADMIN_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?missing}:${POSTGRES_PASSWORD:?missing}@db:5432/${POSTGRES_DB:?missing}
       AGENTGUARD_DEBUG: "false"
       AGENTGUARD_ENV: prod
 

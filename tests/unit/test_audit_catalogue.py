@@ -26,6 +26,7 @@ from agentguard.domain.audit import (
 )
 from agentguard.domain.reconcile import Resolve, ResolveReason
 from agentguard.domain.revocation import RevocationReason, RevocationScope
+from agentguard.persistence import accounts as accounts_module
 from agentguard.persistence import approvals as approvals_module
 from agentguard.persistence import grants as grants_module
 from agentguard.persistence import reads as reads_module
@@ -93,6 +94,7 @@ def _writers() -> list[Path]:
 def test_the_scan_finds_the_known_emitters() -> None:
     names = {p.relative_to(SRC).as_posix() for p in _writers()}
     assert names == {
+        "persistence/accounts.py",
         "persistence/actions.py",
         "persistence/approvals.py",
         "persistence/grants.py",
@@ -229,6 +231,9 @@ def test_state_changes_of_the_catalogue() -> None:
         "api_credential.issued": None,
         "api_credential.revoked": None,
         "policy.revoked": None,
+        "console_account.created": None,
+        "console_account.disabled": None,
+        "console_account.reset": None,
     }
 
 
@@ -330,6 +335,26 @@ def test_revocation_events_are_catalogued() -> None:
     assert forbidden_keys(payload) == frozenset()
     assert revocation_module.EVENT_POLICY_REVOKED == "policy.revoked"
     assert revocation_module.EVENT_ACTION_REVOKED == "action.revoked"
+
+
+def test_the_console_account_events_are_catalogued_and_belong_to_no_request() -> None:
+    """DR-12: ids only, an operator as the actor, and never part of a request's chain."""
+    events = {
+        accounts_module.EVENT_CREATED,
+        accounts_module.EVENT_DISABLED,
+        accounts_module.EVENT_RESET,
+    }
+    assert events == {name for name in CATALOGUE if name.startswith("console_account.")}
+    account, reviewer = uuid.uuid4(), uuid.uuid4()
+    payload = accounts_module.account_payload(account, reviewer)
+    assert payload == {"account_id": str(account), "reviewer_id": str(reviewer)}
+    for name in events:
+        spec = CATALOGUE[name]
+        assert spec.actor_types == {ActorType(accounts_module.ACTOR_TYPE)}
+        assert spec.actor_types == {ActorType.OPERATOR_CLI}
+        assert spec.payload_shapes == (frozenset(payload),)
+        assert spec.request_scoped is False
+        assert spec.leads_to is None
 
 
 def test_reconciler_shapes_in_the_catalogue() -> None:

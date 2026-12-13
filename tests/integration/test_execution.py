@@ -24,7 +24,14 @@ from sqlalchemy.exc import DBAPIError
 
 from agentguard.api.dispatch import Dispatcher
 from agentguard.auth.principal import PrincipalType
-from agentguard.cli.db import EXECUTOR_LOGIN, GATEWAY_LOGIN, LOCK_TIMEOUT, bootstrap_logins
+from agentguard.cli.db import (
+    CONSOLE_LOGIN,
+    EXECUTOR_LOGIN,
+    GATEWAY_LOGIN,
+    LOCK_TIMEOUT,
+    LOGINS,
+    bootstrap_logins,
+)
 from agentguard.cli.keys import issue_key
 from agentguard.config import Settings
 from agentguard.domain.actions import ActionState
@@ -599,7 +606,7 @@ def test_service_logins_have_no_elevated_attributes(module_engine: Engine) -> No
                 "rolbypassrls, rolreplication, rolinherit, rolconfig "
                 "FROM pg_catalog.pg_roles WHERE rolname = ANY(:names)"
             ),
-            {"names": [GATEWAY_LOGIN.name, EXECUTOR_LOGIN.name]},
+            {"names": [login.name for login in LOGINS]},
         ).all()
         memberships = connection.execute(
             text(
@@ -608,9 +615,9 @@ def test_service_logins_have_no_elevated_attributes(module_engine: Engine) -> No
                 "JOIN pg_catalog.pg_roles g ON g.oid = a.roleid "
                 "WHERE m.rolname = ANY(:names)"
             ),
-            {"names": [GATEWAY_LOGIN.name, EXECUTOR_LOGIN.name]},
+            {"names": [login.name for login in LOGINS]},
         ).all()
-    assert {r.rolname for r in rows} == {GATEWAY_LOGIN.name, EXECUTOR_LOGIN.name}
+    assert {r.rolname for r in rows} == {login.name for login in LOGINS}
     for row in rows:
         assert (row.rolcanlogin, row.rolsuper, row.rolcreaterole, row.rolcreatedb) == (
             True,
@@ -623,6 +630,7 @@ def test_service_logins_have_no_elevated_attributes(module_engine: Engine) -> No
     assert {(m.member, m.grp) for m in memberships} == {
         (GATEWAY_LOGIN.name, GATEWAY_LOGIN.group),
         (EXECUTOR_LOGIN.name, EXECUTOR_LOGIN.group),
+        (CONSOLE_LOGIN.name, CONSOLE_LOGIN.group),
     }
 
 
@@ -642,7 +650,8 @@ def test_bootstrap_logins_is_idempotent(
     module_engine: Engine, service_logins: dict[str, SecretStr], gateway_engine: Engine
 ) -> None:
     with module_engine.begin() as connection:
-        assert bootstrap_logins(connection, service_logins) == ["gateway_app", "executor_app"]
+        done = bootstrap_logins(connection, service_logins)
+    assert done == ["gateway_app", "executor_app", "console_app"]
     assert _scalar(gateway_engine, "SELECT 1") == 1  # same password still works
 
 

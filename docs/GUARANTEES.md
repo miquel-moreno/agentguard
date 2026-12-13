@@ -231,7 +231,9 @@ comes from the mandatory scope guard (TASK-015), not from the policy text.
   (resolve the principal, insert a credential, set `revoked_at`, append audit events;
   never the key hash after the insert, nothing on orders, refunds, requests, grants,
   approvals or policies), `revoke` as `agentguard_policy_admin`, `reconcile` as
-  `agentguard_gateway`. A refused role ends the CLI before anything runs.
+  `agentguard_gateway`, and since TASK-041 `accounts create | disable | reset` as
+  `agentguard_console_admin` and `accounts purge` as `agentguard_console_purge`. A refused
+  role ends the CLI before anything runs.
 
 **Scope.** These are per-role DML limits, not per-operation or per-row authorization.
 Within its grants a role can run any statement, for example the executor's refund for a
@@ -287,7 +289,8 @@ client replays with the same idempotency key (TASK-017).
 - Audit payload keys are catalogued, and every value has its catalogued shape.
 
 **Scope.** It covers the request-handling paths of both services and the audit trail.
-The key CLI deliberately prints a new key once on stdout (operator rule in the README).
+The key CLI deliberately prints a new key once on stdout (operator rule in the README), and
+the account CLI a temporary password (operator rule in `DEMO.md`, "Reviewer accounts").
 Operator CLIs print ids and operator names. There is no claim about logs that
 PostgreSQL, Docker or the host produce.
 

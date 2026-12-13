@@ -80,11 +80,14 @@ class Settings(BaseSettings):
     # Read only by `python -m agentguard.cli.db bootstrap-logins`.
     gateway_db_password: SecretStr | None = None
     executor_db_password: SecretStr | None = None
+    console_db_password: SecretStr | None = None
 
     # Reviewer console (ADR-004 §3, TASK-039). The token is the console's service token
     # towards the gateway: required by the console, optional in the gateway, which mounts
-    # no console route without it. The other three are read by the console only and
-    # validated in `agentguard.console.settings`.
+    # no console route without it. The others are read by the console only and validated in
+    # `agentguard.console.settings`. The URL is the console's own login, `console_app`
+    # (TASK-041), and the only database URL that process reads.
+    console_database_url: SecretStr | None = None
     console_token: SecretStr | None = None
     console_origin: str | None = None
     console_timezone: str = "Europe/Madrid"
@@ -140,13 +143,14 @@ def refuse_debug_outside_dev_or_test(settings: Settings) -> None:
 # --- development secrets outside dev/test (TASK-020, external audit M08) -----------------
 
 # The single list of the development values shipped in compose.yaml (its `${VAR:-…}`
-# defaults of POSTGRES_PASSWORD, the two login passwords and the two service tokens).
+# defaults of POSTGRES_PASSWORD, the three login passwords and the two service tokens).
 # tests/unit/test_development_secrets.py parses compose.yaml and keeps both equal.
 KNOWN_DEVELOPMENT_SECRETS: Final = frozenset(
     {
         "not-a-real-password",
         "dev-only-not-a-secret-gateway-db",
         "dev-only-not-a-secret-executor-db",
+        "dev-only-not-a-secret-console-db",
         "dev-only-not-a-secret-executor-token-0123456789",
         "dev-only-not-a-secret-console-token-0123456",
     }
@@ -157,14 +161,19 @@ DEVELOPMENT_SECRET_PREFIX: Final = "dev-only-"  # noqa: S105 - a marker, not a s
 MIN_DB_PASSWORD_LENGTH: Final = 16
 
 # What each process checks: the gateway and the executor their token and their own database
-# URL's password, the console and the gateway the console token (TASK-039),
-# bootstrap-logins the two login passwords it sets, and everything that connects as the
-# migration owner (alembic, bootstrap-logins, the seed, every operator CLI) the owner
-# URL's password (TASK-021, TASK-020 review leftover).
+# URL's password, the console and the gateway the console token (TASK-039), the console its
+# own database URL's password (TASK-041), bootstrap-logins the three login passwords it
+# sets, and everything that connects as the migration owner (alembic, bootstrap-logins, the
+# seed, every operator CLI) the owner URL's password (TASK-021, TASK-020 review leftover).
 SERVICE_SECRETS: Final = ("AGENTGUARD_EXECUTOR_TOKEN", "AGENTGUARD_DATABASE_URL")
-LOGIN_SECRETS: Final = ("AGENTGUARD_GATEWAY_DB_PASSWORD", "AGENTGUARD_EXECUTOR_DB_PASSWORD")
+LOGIN_SECRETS: Final = (
+    "AGENTGUARD_GATEWAY_DB_PASSWORD",
+    "AGENTGUARD_EXECUTOR_DB_PASSWORD",
+    "AGENTGUARD_CONSOLE_DB_PASSWORD",
+)
 ADMIN_SECRETS: Final = ("AGENTGUARD_ADMIN_DATABASE_URL",)
 CONSOLE_SECRETS: Final = ("AGENTGUARD_CONSOLE_TOKEN",)
+CONSOLE_DATABASE_SECRETS: Final = ("AGENTGUARD_CONSOLE_DATABASE_URL",)
 
 _SECRET_MINIMUMS: Final = {
     "AGENTGUARD_EXECUTOR_TOKEN": MIN_EXECUTOR_TOKEN_LENGTH,
@@ -173,9 +182,17 @@ _SECRET_MINIMUMS: Final = {
     "AGENTGUARD_ADMIN_DATABASE_URL": MIN_DB_PASSWORD_LENGTH,
     "AGENTGUARD_GATEWAY_DB_PASSWORD": MIN_DB_PASSWORD_LENGTH,
     "AGENTGUARD_EXECUTOR_DB_PASSWORD": MIN_DB_PASSWORD_LENGTH,
+    "AGENTGUARD_CONSOLE_DB_PASSWORD": MIN_DB_PASSWORD_LENGTH,
+    "AGENTGUARD_CONSOLE_DATABASE_URL": MIN_DB_PASSWORD_LENGTH,
 }
 # Settings whose value is a database URL: the password inside it is what is checked.
-_URL_SECRETS: Final = frozenset({"AGENTGUARD_DATABASE_URL", "AGENTGUARD_ADMIN_DATABASE_URL"})
+_URL_SECRETS: Final = frozenset(
+    {
+        "AGENTGUARD_DATABASE_URL",
+        "AGENTGUARD_ADMIN_DATABASE_URL",
+        "AGENTGUARD_CONSOLE_DATABASE_URL",
+    }
+)
 
 
 def development_secret_message(name: str) -> str:
@@ -205,11 +222,16 @@ def _secret_value(settings: Settings, name: str) -> str | None:
     password is refused by its own check). A database URL without a password counts as
     the empty password."""
     if name in _URL_SECRETS:
-        url = (
-            settings.database_url
-            if name == "AGENTGUARD_DATABASE_URL"
-            else settings.admin_database_url
-        )
+        console_url = settings.console_database_url
+        url = {
+            "AGENTGUARD_DATABASE_URL": settings.database_url,
+            "AGENTGUARD_ADMIN_DATABASE_URL": settings.admin_database_url,
+            "AGENTGUARD_CONSOLE_DATABASE_URL": (
+                None if console_url is None else console_url.get_secret_value()
+            ),
+        }[name]
+        if url is None:
+            return None
         try:
             password = make_url(url).password
         except ArgumentError:
@@ -220,14 +242,15 @@ def _secret_value(settings: Settings, name: str) -> str | None:
         "AGENTGUARD_CONSOLE_TOKEN": settings.console_token,
         "AGENTGUARD_GATEWAY_DB_PASSWORD": settings.gateway_db_password,
         "AGENTGUARD_EXECUTOR_DB_PASSWORD": settings.executor_db_password,
+        "AGENTGUARD_CONSOLE_DB_PASSWORD": settings.console_db_password,
     }[name]
     return None if secret is None else secret.get_secret_value()
 
 
 def refuse_development_secrets(settings: Settings, names: Iterable[str]) -> None:
     """ConfigurationError (fixed message, never the value) if AGENTGUARD_ENV=prod and one
-    of `names` (SERVICE_SECRETS, LOGIN_SECRETS, ADMIN_SECRETS, CONSOLE_SECRETS) holds a
-    development value.
+    of `names` (SERVICE_SECRETS, LOGIN_SECRETS, ADMIN_SECRETS, CONSOLE_SECRETS,
+    CONSOLE_DATABASE_SECRETS) holds a development value.
     `dev` and `test` accept anything: their fake values are the point of those
     environments.
 
@@ -275,3 +298,30 @@ def require_console_token(settings: Settings) -> SecretStr:
     if token is None:
         raise ConfigurationError(CONSOLE_TOKEN_MESSAGE)
     return token
+
+
+# The console's login (`agentguard.cli.db bootstrap-logins`, role `agentguard_console`).
+CONSOLE_DATABASE_LOGIN: Final = "console_app"
+CONSOLE_DATABASE_URL_MESSAGE: Final = (
+    "AGENTGUARD_CONSOLE_DATABASE_URL must be a postgresql+psycopg:// URL of the login "
+    f"{CONSOLE_DATABASE_LOGIN}"
+)
+
+
+def require_console_database_url(settings: Settings) -> SecretStr:
+    """The console's own database URL, or ConfigurationError if it is absent or names any
+    other login: the console never connects as the owner or as another service."""
+    url = settings.console_database_url
+    try:
+        parsed = None if url is None else make_url(url.get_secret_value())
+    except ArgumentError:
+        parsed = None
+    if (
+        url is None
+        or parsed is None
+        or parsed.drivername != "postgresql+psycopg"
+        or parsed.username != CONSOLE_DATABASE_LOGIN
+        or parsed.query  # libpq takes `?user=…` and `?host=…` from there
+    ):
+        raise ConfigurationError(CONSOLE_DATABASE_URL_MESSAGE)
+    return url

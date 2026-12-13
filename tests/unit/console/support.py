@@ -1,4 +1,5 @@
-"""Helpers for the console's unit tests (TASK-039): no network, no database.
+"""Helpers for the console's unit tests (TASK-039): no network and no database (the store is
+replaced by a fake; TASK-041).
 
 `call` drives the ASGI app directly, so a test controls every header byte: a missing or
 repeated `Host`, two `Cookie` headers, the body kept for `HEAD`. Tokens are generated when
@@ -36,19 +37,37 @@ class FakeGatewayProbe:
         return self.up
 
 
+class FakeDatabase(FakeGatewayProbe):
+    """The console's store, as far as `/readyz` uses it."""
+
+
+def database_url(login: str = "console_app") -> SecretStr:
+    """A URL nothing connects to: building an engine opens no connection."""
+    return SecretStr(
+        f"postgresql+psycopg://{login}:{secrets.token_urlsafe(32)}@db.invalid:5432/agentguard"
+    )
+
+
 def settings(**changes: object) -> Settings:
     values: dict[str, object] = {
         "console_origin": ORIGIN,
         "console_token": SecretStr(secrets.token_urlsafe(32)),
+        "console_database_url": database_url(),
     }
     return Settings.model_validate(values | changes)
 
 
 def console(
-    *, probe: FakeGatewayProbe | None = None, session_lookup: SessionLookup = no_session
+    *,
+    probe: FakeGatewayProbe | None = None,
+    database: FakeDatabase | None = None,
+    session_lookup: SessionLookup = no_session,
 ) -> ConsoleApp:
     return create_app(
-        settings(), gateway_probe=probe or FakeGatewayProbe(), session_lookup=session_lookup
+        settings(),
+        gateway_probe=probe or FakeGatewayProbe(),
+        database=database or FakeDatabase(),
+        session_lookup=session_lookup,
     )
 
 

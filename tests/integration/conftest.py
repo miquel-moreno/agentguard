@@ -4,9 +4,10 @@ Module-scoped fixtures give every test module its own fresh database, migrated t
 and seeded once. Per-test work runs in a transaction that is always rolled back, so
 tests in a module cannot affect each other.
 
-`gateway_engine` / `executor_engine` connect to the module database as the real service
-logins, which `service_logins` (re)creates once per session with `bootstrap_logins` and
-the passwords from AGENTGUARD_GATEWAY_DB_PASSWORD / AGENTGUARD_EXECUTOR_DB_PASSWORD.
+`gateway_engine` / `executor_engine` / `console_engine` connect to the module database as the
+real service logins, which `service_logins` (re)creates once per session with
+`bootstrap_logins` and the passwords from AGENTGUARD_GATEWAY_DB_PASSWORD /
+AGENTGUARD_EXECUTOR_DB_PASSWORD / AGENTGUARD_CONSOLE_DB_PASSWORD.
 """
 
 from collections.abc import Iterator
@@ -16,6 +17,7 @@ from pydantic import SecretStr
 from sqlalchemy import Connection, Engine, create_engine
 
 from agentguard.cli.db import (
+    CONSOLE_LOGIN,
     EXECUTOR_LOGIN,
     GATEWAY_LOGIN,
     BootstrapError,
@@ -23,7 +25,7 @@ from agentguard.cli.db import (
     required_passwords,
 )
 from agentguard.config import Settings
-from agentguard.db import build_admin_engine, build_engine
+from agentguard.db import build_admin_engine, build_console_engine, build_engine
 from agentguard.seed import apply_seed
 from tests.integration.dbutil import fresh_database, migrate
 from tests.integration.services import login_url
@@ -70,7 +72,7 @@ def db(module_engine: Engine, first_seed_counts: dict[str, int]) -> Iterator[Con
 
 @pytest.fixture(scope="session")
 def service_logins() -> dict[str, SecretStr]:
-    """Create or update gateway_app / executor_app; return login name -> password."""
+    """Create or update the three service logins; return login name -> password."""
     settings = Settings()
     try:
         passwords = required_passwords(settings)
@@ -110,6 +112,22 @@ def executor_engine(
     service_logins: dict[str, SecretStr],
 ) -> Iterator[Engine]:
     engine = _login_engine(module_database_url, EXECUTOR_LOGIN.name, service_logins)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture(scope="module")
+def console_engine(
+    module_database_url: str,
+    first_seed_counts: dict[str, int],
+    service_logins: dict[str, SecretStr],
+) -> Iterator[Engine]:
+    """The engine the running console builds (`build_console_engine`), on this database."""
+    name = CONSOLE_LOGIN.name
+    url = SecretStr(login_url(module_database_url, name, service_logins[name]))
+    engine = build_console_engine(Settings(console_database_url=url))
     try:
         yield engine
     finally:

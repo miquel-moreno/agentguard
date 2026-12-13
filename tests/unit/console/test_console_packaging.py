@@ -3,7 +3,8 @@
 
 - AST guard: the console imports no `agentguard` module but its own package, the domain, the
   configuration names it needs, the log configuration, the correlation helpers and the
-  shared ASGI layer; and no database or template-marking library;
+  shared ASGI layer; and no database or template-marking library. One exception, for
+  `store.py` alone: four names of `agentguard.db` and SQLAlchemy (TASK-041);
 - the same for the running process, transitively, in a fresh interpreter; and the gateway
   and the executor start without the template engine;
 - the dependency group and the image stages;
@@ -34,18 +35,31 @@ from tests.unit.agent.test_agent_packaging import (
 ROOT = Path(__file__).resolve().parents[3]
 CONSOLE_ROOT = ROOT / "src" / "agentguard" / "console"
 JINJA_PIN = "jinja2==3.1.6"
+ARGON2_PIN = "argon2-cffi==25.1.0"
 
 # --- the AST guard ------------------------------------------------------------------------
 
 ALLOWED_MODULES = ("console", "domain", "logging_config", "correlation", "asgi")
 ALLOWED_CONFIG_NAMES = {
+    "CONSOLE_DATABASE_SECRETS",
     "CONSOLE_SECRETS",
     "ConfigurationError",
     "Settings",
     "refuse_debug_outside_dev_or_test",
     "refuse_development_secrets",
     "refuse_test_hooks_outside_test",
+    "require_console_database_url",
     "require_console_token",
+}
+# TASK-041: one module of the console, and only that one, reaches the database, with these
+# names. `build_console_engine` refuses any login but `console_app`, so neither the owner's
+# engine nor another service's can be built from here; what that login may do is the
+# database's business (migration 0015; tests/integration/test_console_accounts.py).
+STORE = "store.py"
+STORE_NAMES = {
+    "agentguard.db": {"EngineProbe", "build_console_engine"},
+    "sqlalchemy": {"Engine"},
+    "sqlalchemy.exc": {"SQLAlchemyError"},
 }
 FORBIDDEN_LIBRARIES = {"sqlalchemy", "psycopg", "alembic", "markupsafe", "importlib", "subprocess"}
 
@@ -57,8 +71,9 @@ def _allowed(module: str) -> bool:
     )
 
 
-def violations(source: str) -> list[str]:
+def violations(source: str, *, store: bool = False) -> list[str]:
     found = []
+    database_names = STORE_NAMES if store else {}
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -71,6 +86,8 @@ def violations(source: str) -> list[str]:
             module = node.module or ""
             if node.level:
                 found.append("relative import")
+            elif module in database_names:
+                found += [a.name for a in node.names if a.name not in database_names[module]]
             elif module.split(".")[0] in FORBIDDEN_LIBRARIES:
                 found.append(module)
             elif module == "agentguard":
@@ -86,9 +103,36 @@ def violations(source: str) -> list[str]:
 
 def test_the_console_imports_only_what_it_may() -> None:
     paths = sorted(CONSOLE_ROOT.rglob("*.py"))
-    assert {"app.py", "gate.py", "settings.py"} <= {path.name for path in paths}
+    assert {"app.py", "gate.py", "settings.py", STORE} <= {path.name for path in paths}
     for path in paths:
-        assert violations(path.read_text(encoding="utf-8")) == [], path.name
+        store = path == CONSOLE_ROOT / STORE
+        assert violations(path.read_text(encoding="utf-8"), store=store) == [], path.name
+
+
+def test_the_store_really_needs_its_exception() -> None:
+    source = (CONSOLE_ROOT / STORE).read_text(encoding="utf-8")
+    assert set(violations(source)) == {"agentguard.db", "sqlalchemy", "sqlalchemy.exc"}
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "from agentguard.db import build_engine",
+        "from agentguard.db import build_admin_engine",
+        "from agentguard.db import _engine",
+        "from agentguard.db import *",
+        "import agentguard.db",
+        "from agentguard import db",
+        "from sqlalchemy import create_engine",
+        "import sqlalchemy",
+        "from sqlalchemy.engine import create_engine",
+        "from psycopg import connect",
+        "from agentguard.persistence import accounts",
+        "from agentguard.persistence.roles import enter_role",
+    ],
+)
+def test_positive_control_the_store_gets_nothing_else(line: str) -> None:
+    assert violations(line, store=True) != []
 
 
 @pytest.mark.parametrize(
@@ -136,14 +180,15 @@ def _modules_after(code: str) -> set[str]:
 def test_the_console_process_never_loads_the_gateways_code() -> None:
     loaded = _modules_after("import agentguard.serve, agentguard.console.app")
     assert "agentguard.console.app" in loaded and "jinja2" in loaded
-    for module in ("persistence", "executor", "api", "db", "auth", "main", "policy", "cli"):
+    for module in ("persistence", "executor", "api", "auth", "main", "policy", "cli"):
         assert f"agentguard.{module}" not in loaded, module
-    # No database driver. (`agentguard.config` loads SQLAlchemy, to parse a URL only.)
-    assert loaded.isdisjoint({"psycopg", "sqlalchemy.dialects.postgresql", "anthropic"})
+    assert "agentguard.db" in loaded  # through `store` only (the AST guard above)
+    assert "anthropic" not in loaded
 
 
-def test_the_gateway_and_the_executor_need_no_template_engine() -> None:
-    blocked = "sys.modules['jinja2'] = None\n"  # importing it would raise ImportError
+def test_the_gateway_and_the_executor_need_neither_templates_nor_password_hashing() -> None:
+    # Importing a blocked module would raise ImportError.
+    blocked = "sys.modules['jinja2'] = None\nsys.modules['argon2'] = None\n"
     loaded = _modules_after(
         blocked + "import agentguard.serve, agentguard.main, agentguard.executor.main"
     )
@@ -165,14 +210,20 @@ def _dockerfile() -> str:
 def test_the_console_group_is_pinned_and_in_dev() -> None:
     document = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     groups = document["dependency-groups"]
-    assert groups["console"] == [JINJA_PIN]
+    assert groups["console"] == [ARGON2_PIN, JINJA_PIN]
     assert {"include-group": "console"} in groups["dev"]
-    assert "jinja2" not in " ".join(document["project"]["dependencies"]).lower()
+    project = " ".join(document["project"]["dependencies"]).lower()
+    assert "jinja2" not in project and "argon2" not in project
+    # Not in the agent's or the browser tests' image either.
+    others = {name: entries for name, entries in groups.items() if name not in ("console", "dev")}
+    assert {"agent", "browser"} <= set(others)
+    assert "argon2" not in repr(others) and "include-group" not in repr(others)
 
 
-def test_the_lock_pins_the_template_engine_with_hashes() -> None:
+def test_the_lock_pins_the_groups_packages_with_hashes() -> None:
     lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
-    for name in ("jinja2", "markupsafe"):
+    names = ("jinja2", "markupsafe", "argon2-cffi", "argon2-cffi-bindings", "cffi", "pycparser")
+    for name in names:
         [package] = [p for p in lock["package"] if p["name"] == name]
         artifacts = [package.get("sdist", {}), *package.get("wheels", [])]
         assert artifacts and all(a["hash"].startswith("sha256:") for a in artifacts if a), name
@@ -221,11 +272,12 @@ def test_the_wheel_contains_the_templates_and_the_static_files(tmp_path: Path) -
         packed = {name: archive.read(name) for name in archive.namelist() if name[-1] != "/"}
     expected = [
         path
-        for folder in ("templates", "static")
+        for folder in ("templates", "static", "data")
         for path in sorted((CONSOLE_ROOT / folder).rglob("*"))
         if path.is_file()
     ]
-    assert len(expected) == 21  # 5 templates, 2 CSS, FONTS.md and the 13 owner files
+    # 5 templates, 2 CSS, FONTS.md, the 13 owner files and the list of common passwords.
+    assert len(expected) == 22
     for path in expected:
         name = path.relative_to(ROOT / "src").as_posix()
         assert packed.get(name) == path.read_bytes(), name

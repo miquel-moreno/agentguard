@@ -1,8 +1,8 @@
 """`GET /readyz`: can the console reach the gateway? (ADR-004 §7)
 
 It asks the gateway's `/healthz` on the internal network, at most 2 s in total, with no
-credential, no redirect and no proxy from the environment. There is no database check yet:
-the console has no database access until TASK-041.
+credential, no redirect and no proxy from the environment. The other half of `/readyz`, the
+console's own database login, is `agentguard.console.store`.
 """
 
 import asyncio

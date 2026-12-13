@@ -43,6 +43,7 @@ Owner-run only (Docker via sudo). Agents never run these commands, never run
 | `egress` | no | `egress-proxy` only |
 | `console-gw` (TASK-039) | yes | `app`, `console` (and `tests`, profile `test`) |
 | `console-front` (TASK-039) | no | `console` only (publishes `127.0.0.1:8002`) |
+| `console-db` (TASK-041) | yes | `db`, `console` (and `console-admin`, profile `tools`) |
 
 An internal network has no route outside it. The agent is on `agent-net` only, so it can
 reach exactly two services: the gateway (`http://app:8000`) and the egress proxy
@@ -51,9 +52,10 @@ access (`egress`), and it opens a tunnel only to `api.anthropic.com:443`.
 
 | Service | Before TASK-031 | Demo profile now |
 |---|---|---|
-| `db`, `migrate`, `executor` | `backend` | `backend` |
+| `db`, `migrate`, `executor` | `backend` | `backend`; since TASK-041 `db` also `console-db` |
 | `app` (gateway) | `backend`, `frontend` | `backend`, `frontend`, `agent-net`; since TASK-039 also `console-gw` |
-| `console` (TASK-039) | — | `console-front`, `console-gw`; none in common with the agent, the executor or the database |
+| `console` (TASK-039) | — | `console-front`, `console-gw`, `console-db` (TASK-041); none in common with the agent or the executor |
+| `console-admin` (TASK-041) | — | `console-db` only; one-shot, profile `tools`, no port |
 | `agent-sandbox` | `frontend` | `agent-net` |
 | `egress-proxy` | — | `agent-net`, `egress` |
 
@@ -230,9 +232,10 @@ API (check r closes the tunnel after its status line).
 
 ```sh
 # 1. Generate the secrets (writes .env.demo, mode 0600; refuses to overwrite it).
-#    A .env.demo from before TASK-039 has no AGENTGUARD_CONSOLE_TOKEN and Compose stops
-#    with "missing": delete the old file and generate a new one (step 2 removes the old
-#    database, whose password changes with it).
+#    A .env.demo from before TASK-039 has no AGENTGUARD_CONSOLE_TOKEN, and one from
+#    before TASK-041 no AGENTGUARD_CONSOLE_DB_PASSWORD; Compose stops with "missing":
+#    delete the old file and generate a new one (step 2 removes the old database, whose
+#    password changes with it).
 python3 scripts/gen-demo-secrets
 
 # 2. Remove any earlier stack of this project, its containers and volumes (the dev
@@ -484,4 +487,50 @@ The operator CLIs run in the `migrate` container with the owner's URL and drop t
 own role in every transaction: audit → `agentguard_auditor`, keys →
 `agentguard_key_admin`, revoke → `agentguard_policy_admin`, reconcile →
 `agentguard_gateway` (`docs/ARCHITECTURE.md`, "Operator CLI → role"). That limits each
-transaction, not the credential; separate operator logins are the production step.
+transaction, not the credential; separate operator logins are the production step. The
+account CLI works the same way, in its own container (next section).
+
+## Reviewer accounts (TASK-041)
+
+Owner-run; agents never run it. A reviewer needs an account to use the console (sign-in
+itself comes with TASK-042). The seed creates none: an account exists only because the owner
+made it. The commands run in the one-shot service `console-admin` (profile `tools`), which
+has the console's image, because it hashes passwords. The stack must be up: `console-admin`
+starts the database if needed, but never runs the migrations.
+
+```sh
+# The image, after a change of code or dependencies.
+sudo docker compose --profile tools build console-admin
+
+# An account for the seeded reviewer reviewer-alice of acme, with the login name "alice".
+sudo docker compose --profile tools run --rm console-admin python -m agentguard.cli.accounts create --tenant acme --reviewer reviewer-alice --login alice --operator <your name>
+
+# A new temporary password. It also re-enables a disabled account, ends its sessions and
+# lifts a hard stop.
+sudo docker compose --profile tools run --rm console-admin python -m agentguard.cli.accounts reset --tenant acme --login alice --operator <your name>
+
+# No more sign-in, and every session ended.
+sudo docker compose --profile tools run --rm console-admin python -m agentguard.cli.accounts disable --tenant acme --login alice --operator <your name>
+
+# Old sessions and throttle rows: first only the counts, then the deletion.
+sudo docker compose --profile tools run --rm console-admin python -m agentguard.cli.accounts purge --dry-run
+sudo docker compose --profile tools run --rm console-admin python -m agentguard.cli.accounts purge
+```
+
+- **The temporary password is shown once**, alone on its line, and works for 24 hours. Give it
+  to the reviewer by a private channel. **Never paste it into evidence, a report, an issue or
+  a chat**, and do not record the command with `script` or redirect its output. If it was
+  exposed or lost, run `reset`.
+- Login names are 3 to 64 characters, `a-z`, `0-9`, `.`, `_` and `-`, starting with a letter
+  or a digit, and unique across tenants. One reviewer has at most one account.
+- Exit 0 done, 2 refused input or unknown target, 1 database error or a lock that could not
+  be obtained in 5 s (run it again).
+- Disabling an account does not revoke the reviewer's API key, nor the reverse
+  (`agentguard.cli.keys revoke`).
+- What the purge deletes, and what it never deletes: [`ARCHITECTURE.md`](ARCHITECTURE.md),
+  "Reviewer accounts". Nothing runs it for you.
+
+In the demo profile the same commands take the overlay and its variables, as every command
+above does: `sudo env AGENTGUARD_AGENT_KEY=not-issued-yet ANTHROPIC_API_KEY=probe-not-a-key
+docker compose -f compose.yaml -f compose.demo.yaml --env-file .env.demo --profile tools run
+--rm console-admin …`.

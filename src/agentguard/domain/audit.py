@@ -86,6 +86,10 @@ class EventType(StrEnum):
     CREDENTIAL_REVOKED = "api_credential.revoked"
     # Policy versions (revocation CLI; no correlation id, not part of a request chain).
     POLICY_REVOKED = "policy.revoked"
+    # Reviewer console accounts (account CLI, TASK-041; no request, no correlation id).
+    CONSOLE_ACCOUNT_CREATED = "console_account.created"
+    CONSOLE_ACCOUNT_DISABLED = "console_account.disabled"
+    CONSOLE_ACCOUNT_RESET = "console_account.reset"
 
 
 class Initial(Enum):
@@ -281,6 +285,20 @@ _SPECS = (
         (_keys("policy_version_id", "reason_code", "requests_revoked"),),
         None,
         request_scoped=False,
+    ),
+    *(
+        EventSpec(
+            event_type,
+            frozenset({ActorType.OPERATOR_CLI}),
+            (_keys("account_id", "reviewer_id"),),
+            None,
+            request_scoped=False,
+        )
+        for event_type in (
+            EventType.CONSOLE_ACCOUNT_CREATED,
+            EventType.CONSOLE_ACCOUNT_DISABLED,
+            EventType.CONSOLE_ACCOUNT_RESET,
+        )
     ),
 )
 
@@ -532,6 +550,7 @@ VALUE_SHAPES: Mapping[str, _Check] = MappingProxyType(
         "reviewer_correlation_id": _uuid,
         "credential_id": _uuid,
         "principal_id": _uuid,
+        "account_id": _uuid,
         "policy_version_id": _uuid,
         "tool_id": _member(_TOOL_IDS, "not a registered tool"),
         "tool_version": _tool_version,

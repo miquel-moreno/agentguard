@@ -39,6 +39,8 @@ never their values and never a traceback.
 
 The same configuration, access line and rules. Its own log lines are
 `readiness check failed: <TypeName>` or `status <n>`, and `error page failed: <TypeName>`.
+Since TASK-041 the readiness line also covers the console's database, with the type name only:
+never the URL, the login or the server's message.
 A refused request (wrong `Host` or `Origin`, unknown path) leaves only its access line.
 Besides the list below, it never logs a password, a session or form token, a cookie or a
 typed login name. The "Reference" on an error page is the request's correlation id: it is
@@ -145,6 +147,16 @@ only the prefix on stderr. No log record at any level contains the key, its secr
 its hash (`tests/unit/test_keys_cli_logging.py`). Operator rule: **never capture the
 stdout of `keys issue` into logs, CI artifacts, shell history files or chat
 transcripts**; read it once into the secret store that needs it.
+
+## Account CLI (TASK-041)
+
+`python -m agentguard.cli.accounts create | reset` prints the temporary password **once, on
+stdout**, alone on its line and only after the commit. Everything else it says is a fixed
+line on stderr that repeats nothing the operator typed. `purge` prints one JSON line of
+counts on stdout. No log record at any level holds the password, its hash or the login name,
+and no audit event does either (`tests/unit/test_accounts_cli.py`,
+`test_the_password_is_printed_once_and_is_nowhere_else`, a marker sweep). Operator rule, as
+for keys: **never put that output in evidence, a log, a CI artifact or a chat.**
 
 ## Audit payloads
 

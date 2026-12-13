@@ -7,9 +7,11 @@
 - `gateway_app`: LOGIN, member of `agentguard_gateway`, password from
   AGENTGUARD_GATEWAY_DB_PASSWORD;
 - `executor_app`: LOGIN, member of `agentguard_executor`, password from
-  AGENTGUARD_EXECUTOR_DB_PASSWORD.
+  AGENTGUARD_EXECUTOR_DB_PASSWORD;
+- `console_app`: LOGIN, member of `agentguard_console`, password from
+  AGENTGUARD_CONSOLE_DB_PASSWORD (TASK-041).
 
-Both passwords are required (there are no defaults in code) and must be 16-128
+The three passwords are required (there are no defaults in code) and must be 16-128
 characters of `[A-Za-z0-9._~-]`, so they can be embedded in a database URL unescaped.
 With AGENTGUARD_ENV=prod a development password (a compose.yaml default, `dev-only-*`)
 is refused before connecting (`agentguard.config.refuse_development_secrets`, TASK-020).
@@ -22,7 +24,7 @@ is ever printed or logged, and database errors are reported by type only, becaus
 message can quote the statement.
 
 Connects with AGENTGUARD_ADMIN_DATABASE_URL; the group roles must already exist
-(migration 0003).
+(migrations 0003 and 0015).
 """
 
 import argparse
@@ -38,6 +40,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from agentguard.cli.startup import refuse_unsafe_startup
 from agentguard.config import (
+    CONSOLE_DATABASE_LOGIN,
     LOGIN_SECRETS,
     ConfigurationError,
     Settings,
@@ -62,7 +65,10 @@ class Login:
 
 GATEWAY_LOGIN = Login("gateway_app", "agentguard_gateway", "AGENTGUARD_GATEWAY_DB_PASSWORD")
 EXECUTOR_LOGIN = Login("executor_app", "agentguard_executor", "AGENTGUARD_EXECUTOR_DB_PASSWORD")
-LOGINS = (GATEWAY_LOGIN, EXECUTOR_LOGIN)
+CONSOLE_LOGIN = Login(
+    CONSOLE_DATABASE_LOGIN, "agentguard_console", "AGENTGUARD_CONSOLE_DB_PASSWORD"
+)
+LOGINS = (GATEWAY_LOGIN, EXECUTOR_LOGIN, CONSOLE_LOGIN)
 
 # Role names are the fixed constants above; nothing user-supplied is interpolated except
 # the verifier, which is validated against _SCRAM_VERIFIER first.
@@ -94,6 +100,7 @@ def required_passwords(settings: Settings) -> dict[str, SecretStr]:
     configured = {
         GATEWAY_LOGIN.name: settings.gateway_db_password,
         EXECUTOR_LOGIN.name: settings.executor_db_password,
+        CONSOLE_LOGIN.name: settings.console_db_password,
     }
     passwords: dict[str, SecretStr] = {}
     for login in LOGINS:
@@ -138,7 +145,8 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m agentguard.cli.db")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser(
-        "bootstrap-logins", help="create or alter the gateway_app and executor_app logins"
+        "bootstrap-logins",
+        help="create or alter the gateway_app, executor_app and console_app logins",
     )
     return parser
 

@@ -17,7 +17,7 @@ from agentguard.console.settings import (
     TIMEZONE_MESSAGE,
     console_config,
 )
-from tests.unit.console.support import ORIGIN, settings
+from tests.unit.console.support import ORIGIN, database_url, settings
 
 DEVELOPMENT_TOKEN = "dev-only-not-a-secret-console-token-0123456"  # noqa: S105 - compose.yaml's
 
@@ -120,6 +120,47 @@ def test_the_development_token_is_known_and_refused_in_prod_only() -> None:
     assert create_app(settings(env="prod")) is not None  # a generated one starts
 
 
+# --- the database URL (TASK-041) ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        None,
+        "",
+        "AGSENTINEL",
+        "postgresql://console_app:AGSENTINEL@db:5432/agentguard",  # no explicit driver
+        "sqlite:///AGSENTINEL",
+        "postgresql+psycopg://db:5432/agentguard",  # no login
+        "postgresql+psycopg://agentguard:AGSENTINEL@db:5432/agentguard",  # the owner
+        "postgresql+psycopg://gateway_app:AGSENTINEL@db:5432/agentguard",
+        "postgresql+psycopg://executor_app:AGSENTINEL@db:5432/agentguard",
+        "postgresql+psycopg://console_app2:AGSENTINEL@db:5432/agentguard",
+        "postgresql+psycopg://console_app:AGSENTINEL@db:5432/agentguard?user=agentguard",
+        "postgresql+psycopg://console_app:AGSENTINEL@db:5432/agentguard?options=-crole%3Dx",
+    ],
+)
+def test_the_database_url_names_the_consoles_own_login_only(url: str | None) -> None:
+    given = None if url is None else SecretStr(url)
+    with pytest.raises(ConfigurationError) as raised:
+        create_app(settings(console_database_url=given))
+    assert str(raised.value) == config.CONSOLE_DATABASE_URL_MESSAGE
+    assert "AGSENTINEL" not in str(raised.value)
+
+
+def test_a_development_database_password_is_refused_in_prod_only() -> None:
+    development = "dev-only-not-a-secret-console-db"  # compose.yaml's
+    assert development in config.KNOWN_DEVELOPMENT_SECRETS
+    url = SecretStr(f"postgresql+psycopg://console_app:{development}@db:5432/agentguard")
+    for env in ("dev", "test"):
+        assert create_app(settings(console_database_url=url, env=env)) is not None
+    with pytest.raises(ConfigurationError) as raised:
+        create_app(settings(console_database_url=url, env="prod"))
+    expected = config.development_secret_message("AGENTGUARD_CONSOLE_DATABASE_URL")
+    assert str(raised.value) == expected
+    assert development not in str(raised.value)
+
+
 @pytest.mark.parametrize("name", ["", "Madrid", "Europe", "Europe/Madrid ", "../etc/passwd", "+1"])
 def test_an_unknown_time_zone_is_refused(name: str) -> None:
     with pytest.raises(ConfigurationError) as raised:
@@ -172,6 +213,7 @@ def started(monkeypatch: pytest.MonkeyPatch) -> list[object]:
     monkeypatch.setattr(serve, "server_config", lambda app, **kwargs: (app, kwargs))
     monkeypatch.setenv("AGENTGUARD_CONSOLE_TOKEN", secrets.token_urlsafe(32))
     monkeypatch.setenv("AGENTGUARD_CONSOLE_ORIGIN", ORIGIN)
+    monkeypatch.setenv("AGENTGUARD_CONSOLE_DATABASE_URL", database_url().get_secret_value())
     return servers
 
 
@@ -190,6 +232,11 @@ def test_the_launcher_starts_the_console(started: list[object]) -> None:
         ("AGENTGUARD_CONSOLE_TOKEN", "AGSENTINEL", config.CONSOLE_TOKEN_MESSAGE),
         ("AGENTGUARD_CONSOLE_TIMEZONE", "AGSENTINEL/Zone", TIMEZONE_MESSAGE),
         ("AGENTGUARD_CONSOLE_GATEWAY_URL", "http://AGSENTINEL/", GATEWAY_URL_MESSAGE),
+        (
+            "AGENTGUARD_CONSOLE_DATABASE_URL",
+            "postgresql+psycopg://AGSENTINEL@db/x",
+            config.CONSOLE_DATABASE_URL_MESSAGE,
+        ),
     ],
 )
 def test_the_launcher_refuses_with_exit_2_and_a_fixed_line(
@@ -211,5 +258,8 @@ def test_the_launcher_refuses_with_exit_2_and_a_fixed_line(
 def test_the_token_is_never_in_a_repr() -> None:
     given = settings()
     assert given.console_token is not None
-    assert given.console_token.get_secret_value() not in repr((given, console_config(given)))
+    assert given.console_database_url is not None
+    shown = repr((given, console_config(given)))
+    assert given.console_token.get_secret_value() not in shown
+    assert given.console_database_url.get_secret_value() not in shown
     assert isinstance(given, Settings)

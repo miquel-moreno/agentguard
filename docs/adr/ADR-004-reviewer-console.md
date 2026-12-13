@@ -1,13 +1,14 @@
 # ADR-004: v0.2 — the reviewer console, audit sealing and the Policy Lab
 
-Status: **Accepted (with Amendments 1 and 2)** · Date: 2026-12-13 · Proposed by: the Tech Lead's
+Status: **Accepted (with Amendments 1, 2 and 3)** · Date: 2026-12-13 · Proposed by: the Tech Lead's
 brief (TASK-037) and the implementer's analysis · Base: `c4d301a` (`v0.1.1`) · Reviewed at
 checkpoint 1 on `51c8fe7`: **APTO CON CORRECCIONES**
 ([result](../audits/2026-12-13_v0.2_design_review_result.md)). Amendment 1 (TASK-038)
 writes the blocking corrections DR-01 to DR-06 into the sections they change; each changed
 paragraph is marked `(Amendment 1, DR-xx)`. DR-07 to DR-14 are acceptance criteria of the
 tasks that implement them (`docs/ROADMAP.md`, "Checkpoint 1 conditions by task").
-Amendment 2 (TASK-039) closes the question of the History filters.
+Amendment 2 (TASK-039) closes the question of the History filters. Amendment 3 (TASK-041) adds
+the purge role and its retention.
 
 Inputs: the external reviewer's vision
 ([`2026-12-12_v0.2_product_vision.md`](../audits/2026-12-12_v0.2_product_vision.md), an
@@ -17,7 +18,8 @@ input and not a decision), the post-release review
 Owner's decisions of 2026-12-12/13, ADR-001, ADR-002 and ADR-003.
 
 Everything below is **planned**, except what `docs/STATUS.md` records as done (the console
-skeleton, TASK-039; the browser tests of that skeleton, TASK-040). Names of tables, routes, roles and modules are the
+skeleton, TASK-039; the browser tests of that skeleton, TASK-040; the reviewer accounts,
+without sign-in, TASK-041). Names of tables, routes, roles and modules are the
 contract the implementing tasks follow; a deviation is an amendment to this ADR.
 
 ## 1. Context
@@ -219,7 +221,8 @@ Sections 6 (accounts and sessions), 12 (sealing), 13 (Policy Lab) and 8 (states)
 
 ## 4. Database roles and grants
 
-Migration `0015_console` creates schema `console`, its tables and two roles.
+Migration `0015_console` creates schema `console`, its tables and two roles (and a third, for
+the purge: Amendment 3).
 
 | Role | Grants (complete list) | Deliberately absent |
 |---|---|---|
@@ -1100,6 +1103,30 @@ Decided by the Tech Lead on 2026-12-13, in the TASK-039 brief.
   list by time. §5 and §7 do not change: they never had either.
 - **`GET /` without a session goes to `/{lang}/sign-in`.** The `/{lang}/` of §7 is the target
   once a session exists (TASK-042).
+
+## Amendment 3 (TASK-041)
+
+From the TASK-041 brief (Tech Lead, 2026-12-13) and its implementation.
+
+- **A third role, `agentguard_console_purge`** (DR-07), created by 0015 next to the two of §4.
+  Complete list: `USAGE` on schema `console`; `SELECT` and `DELETE` on `sessions` and on
+  `sign_in_throttle`. Deliberately absent: everything else, so `accounts`, `security_events`
+  and every table in `public`, `audit_events` included. Only
+  `python -m agentguard.cli.accounts purge [--dry-run]` uses it.
+- **Retention.** The purge deletes sessions revoked or expired more than 7 days ago, and
+  throttle rows without a current block, not updated for 24 hours and below 100 consecutive
+  failures. A hard-stopped row is never purged: only `reset` clears it.
+- **§4, "`DELETE` of expired rows"** for `agentguard_console_admin`: a grant cannot name rows,
+  so the privilege covers every session row. No admin command uses it; the purge has its own
+  role.
+- **A network `console-db`** (internal): `db`, the console and `console-admin`. The console
+  still never joins `backend`, and has no route to the executor.
+- **§6, the order of the password rules:** Unicode NFC and no other change; 15 to 128
+  characters; at most 512 bytes of UTF-8 before hashing; the list of common passwords, the
+  login name and a single repeated character. The list was written for this project. It is
+  **not** a claim of NIST SP 800-63B compliance.
+- **§6, the queue for hashing:** 2 hashes run and at most 8 wait, for 5 seconds at most;
+  anything beyond is refused at once. The limits are per process, and the console runs one.
 
 ## Sources
 Read on 2026-12-13: NIST SP 800-63B-4 (§3.1.1.2 passwords, §3.2.2 rate limiting); RFC 9106

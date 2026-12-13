@@ -11,8 +11,10 @@ from pydantic import SecretStr
 
 from agentguard.cli import db as db_cli
 from agentguard.cli.db import (
+    CONSOLE_LOGIN,
     EXECUTOR_LOGIN,
     GATEWAY_LOGIN,
+    LOGINS,
     BootstrapError,
     required_passwords,
 )
@@ -61,6 +63,8 @@ def test_settings_repr_hides_secrets() -> None:
         executor_token=SecretStr(secret),
         gateway_db_password=SecretStr(secret),
         executor_db_password=SecretStr(secret),
+        console_db_password=SecretStr(secret),
+        console_database_url=SecretStr(secret),
     )
     assert secret not in repr(settings)
     assert secret not in str(settings)
@@ -71,46 +75,52 @@ def test_settings_repr_hides_secrets() -> None:
 GOOD = "dev-only-not-a-secret-0123"
 
 
-def _settings(gateway: str | None, executor: str | None) -> Settings:
+def _settings(gateway: str | None, executor: str | None, console: str | None = GOOD) -> Settings:
     return Settings(
         gateway_db_password=None if gateway is None else SecretStr(gateway),
         executor_db_password=None if executor is None else SecretStr(executor),
+        console_db_password=None if console is None else SecretStr(console),
     )
 
 
 def test_logins_are_the_fixed_service_users() -> None:
     assert (GATEWAY_LOGIN.name, GATEWAY_LOGIN.group) == ("gateway_app", "agentguard_gateway")
     assert (EXECUTOR_LOGIN.name, EXECUTOR_LOGIN.group) == ("executor_app", "agentguard_executor")
+    assert (CONSOLE_LOGIN.name, CONSOLE_LOGIN.group) == ("console_app", "agentguard_console")
+    assert LOGINS == (GATEWAY_LOGIN, EXECUTOR_LOGIN, CONSOLE_LOGIN)
 
 
-def test_required_passwords_returns_both() -> None:
-    passwords = required_passwords(_settings(GOOD, GOOD + "x"))
+def test_required_passwords_returns_all_three() -> None:
+    passwords = required_passwords(_settings(GOOD, GOOD + "x", GOOD + "y"))
     assert {k: v.get_secret_value() for k, v in passwords.items()} == {
         "gateway_app": GOOD,
         "executor_app": GOOD + "x",
+        "console_app": GOOD + "y",
     }
 
 
 @pytest.mark.parametrize(
-    ("gateway", "executor", "env_var"),
+    ("gateway", "executor", "console", "env_var"),
     [
-        (None, GOOD, "AGENTGUARD_GATEWAY_DB_PASSWORD"),
-        (GOOD, None, "AGENTGUARD_EXECUTOR_DB_PASSWORD"),
-        ("short-pw", GOOD, "AGENTGUARD_GATEWAY_DB_PASSWORD"),
-        (GOOD, "has space in the password", "AGENTGUARD_EXECUTOR_DB_PASSWORD"),
-        (GOOD, "quote'in-the-password-123", "AGENTGUARD_EXECUTOR_DB_PASSWORD"),
-        ("p@ss:word/with-url-chars", GOOD, "AGENTGUARD_GATEWAY_DB_PASSWORD"),
-        ("x" * 129, GOOD, "AGENTGUARD_GATEWAY_DB_PASSWORD"),
+        (None, GOOD, GOOD, "AGENTGUARD_GATEWAY_DB_PASSWORD"),
+        (GOOD, None, GOOD, "AGENTGUARD_EXECUTOR_DB_PASSWORD"),
+        (GOOD, GOOD, None, "AGENTGUARD_CONSOLE_DB_PASSWORD"),
+        ("short-pw", GOOD, GOOD, "AGENTGUARD_GATEWAY_DB_PASSWORD"),
+        (GOOD, "has space in the password", GOOD, "AGENTGUARD_EXECUTOR_DB_PASSWORD"),
+        (GOOD, "quote'in-the-password-123", GOOD, "AGENTGUARD_EXECUTOR_DB_PASSWORD"),
+        (GOOD, GOOD, "quote'in-the-password-123", "AGENTGUARD_CONSOLE_DB_PASSWORD"),
+        ("p@ss:word/with-url-chars", GOOD, GOOD, "AGENTGUARD_GATEWAY_DB_PASSWORD"),
+        ("x" * 129, GOOD, GOOD, "AGENTGUARD_GATEWAY_DB_PASSWORD"),
     ],
 )
 def test_unusable_password_is_refused_without_echoing_it(
-    gateway: str | None, executor: str | None, env_var: str
+    gateway: str | None, executor: str | None, console: str | None, env_var: str
 ) -> None:
     with pytest.raises(BootstrapError) as excinfo:
-        required_passwords(_settings(gateway, executor))
+        required_passwords(_settings(gateway, executor, console))
     message = str(excinfo.value)
     assert env_var in message
-    for value in (gateway, executor):
+    for value in (gateway, executor, console):
         if value is not None:
             assert value not in message
 
@@ -120,6 +130,7 @@ def test_main_without_passwords_fails_before_connecting(
 ) -> None:
     monkeypatch.delenv("AGENTGUARD_GATEWAY_DB_PASSWORD", raising=False)
     monkeypatch.delenv("AGENTGUARD_EXECUTOR_DB_PASSWORD", raising=False)
+    monkeypatch.delenv("AGENTGUARD_CONSOLE_DB_PASSWORD", raising=False)
 
     def no_engine(_settings: Settings) -> None:
         raise AssertionError("must not connect without passwords")

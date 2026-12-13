@@ -278,12 +278,16 @@ def test_a_malformed_id_is_the_same_404(app: ConsoleApp) -> None:
 
 
 def test_healthz_and_readyz(app: ConsoleApp) -> None:
-    from tests.unit.console.support import FakeGatewayProbe
+    from tests.unit.console.support import FakeDatabase, FakeGatewayProbe
 
     assert call(app, "GET", "/healthz").text == '{"status":"ok"}'
     assert call(app, "GET", "/readyz").text == '{"status":"ready"}'
-    down = console(probe=FakeGatewayProbe(up=False))
-    answer = call(down, "GET", "/readyz")
-    assert answer.status == 503
-    assert answer.one("content-type") == "application/problem+json"
-    assert call(down, "GET", "/healthz").status == 200  # liveness does no I/O
+    bodies = set()
+    for gateway, database in ((False, True), (True, False), (False, False)):
+        down = console(probe=FakeGatewayProbe(up=gateway), database=FakeDatabase(up=database))
+        answer = call(down, "GET", "/readyz")
+        assert answer.status == 503
+        assert answer.one("content-type") == "application/problem+json"
+        assert call(down, "GET", "/healthz").status == 200  # liveness does no I/O
+        bodies.add(answer.text)
+    assert len(bodies) == 1  # it never says which one failed

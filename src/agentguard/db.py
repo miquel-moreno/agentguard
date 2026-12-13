@@ -6,7 +6,7 @@ from typing import Protocol
 from fastapi import Request
 from sqlalchemy import Engine, create_engine, text
 
-from agentguard.config import Settings
+from agentguard.config import Settings, require_console_database_url
 
 ENGINE_LOGGING_NAME = "agentguard"
 ENGINE_LOGGER = f"sqlalchemy.engine.Engine.{ENGINE_LOGGING_NAME}"
@@ -20,6 +20,13 @@ def build_engine(settings: Settings) -> Engine:
 def build_admin_engine(settings: Settings) -> Engine:
     """Engine for migrations, the seed and operator CLIs (AGENTGUARD_ADMIN_DATABASE_URL)."""
     return _engine(settings.admin_database_url, settings)
+
+
+def build_console_engine(settings: Settings) -> Engine:
+    """Engine for the reviewer console's own login, `console_app`
+    (AGENTGUARD_CONSOLE_DATABASE_URL; TASK-041). The only engine the console may build:
+    it reads neither of the other two URLs, and refuses a URL of any other login."""
+    return _engine(require_console_database_url(settings).get_secret_value(), settings)
 
 
 def _engine(url: str, settings: Settings) -> Engine:

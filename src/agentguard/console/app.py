@@ -8,6 +8,7 @@ the fixed error pages, the routes. The routes are exactly the implemented rows o
 `routes_matrix.ROUTE_MATRIX`. There is no API documentation route and debug is never on.
 """
 
+import asyncio
 from typing import Final
 
 from starlette.exceptions import HTTPException
@@ -34,6 +35,7 @@ from agentguard.console.routes_matrix import safe_next
 from agentguard.console.session import SessionLookup, no_session
 from agentguard.console.settings import ConsoleConfig, console_config
 from agentguard.console.static_files import StaticFiles
+from agentguard.console.store import ConsoleDatabase, console_store
 from agentguard.correlation import get_logger
 
 logger = get_logger(__name__)
@@ -45,7 +47,7 @@ _NOT_READY: Final = {
     "type": "about:blank",
     "title": "Service Unavailable",
     "status": 503,
-    "detail": "The gateway is not reachable.",
+    "detail": "The gateway or the database is not reachable.",
 }
 
 
@@ -55,11 +57,13 @@ class ConsoleApp(GuardedFastAPIBase):
         config: ConsoleConfig,
         *,
         gateway_probe: GatewayProbe,
+        database: ConsoleDatabase,
         session_lookup: SessionLookup,
     ) -> None:
         self.static_files = StaticFiles.load()
         self.pages = Pages(self.static_files)
         self.gateway_probe = gateway_probe
+        self.database = database
         self.session_lookup = session_lookup
         super().__init__(
             title="Actarven console",
@@ -136,7 +140,9 @@ class ConsoleApp(GuardedFastAPIBase):
         return JSONResponse({"status": "ok"})
 
     async def readyz(self, _request: Request) -> Response:
-        if await self.gateway_probe.reachable():
+        """The gateway and the console's database login both answer (2 s each, at once). The
+        answer does not say which one failed; the log does."""
+        if all(await asyncio.gather(self.gateway_probe.reachable(), self.database.reachable())):
             return JSONResponse({"status": "ready"})
         return JSONResponse(_NOT_READY, 503, media_type="application/problem+json")
 
@@ -145,9 +151,16 @@ def create_app(
     settings: Settings | None = None,
     *,
     gateway_probe: GatewayProbe | None = None,
+    database: ConsoleDatabase | None = None,
     session_lookup: SessionLookup = no_session,
 ) -> ConsoleApp:
     """The console. Refuses a bad configuration with ConfigurationError (exit 2)."""
-    config = console_config(settings if settings is not None else Settings())
+    resolved = settings if settings is not None else Settings()
+    config = console_config(resolved)
     probe = gateway_probe if gateway_probe is not None else HttpGatewayProbe(config.gateway_url)
-    return ConsoleApp(config, gateway_probe=probe, session_lookup=session_lookup)
+    return ConsoleApp(
+        config,
+        gateway_probe=probe,
+        database=database if database is not None else console_store(resolved),
+        session_lookup=session_lookup,
+    )

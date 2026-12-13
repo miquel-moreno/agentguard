@@ -10,6 +10,8 @@ transaction can do only what that role may:
 | `agentguard.cli.keys`        | `agentguard_key_admin`    | 0013            |
 | `agentguard.cli.revoke`      | `agentguard_policy_admin` | 0003, 0009      |
 | `agentguard.cli.reconcile`   | `agentguard_gateway`      | 0003, 0005-0007 |
+| `agentguard.cli.accounts`    | `agentguard_console_admin`| 0015            |
+| `… accounts purge`           | `agentguard_console_purge`| 0015            |
 
 `agentguard.cli.db` (bootstrap-logins), `agentguard.seed` and Alembic stay the owner:
 schema and setup operations, run only by a human.
@@ -37,6 +39,8 @@ AUDITOR_ROLE: Final = "agentguard_auditor"
 KEY_ADMIN_ROLE: Final = "agentguard_key_admin"
 POLICY_ADMIN_ROLE: Final = "agentguard_policy_admin"
 GATEWAY_ROLE: Final = "agentguard_gateway"
+CONSOLE_ADMIN_ROLE: Final = "agentguard_console_admin"
+CONSOLE_PURGE_ROLE: Final = "agentguard_console_purge"
 
 CLI_ROLES: Mapping[str, str] = MappingProxyType(
     {
@@ -44,6 +48,8 @@ CLI_ROLES: Mapping[str, str] = MappingProxyType(
         "keys": KEY_ADMIN_ROLE,
         "revoke": POLICY_ADMIN_ROLE,
         "reconcile": GATEWAY_ROLE,
+        "accounts": CONSOLE_ADMIN_ROLE,
+        "accounts purge": CONSOLE_PURGE_ROLE,
     }
 )
 
@@ -54,6 +60,8 @@ SET_ROLE: Mapping[str, TextClause] = MappingProxyType(
         KEY_ADMIN_ROLE: text("SET LOCAL ROLE agentguard_key_admin"),
         POLICY_ADMIN_ROLE: text("SET LOCAL ROLE agentguard_policy_admin"),
         GATEWAY_ROLE: text("SET LOCAL ROLE agentguard_gateway"),
+        CONSOLE_ADMIN_ROLE: text("SET LOCAL ROLE agentguard_console_admin"),
+        CONSOLE_PURGE_ROLE: text("SET LOCAL ROLE agentguard_console_purge"),
     }
 )
 

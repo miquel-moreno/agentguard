@@ -30,7 +30,12 @@ APP_ROLES = (GATEWAY, EXECUTOR, POLICY_ADMIN)
 AUDITOR = "agentguard_auditor"
 KEY_ADMIN = "agentguard_key_admin"
 OPERATOR_ROLES = (AUDITOR, KEY_ADMIN)
-ALL_ROLES = (*APP_ROLES, *OPERATOR_ROLES)
+# The reviewer console's roles (0015, TASK-041).
+CONSOLE = "agentguard_console"
+CONSOLE_ADMIN = "agentguard_console_admin"
+CONSOLE_PURGE = "agentguard_console_purge"
+CONSOLE_ROLES = (CONSOLE, CONSOLE_ADMIN, CONSOLE_PURGE)
+ALL_ROLES = (*APP_ROLES, *OPERATOR_ROLES, *CONSOLE_ROLES)
 
 # Every application table at head: the 0002 core schema, api_credentials (0004),
 # action_requests (0005), execution_grants (0006) and approvals (0007).

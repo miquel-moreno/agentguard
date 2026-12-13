@@ -56,9 +56,10 @@ USER app
 CMD ["python", "-m", "agentguard_agent"]
 
 # ---- console: the reviewer console (ADR-004 §3, TASK-039), non-root ----
-# The project's dependencies plus the uv group `console` (the template engine), never
-# `dev`. No migrations: the console is not an operator tool. Its templates and static
-# files are part of the installed package.
+# The project's dependencies plus the uv group `console` (the template engine and the
+# password hashing), never `dev`. No migrations. Its templates, static files and list of
+# common passwords are part of the installed package. The one-shot `console-admin` service
+# (TASK-041) runs the account CLI from this image.
 FROM base AS console
 RUN uv sync --frozen --no-dev --group console --no-install-project
 COPY src ./src

@@ -29,6 +29,7 @@ from sqlalchemy import Connection, Engine, create_engine, event, text
 
 from agentguard.auth.keys import parse_key
 from agentguard.auth.principal import PRINCIPAL_NAME_PATTERN
+from agentguard.cli import accounts as accounts_cli
 from agentguard.cli import audit as audit_cli
 from agentguard.cli import keys as keys_cli
 from agentguard.cli import reconcile as reconcile_cli
@@ -38,6 +39,8 @@ from agentguard.persistence.roles import CLI_ROLES, ROLE_REFUSED_MESSAGE
 from tests.integration.dbutil import (
     AUDITOR,
     CHECK_VIOLATION,
+    CONSOLE_ADMIN,
+    CONSOLE_PURGE,
     GATEWAY,
     INSUFFICIENT_PRIVILEGE,
     KEY_ADMIN,
@@ -50,7 +53,7 @@ from tests.integration.dbutil import (
 )
 from tests.integration.invariants import assert_global_invariants
 from tests.integration.revocation_support import authorized, pending_approval, succeeded
-from tests.integration.services import Tenant, make_tenant, request_state
+from tests.integration.services import Tenant, make_reviewer, make_tenant, request_state
 
 pytestmark = pytest.mark.integration
 
@@ -61,6 +64,8 @@ _OUT_OF_GRANT = {
     KEY_ADMIN: "SELECT 1 FROM orders LIMIT 1",
     POLICY_ADMIN: "SELECT 1 FROM refunds LIMIT 1",
     GATEWAY: "SELECT 1 FROM alembic_version LIMIT 1",
+    CONSOLE_ADMIN: "SELECT password_hash FROM console.accounts LIMIT 1",
+    CONSOLE_PURGE: "SELECT id FROM console.accounts LIMIT 1",
 }
 
 
@@ -137,6 +142,8 @@ def test_the_cli_role_table_is_the_migrations() -> None:
         "keys": KEY_ADMIN,
         "revoke": POLICY_ADMIN,
         "reconcile": GATEWAY,
+        "accounts": CONSOLE_ADMIN,
+        "accounts purge": CONSOLE_PURGE,
     }
 
 
@@ -237,6 +244,29 @@ def test_i1_reconcile_runs_as_the_gateway(
     assert_global_invariants(module_engine, tenant.slug, tenant.tenant_id)
 
 
+def test_i1_the_account_commands_run_as_their_two_roles(
+    module_engine: Engine,
+    tenant: Tenant,
+    role_probe: _RoleProbe,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    make_reviewer(module_engine, tenant, "reviewer-roles")
+    target = ["--tenant", tenant.slug, "--login", tenant.slug, "--operator", "ops.alice"]
+    for argv, role in (
+        (["create", *target, "--reviewer", "reviewer-roles"], CONSOLE_ADMIN),
+        (["reset", *target], CONSOLE_ADMIN),
+        (["disable", *target], CONSOLE_ADMIN),
+        (["purge", "--dry-run"], CONSOLE_PURGE),
+        (["purge"], CONSOLE_PURGE),
+    ):
+        role_probe.effective.clear()
+        role_probe.denied.clear()
+        assert accounts_cli.main(argv, engine=module_engine) == accounts_cli.EXIT_OK, argv[0]
+        _assert_ran_as(role_probe, role)
+    capsys.readouterr()
+    assert_global_invariants(module_engine, tenant.slug, tenant.tenant_id)
+
+
 # --- I1: fail closed on a real database -------------------------------------------------------
 
 
@@ -251,11 +281,13 @@ def test_i1_a_login_that_may_not_take_the_role_is_refused_before_anything_runs(
     module_engine: Engine,
     gateway_engine: Engine,
     executor_engine: Engine,
+    console_engine: Engine,
     tenant: Tenant,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """gateway_app is a member of agentguard_gateway only, executor_app of
-    agentguard_executor only: SET ROLE to any other role is 42501."""
+    agentguard_executor only, console_app of agentguard_console only: SET ROLE to any
+    other role is 42501."""
     action = pending_approval(gateway_engine, tenant)
     capsys.readouterr()
     with module_engine.connect() as connection:
@@ -278,6 +310,12 @@ def test_i1_a_login_that_may_not_take_the_role_is_refused_before_anything_runs(
     ]
     _refused(capsys, revoke_cli.main(revoke, engine=gateway_engine))
     _refused(capsys, reconcile_cli.main(["run", "--tenant", tenant.slug], engine=executor_engine))
+    target = ["--tenant", tenant.slug, "--login", "ops.console", "--operator", "ops.alice"]
+    _refused(capsys, accounts_cli.main(["reset", *target], engine=gateway_engine))
+    _refused(capsys, accounts_cli.main(["purge"], engine=gateway_engine))
+    # Not even the console's own login may act as the account CLI.
+    _refused(capsys, accounts_cli.main(["reset", *target], engine=console_engine))
+    _refused(capsys, accounts_cli.main(["purge"], engine=console_engine))
 
     with module_engine.connect() as connection:
         after = connection.execute(text("SELECT count(*) FROM audit_events")).scalar_one()

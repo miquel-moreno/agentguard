@@ -39,10 +39,12 @@ dev = [
 agent = [
     "anthropic==2.20.0",
 ]
-# The reviewer console (src/agentguard/console, ADR-004 §3, TASK-039). Exact pin. Only the
-# `console` image installs it (`--no-dev --group console`); never the gateway, executor or
-# agent image. Form bodies are parsed with the standard library: no multipart package.
+# The reviewer console (src/agentguard/console, ADR-004 §3, TASK-039) and its account CLI
+# (`console-admin`, TASK-041: Argon2id). Exact pins. Only the `console` image installs it
+# (`--no-dev --group console`); never the gateway, executor, agent or browser image. Form
+# bodies are parsed with the standard library: no multipart package.
 console = [
+    "argon2-cffi==25.1.0",
     "jinja2==3.1.6",
 ]
 # The browser tests (tests/browser, ADR-004 §15, TASK-040). Exact pins: Playwright's version

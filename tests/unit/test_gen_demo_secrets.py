@@ -41,6 +41,7 @@ SECRET_NAMES = (
     "POSTGRES_PASSWORD",
     "AGENTGUARD_GATEWAY_DB_PASSWORD",
     "AGENTGUARD_EXECUTOR_DB_PASSWORD",
+    "AGENTGUARD_CONSOLE_DB_PASSWORD",
     "AGENTGUARD_EXECUTOR_TOKEN",
     "AGENTGUARD_CONSOLE_TOKEN",
 )
@@ -111,8 +112,15 @@ def test_the_generated_values_pass_the_prod_check(tmp_path: Path) -> None:
             f"{values['AGENTGUARD_GATEWAY_DB_PASSWORD']}@db:5432/agentguard",
             "gateway_db_password": SecretStr(values["AGENTGUARD_GATEWAY_DB_PASSWORD"]),
             "executor_db_password": SecretStr(values["AGENTGUARD_EXECUTOR_DB_PASSWORD"]),
+            "console_db_password": SecretStr(values["AGENTGUARD_CONSOLE_DB_PASSWORD"]),
+            "console_database_url": SecretStr(
+                "postgresql+psycopg://console_app:"
+                f"{values['AGENTGUARD_CONSOLE_DB_PASSWORD']}@db:5432/agentguard"
+            ),
         }
     )
+    config.refuse_development_secrets(settings, config.CONSOLE_DATABASE_SECRETS)
+    assert config.require_console_database_url(settings) is settings.console_database_url
     config.refuse_development_secrets(settings, config.SERVICE_SECRETS)
     config.refuse_development_secrets(settings, config.LOGIN_SECRETS)
     config.refuse_development_secrets(settings, config.CONSOLE_SECRETS)

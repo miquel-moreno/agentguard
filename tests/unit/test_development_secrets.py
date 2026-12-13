@@ -80,7 +80,9 @@ def test_the_rule() -> None:
     assert config.LOGIN_SECRETS == (
         "AGENTGUARD_GATEWAY_DB_PASSWORD",
         "AGENTGUARD_EXECUTOR_DB_PASSWORD",
+        "AGENTGUARD_CONSOLE_DB_PASSWORD",
     )
+    assert config.CONSOLE_DATABASE_SECRETS == ("AGENTGUARD_CONSOLE_DATABASE_URL",)
 
 
 # --- the values refused, per secret -------------------------------------------------------
@@ -169,14 +171,32 @@ def test_the_check_itself_accepts_everything_outside_prod(env: str) -> None:
                 "database_url": _url(value),
                 "gateway_db_password": SecretStr(value),
                 "executor_db_password": SecretStr(value),
+                "console_db_password": SecretStr(value),
+                "console_database_url": SecretStr(_url(value, login="console_app")),
             }
         )
         config.refuse_development_secrets(settings, config.SERVICE_SECRETS)
         config.refuse_development_secrets(settings, config.LOGIN_SECRETS)
+        config.refuse_development_secrets(settings, config.CONSOLE_DATABASE_SECRETS)
+
+
+@pytest.mark.parametrize("value", PASSWORD_VALUES)
+def test_prod_refuses_a_development_password_in_the_consoles_url(value: str) -> None:
+    url = SecretStr(_url(value, login="console_app"))
+    settings = Settings.model_validate({"env": "prod", "console_database_url": url})
+    with pytest.raises(config.ConfigurationError) as raised:
+        config.refuse_development_secrets(settings, config.CONSOLE_DATABASE_SECRETS)
+    expected = config.development_secret_message("AGENTGUARD_CONSOLE_DATABASE_URL")
+    assert str(raised.value) == expected
+    assert value not in str(raised.value)
 
 
 def test_the_message_is_fixed_per_setting() -> None:
-    for name in (*config.SERVICE_SECRETS, *config.LOGIN_SECRETS):
+    for name in (
+        *config.SERVICE_SECRETS,
+        *config.LOGIN_SECRETS,
+        *config.CONSOLE_DATABASE_SECRETS,
+    ):
         message = config.development_secret_message(name)
         assert name in message and "AGENTGUARD_ENV=prod" in message
 
@@ -194,9 +214,7 @@ def no_database(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.usefixtures("no_database")
 @pytest.mark.parametrize("value", PASSWORD_VALUES)
-@pytest.mark.parametrize(
-    "variable", ["AGENTGUARD_GATEWAY_DB_PASSWORD", "AGENTGUARD_EXECUTOR_DB_PASSWORD"]
-)
+@pytest.mark.parametrize("variable", config.LOGIN_SECRETS)
 def test_bootstrap_refuses_a_development_password_in_prod(
     variable: str,
     value: str,
@@ -212,6 +230,7 @@ def test_bootstrap_refuses_a_development_password_in_prod(
     )
     monkeypatch.setenv("AGENTGUARD_GATEWAY_DB_PASSWORD", GOOD_LOGIN_VALUE)
     monkeypatch.setenv("AGENTGUARD_EXECUTOR_DB_PASSWORD", GOOD_LOGIN_VALUE + "x")
+    monkeypatch.setenv("AGENTGUARD_CONSOLE_DB_PASSWORD", GOOD_LOGIN_VALUE + "y")
     monkeypatch.setenv(variable, value)
 
     code = db_cli.main(["bootstrap-logins"])
@@ -230,10 +249,12 @@ def test_bootstrap_accepts_the_compose_passwords_outside_prod(env: str) -> None:
             "env": env,
             "gateway_db_password": SecretStr("dev-only-not-a-secret-gateway-db"),
             "executor_db_password": SecretStr("dev-only-not-a-secret-executor-db"),
+            "console_db_password": SecretStr("dev-only-not-a-secret-console-db"),
         }
     )
     config.refuse_development_secrets(settings, config.LOGIN_SECRETS)
-    assert set(db_cli.required_passwords(settings)) == {"gateway_app", "executor_app"}
+    logins = {"gateway_app", "executor_app", "console_app"}
+    assert set(db_cli.required_passwords(settings)) == logins
 
 
 def test_bootstrap_accepts_non_development_passwords_in_prod() -> None:
@@ -242,6 +263,7 @@ def test_bootstrap_accepts_non_development_passwords_in_prod() -> None:
             "env": "prod",
             "gateway_db_password": SecretStr(GOOD_LOGIN_VALUE),
             "executor_db_password": SecretStr(GOOD_LOGIN_VALUE + "x"),
+            "console_db_password": SecretStr(GOOD_LOGIN_VALUE + "y"),
         }
     )
     config.refuse_development_secrets(settings, config.LOGIN_SECRETS)

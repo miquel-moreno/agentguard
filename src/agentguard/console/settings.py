@@ -13,6 +13,8 @@ its value; the launcher prints it and exits 2.
 - AGENTGUARD_CONSOLE_GATEWAY_URL: `http://<service>:<port>`, where `<service>` is one DNS
   label that starts with a letter: a name on the internal network, never an address, a
   public domain, `localhost` or a URL with credentials.
+- AGENTGUARD_CONSOLE_DATABASE_URL: a URL of the login `console_app` and of no other one
+  (TASK-041); a development password is refused with AGENTGUARD_ENV=prod.
 """
 
 import re
@@ -23,12 +25,14 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import SecretStr
 
 from agentguard.config import (
+    CONSOLE_DATABASE_SECRETS,
     CONSOLE_SECRETS,
     ConfigurationError,
     Settings,
     refuse_debug_outside_dev_or_test,
     refuse_development_secrets,
     refuse_test_hooks_outside_test,
+    require_console_database_url,
     require_console_token,
 )
 
@@ -85,8 +89,9 @@ def console_config(settings: Settings) -> ConsoleConfig:
     """The validated configuration, or ConfigurationError."""
     refuse_test_hooks_outside_test(settings)
     refuse_debug_outside_dev_or_test(settings)
-    refuse_development_secrets(settings, CONSOLE_SECRETS)
+    refuse_development_secrets(settings, (*CONSOLE_SECRETS, *CONSOLE_DATABASE_SECRETS))
     token = require_console_token(settings)
+    require_console_database_url(settings)  # `console.store` reads it from the settings
     host = _origin_host(settings.console_origin)
     return ConsoleConfig(
         origin=f"http://{host}",

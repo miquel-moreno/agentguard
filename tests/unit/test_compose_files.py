@@ -3,8 +3,9 @@ compose.demo.yaml, parsed as YAML (PyYAML's `yaml.safe_load`; TASK-021 replaced 
 TASK-020 subset reader, with the same expectations). TASK-031 (ADR-003 D6, Amendment 3):
 the agent's cage.
 
-- networks: db, migrate and executor on `backend` only; the gateway on `backend` and
-  `frontend` (and, in the demo, `agent-net`); nobody else on `frontend`. In the demo:
+- networks: migrate and executor on `backend` only; db there and on `console-db`; the
+  gateway on `backend` and `frontend` (and, in the demo, `agent-net`); nobody else on
+  `frontend`. In the demo:
   `agent-net` (internal) holds exactly the gateway, the sandbox and the egress proxy;
   `egress` (not internal) holds the egress proxy only; the sandbox is on `agent-net`
   only;
@@ -24,8 +25,12 @@ the agent's cage.
 - the base: AGENTGUARD_ENV=dev set explicitly on the runtime services (follow-up 4);
 - TASK-039 (ADR-004 §3, Amendment 1 DR-01 and DR-10): the reviewer console. Published on
   exactly `127.0.0.1:8002`, hardened like the sandbox, on `console-front` (not internal, it
-  alone) and `console-gw` (internal, with the gateway and the test runner) and on nothing
-  else; no database URL and no executor token in its environment;
+  alone), `console-gw` (internal, with the gateway and the test runner) and, since TASK-041,
+  `console-db` (internal, with the database and `console-admin`), and on nothing else; the
+  only database URL in its environment is its own login's, and no executor token;
+- TASK-041 (ADR-004 §3, §6): `console-admin`, the account CLI. Profile `tools` only, the
+  console's image and hardening, no port, on `console-db` only, with the owner URL and no
+  other secret;
 - TASK-040 (ADR-004 §15, DR-10): the browser tests. Profile `browser` only, in the console's
   network namespace and on no network, hardened like the console, no port, no mount, and an
   environment without a secret.
@@ -45,6 +50,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SANDBOX = "agent-sandbox"
 PROXY = "egress-proxy"
 CONSOLE = "console"
+CONSOLE_ADMIN = "console-admin"
 BROWSER = "browser"
 JOURNAL_VOLUME = "agent-journal"
 # The cage (TASK-031) and the console (TASK-039): network -> (internal, members in the
@@ -56,6 +62,7 @@ DEMO_NETWORKS: dict[str, tuple[bool, set[str]]] = {
     "egress": (False, {PROXY}),
     "console-front": (False, {CONSOLE}),
     "console-gw": (True, {CONSOLE, "app", "tests"}),
+    "console-db": (True, {CONSOLE, CONSOLE_ADMIN, "db"}),
 }
 HARDENING_ABSENT = (
     "ports",
@@ -136,15 +143,17 @@ def _strings(value: object) -> list[str]:
 
 def test_base_networks() -> None:
     services = _services(_base())
-    assert services["db"]["networks"] == ["backend"]
+    assert services["db"]["networks"] == ["backend", "console-db"]
     assert services["migrate"]["networks"] == ["backend"]
     assert services["executor"]["networks"] == ["backend"]
     assert services["app"]["networks"] == ["backend", "frontend", "console-gw"]
-    assert services[CONSOLE]["networks"] == ["console-front", "console-gw"]
+    assert services[CONSOLE]["networks"] == ["console-front", "console-gw", "console-db"]
+    assert services[CONSOLE_ADMIN]["networks"] == ["console-db"]
     assert services["tests"]["networks"] == ["backend", "console-gw"]
     assert services["tests"]["profiles"] == ["test"]  # never part of a running stack
     assert _base()["networks"]["backend"] == {"internal": True}
     assert _base()["networks"]["console-gw"] == {"internal": True}
+    assert _base()["networks"]["console-db"] == {"internal": True}
     on_frontend = {n for n, s in services.items() if "frontend" in s.get("networks", [])}
     assert on_frontend == {"app"}
 
@@ -167,8 +176,12 @@ def test_the_demo_network_membership_is_exactly_the_cage_table() -> None:
         assert (networks[network] or {}).get("internal", False) is internal, network
         on_it = {n for n in names if network in _merged(n).get("networks", [])}
         assert on_it == members, network
-    for name in ("db", "executor", "migrate"):
+    for name in ("executor", "migrate"):
         assert _merged(name)["networks"] == ["backend"]
+    # The database is on internal networks only, none of them the agent's.
+    assert _merged("db")["networks"] == ["backend", "console-db"]
+    assert all(DEMO_NETWORKS[network][0] for network in _merged("db")["networks"])
+    assert set(_merged("db")["networks"]).isdisjoint(_merged(SANDBOX)["networks"])
 
 
 def test_only_the_gateway_is_on_frontend_in_the_demo() -> None:
@@ -216,11 +229,62 @@ def test_the_console_hardening() -> None:
     ]
 
 
-def test_the_console_is_on_no_network_of_the_agent_the_executor_or_the_database() -> None:
+def test_the_console_is_on_no_network_of_the_agent_or_the_executor() -> None:
     networks = set(_merged(CONSOLE)["networks"])
-    assert networks == {"console-front", "console-gw"}
-    for other in ("db", "executor", "migrate", SANDBOX, PROXY):
+    assert networks == {"console-front", "console-gw", "console-db"}
+    for other in ("executor", "migrate", SANDBOX, PROXY):
         assert networks.isdisjoint(_merged(other)["networks"]), other
+    assert networks & set(_merged("db")["networks"]) == {"console-db"}
+
+
+def test_the_console_waits_for_the_migrations_and_its_login() -> None:
+    assert _merged(CONSOLE)["depends_on"] == {
+        "migrate": {"condition": "service_completed_successfully"},
+        "app": {"condition": "service_started"},
+    }
+
+
+# --- the account CLI's container (TASK-041) -----------------------------------------------
+
+
+def test_console_admin_is_a_hardened_one_shot_outside_the_stack() -> None:
+    admin = _merged(CONSOLE_ADMIN)
+    assert admin["build"] == {"context": ".", "target": "console"}  # it hashes passwords
+    assert admin["profiles"] == ["tools"]  # never started by `up`
+    assert admin["restart"] == "no"
+    assert admin["user"] == "10001:10001"
+    assert admin["read_only"] is True
+    assert admin["tmpfs"] == ["/tmp"]  # noqa: S108 - the tmpfs mount under test
+    assert admin["cap_drop"] == ["ALL"]
+    assert admin["security_opt"] == ["no-new-privileges:true"]
+    assert "volumes" not in admin
+    for absent in HARDENING_ABSENT:
+        assert absent not in admin, absent
+    # Never `migrate`: an account command must not run the migrations and the seed again.
+    assert admin["depends_on"] == {"db": {"condition": "service_healthy"}}
+    # Started without a command it changes nothing.
+    assert admin["command"] == ["python", "-m", "agentguard.cli.accounts", "--help"]
+    for document in (_base(), _demo()):
+        for name, service in _services(document).items():
+            assert CONSOLE_ADMIN not in service.get("depends_on", {}), name
+
+
+def test_console_admin_reaches_the_database_only() -> None:
+    networks = set(_merged(CONSOLE_ADMIN)["networks"])
+    assert networks == {"console-db"}
+    for other in ("app", "executor", "migrate", SANDBOX, PROXY):
+        assert networks.isdisjoint(_merged(other)["networks"]), other
+
+
+def test_console_admin_has_the_owner_url_and_no_other_secret() -> None:
+    environment = _merged(CONSOLE_ADMIN)["environment"]
+    owner = _merged("migrate")["environment"]["AGENTGUARD_ADMIN_DATABASE_URL"]
+    assert environment == {
+        "AGENTGUARD_ADMIN_DATABASE_URL": owner,
+        "AGENTGUARD_DEBUG": "false",
+        "AGENTGUARD_ENV": "prod",
+    }
+    assert set(_services(_base())[CONSOLE_ADMIN]["environment"]) == set(environment)
 
 
 def test_the_console_environment_is_exactly_its_own_settings() -> None:
@@ -229,11 +293,38 @@ def test_the_console_environment_is_exactly_its_own_settings() -> None:
         "AGENTGUARD_CONSOLE_ORIGIN": "http://127.0.0.1:8002",  # the published address
         "AGENTGUARD_CONSOLE_TOKEN": "${AGENTGUARD_CONSOLE_TOKEN:?missing}",
         "AGENTGUARD_CONSOLE_GATEWAY_URL": "http://app:8000",
+        # Its own login, never the owner's URL (TASK-041).
+        "AGENTGUARD_CONSOLE_DATABASE_URL": (
+            "postgresql+psycopg://console_app:${AGENTGUARD_CONSOLE_DB_PASSWORD:?missing}"
+            "@db:5432/${POSTGRES_DB:?missing}"
+        ),
         "AGENTGUARD_CONSOLE_TIMEZONE": "Europe/Madrid",
         "AGENTGUARD_DEBUG": "false",
         "AGENTGUARD_ENV": "prod",
     }
     assert set(_services(_base())[CONSOLE]["environment"]) == set(environment)
+
+
+def test_the_consoles_login_password_is_where_it_is_set_and_used_only() -> None:
+    for document in (_base(), _demo()):
+        holders = {
+            name
+            for name, service in _services(document).items()
+            if any(
+                "AGENTGUARD_CONSOLE_DB_PASSWORD" in text
+                for text in _strings(service.get("environment", {}))
+            )
+        }
+        assert holders - {"tests"} == {"migrate", CONSOLE}
+
+
+@pytest.mark.parametrize("script", ["console-browser", "regression-proof-db"])
+def test_the_scripts_unset_every_variable_the_base_interpolates(script: str) -> None:
+    """Both scripts promise compose.yaml's development defaults, whatever the shell has."""
+    text = (ROOT / "scripts" / script).read_text(encoding="utf-8")
+    [listed] = re.findall(r"^COMPOSE_VARIABLES=\(([^)]*)\)", text, flags=re.M)
+    used = {reference.split(":", 1)[0] for reference in _REFERENCE.findall(_base_text())}
+    assert set(listed.split()) == {name for name in used if name.isupper()}
 
 
 def test_the_console_and_the_gateway_share_the_token() -> None:
@@ -423,6 +514,7 @@ def test_every_reference_in_the_overlay_is_required() -> None:
         "POSTGRES_PASSWORD",
         "AGENTGUARD_GATEWAY_DB_PASSWORD",
         "AGENTGUARD_EXECUTOR_DB_PASSWORD",
+        "AGENTGUARD_CONSOLE_DB_PASSWORD",
         "AGENTGUARD_EXECUTOR_TOKEN",
         "AGENTGUARD_CONSOLE_TOKEN",
         "AGENTGUARD_AGENT_KEY",
@@ -433,7 +525,7 @@ def test_every_secret_comes_from_the_env_file(variable: str) -> None:
     assert f"${{{variable}:?missing}}" in _demo_text()
 
 
-@pytest.mark.parametrize("name", ["db", "migrate", "executor", "app", "console"])
+@pytest.mark.parametrize("name", ["db", "migrate", "executor", "app", "console", "console-admin"])
 def test_no_base_secret_default_survives_the_merge(name: str) -> None:
     merged = _merged(name)
     for value in _strings(merged.get("environment", {})):
@@ -446,7 +538,7 @@ def test_no_base_secret_default_survives_the_merge(name: str) -> None:
 # --- environment --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("name", ["app", "executor", "migrate", "console"])
+@pytest.mark.parametrize("name", ["app", "executor", "migrate", "console", "console-admin"])
 def test_the_overlay_runs_prod(name: str) -> None:
     assert _services(_demo())[name]["environment"]["AGENTGUARD_ENV"] == "prod"
 

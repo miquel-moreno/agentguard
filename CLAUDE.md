@@ -143,11 +143,11 @@ FastAPI + PostgreSQL modular monolith. Code in `src/agentguard/`, Alembic migrat
   Public name Actarven at the v0.2 publication (brand only). The evidence clarification
   `docs/evidence/2026-12-12_P4-B3_clarification.md`. v0.1.1 = `c4d301a` (TASK-036).
 
-## v0.2 rules (TASK-037 on; `docs/adr/ADR-004-reviewer-console.md`, Accepted with Amendments 1 and 2)
+## v0.2 rules (TASK-037 on; `docs/adr/ADR-004-reviewer-console.md`, Accepted with Amendments 1, 2 and 3)
 **Console skeleton (TASK-039)**, `src/agentguard/console/`: `python -m agentguard.serve console
 --host 0.0.0.0 --port 8002` (compose service `console`, image target `console`, uv group
-`console`; `http://127.0.0.1:8002/` after `sudo docker compose up -d`, owner). No accounts, data
-or database yet; the sign-in `POST` is a 405 until TASK-042. A route exists only if
+`console`; `http://127.0.0.1:8002/` after `sudo docker compose up -d`, owner). No sign-in or data
+yet; the database is used by `/readyz` only; the sign-in `POST` is a 405 until TASK-042. A route exists only if
 `routes_matrix.ROUTE_MATRIX` has its row as `implemented` **and** it is mounted in `app.py` (a
 test compares both, and the ADR's table). The gateway's console routes go on the `router` of
 `agentguard/api/console.py`. The shared outermost layer is `agentguard.asgi`. Visible text only
@@ -156,6 +156,20 @@ in `catalogue.py`; `static/css/tokens.css` is a byte copy of the approved file, 
 (43 characters, `secrets.token_urlsafe(32)`; optional in the gateway), `_ORIGIN`, `_TIMEZONE`,
 `_GATEWAY_URL`. Tests `tests/unit/console/`, integration `tests/integration/test_console_stack.py`.
 History has the state filter and cursor only (Amendment 2).
+
+**Reviewer accounts (TASK-041)**, `docs/ARCHITECTURE.md` and `docs/DEMO.md` ("Reviewer accounts"):
+migration `0015_console` (schema `console`). Accounts are made only by the owner, never by the
+seed: `sudo docker compose --profile tools run --rm console-admin python -m agentguard.cli.accounts
+create|disable|reset|purge …`. **Agents never run the account CLI** (it prints a password), and that
+password never goes into evidence, a report or a chat. The login `console_app` has nothing in
+`public`; only `console/store.py` may import `agentguard.db`, and only the names in `STORE_NAMES`
+(`test_console_packaging.py`). Passwords: `console/passwords.py` (our Argon2id constants; make one
+`new_password_gate()` per process; `BUSY` → 503); never call it a NIST-compliant list. Sessions and
+throttle are a schema only until TASK-042; the purge never deletes a row with 100 or more failures,
+so a `source` counter must stay below 100. Events `console_account.*`: actor `operator-cli`,
+payload exactly `{account_id, reviewer_id}`. Settings `AGENTGUARD_CONSOLE_DB_PASSWORD` (migrate,
+`bootstrap-logins`, tests) and `AGENTGUARD_CONSOLE_DATABASE_URL` (console only, login `console_app`).
+Integration tests `test_console_accounts.py`, `test_console_roles.py`.
 
 **Browser tests (TASK-040)**, `docs/BROWSER_TESTS.md`: `tests/browser/`, run only by
 `bash scripts/console-browser --docker "sudo docker" [--out DIR] [--keep]` (owner and CI; **agents
@@ -220,6 +234,8 @@ transaction (`agentguard.persistence.roles`); a refused role → fixed line, exi
 | `agentguard.cli.keys issue \| revoke` | `agentguard_key_admin` |
 | `agentguard.cli.revoke policy \| action` | `agentguard_policy_admin` |
 | `agentguard.cli.reconcile run` | `agentguard_gateway` |
+| `agentguard.cli.accounts create \| disable \| reset` | `agentguard_console_admin` |
+| `agentguard.cli.accounts purge` | `agentguard_console_purge` |
 | `alembic`, `agentguard.cli.db bootstrap-logins`, `agentguard.seed` | owner (no switch) |
 
 ## Demo profile, CI, smoke and evidence

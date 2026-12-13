@@ -29,7 +29,7 @@ flowchart LR
 | gateway (FastAPI) | AuthN, tenant resolution, schema validation, policy decision, approvals, grant issuance, audit | login `gateway_app` (member of `agentguard_gateway`), service token to call the executor |
 | executor (`agentguard.executor.main`) | Performs the effect in one transaction after independently re-checking the authorization and business state | login `executor_app` (member of `agentguard_executor`), the same service token to check callers |
 | PostgreSQL | Source of truth; enforces immutability, uniqueness and role privileges | — |
-| operator CLI | Minimal admin actions in v0.1: service logins (`agentguard.cli.db bootstrap-logins`), API key issue/revoke (`agentguard.cli.keys`), audit trace (`agentguard.cli.audit trace`, read-only), reconciliation (`agentguard.cli.reconcile run`, TASK-011), policy/action revocation (`agentguard.cli.revoke`, TASK-012) | the migration owner's connection (`AGENTGUARD_ADMIN_DATABASE_URL`); every CLI transaction except bootstrap-logins (and migrations, seed) starts with `SET LOCAL ROLE` to its operator role (TASK-020, table under "Database roles"); separate operator logins are a production follow-up |
+| operator CLI | Minimal admin actions in v0.1: service logins (`agentguard.cli.db bootstrap-logins`), API key issue/revoke (`agentguard.cli.keys`), audit trace (`agentguard.cli.audit trace`, read-only), reconciliation (`agentguard.cli.reconcile run`, TASK-011), policy/action revocation (`agentguard.cli.revoke`, TASK-012); v0.2: the console's accounts (`agentguard.cli.accounts create \| disable \| reset \| purge`, TASK-041), in the `console-admin` container | the migration owner's connection (`AGENTGUARD_ADMIN_DATABASE_URL`); every CLI transaction except bootstrap-logins (and migrations, seed) starts with `SET LOCAL ROLE` to its operator role (TASK-020, table under "Database roles"); separate operator logins are a production follow-up |
 
 The gateway and executor share one codebase and image (modular monolith) but run as separate processes with separate database logins (`AGENTGUARD_DATABASE_URL` is each service's own login; migrations, seed and operator CLIs use `AGENTGUARD_ADMIN_DATABASE_URL`). The executor publishes no port and sits only on the internal Compose network `backend` (`internal: true`); of the two, only the gateway also joins `frontend` to publish `127.0.0.1:8000` (and `console-gw`, for the v0.2 console). The executor's protection is its service token (checked with `hmac.compare_digest`, the app refuses to start without one of at least 32 characters) plus the validity of the grant it is given; the network isolation is defence in depth and is not relied on. In the demo profile (`compose.demo.yaml`, TASK-020) the agent runs in `agent-sandbox`, the only other member of `frontend`: it reaches the gateway and nothing on `backend` (`docs/DEMO.md`).
 
@@ -133,7 +133,7 @@ Policy versions (`policy_versions`, 0011, TASK-015): `draft → draft | publishe
 `RECEIVED` is never stored: the decision is made before the insert, so a row starts directly in the state its decision leads to (`deny` → `DENIED`, `require_approval` → `PENDING_APPROVAL`, `allow` → `AUTHORIZED`), which the same trigger checks on insert.
 
 ## Data model (initial)
-`tenants`, `agent_principals`, `reviewer_principals`, `api_credentials`, `agent_subject_scopes`, `tool_definitions`, `policy_versions`, `action_requests`, `approvals`, `execution_grants`, `audit_events`, `orders`, `refunds`.
+`tenants`, `agent_principals`, `reviewer_principals`, `api_credentials`, `agent_subject_scopes`, `tool_definitions`, `policy_versions`, `action_requests`, `approvals`, `execution_grants`, `audit_events`, `orders`, `refunds`. Since 0015 (TASK-041), in a schema of their own, `console`: `accounts`, `sessions`, `sign_in_throttle`, `security_events` ("Reviewer accounts" below).
 
 There is no separate `decisions` table: the decision (`effect`, `reason_code`, `rule_id`, `policy_version_id`, `policy_sha256`, `decided_at`) is stored in the `action_requests` row it belongs to, written in the same insert. A request therefore never exists without its decision, and a decision can neither be replaced nor re-evaluated later.
 
@@ -172,6 +172,7 @@ Catalogue (`agentguard.domain.audit.CATALOGUE`, the single authoritative list; a
 | `action.outcome_unknown` | service (gateway) | `UNKNOWN` | executor unreachable / unknown answer |
 | `action.execution_refused` | service (executor) | unchanged | T4 refusal (grant not usable, request not `EXECUTING`) |
 | `api_credential.issued` / `.revoked` | operator-cli | not a request event (no correlation id) | key CLI |
+| `console_account.created` / `.disabled` / `.reset` | operator-cli | not a request event (no correlation id, no request id) | account CLI (`{account_id, reviewer_id}`, TASK-041) |
 
 Each entry also lists the exact payload key sets its emitting code paths write (for example `action.revoked` has the T2, T3 and T4 shapes) and, since TASK-019, the service actor ids allowed for it (`service_actors`, from `gateway`, `executor`, `reconciler`; for example `action.executed` only `executor`, `action.expired` all three; empty when the event has no service actor). `FORBIDDEN_PAYLOAD_KEYS` = `arguments`, `args`, `args_canonical`, `amount_minor`, `currency`, `order_id`, `key`, `key_hash`, `token`, `password`, at any depth.
 
@@ -191,7 +192,7 @@ Append-only (0008): `trg_audit_events_append_only` (BEFORE UPDATE OR DELETE, per
 Trace CLI (operator, admin URL, runs in the `migrate` container): `python -m agentguard.cli.audit trace --tenant <slug> (--request <uuid> | --correlation <uuid>)` prints one JSON line per event (`id, occurred_at, event_type, actor_type, actor_id, correlation_id, payload`) and, with `--request`, a final `{"request_id", "current_state", "violations"}` line from `verify_chain` followed by `verify_request_evidence` (the request's arguments are read for the comparison, never printed). `--correlation` only lists the events and prints on stderr that it does not verify them (finding B02). One `REPEATABLE READ, READ ONLY` transaction, every query filtered by the tenant's id. Exit 0 no violations, 3 violations, 2 unknown tenant/request/correlation (one fixed message, no input echoed), 1 database error.
 
 ## Database roles
-The application roles are `NOLOGIN` group roles created by migration 0003 (grants on `api_credentials` added by 0004, `action_requests` by 0005, `execution_grants`/`refunds` by 0006, `approvals` by 0007). The services connect as login users that inherit from them, created or updated idempotently by `python -m agentguard.cli.db bootstrap-logins` (run as the migration owner): `gateway_app` → `agentguard_gateway`, `executor_app` → `agentguard_executor`, `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION`, passwords from `AGENTGUARD_GATEWAY_DB_PASSWORD` / `AGENTGUARD_EXECUTOR_DB_PASSWORD` (required; hashed client-side to SCRAM-SHA-256, never printed or logged).
+The application roles are `NOLOGIN` group roles created by migration 0003 (grants on `api_credentials` added by 0004, `action_requests` by 0005, `execution_grants`/`refunds` by 0006, `approvals` by 0007). The services connect as login users that inherit from them, created or updated idempotently by `python -m agentguard.cli.db bootstrap-logins` (run as the migration owner): `gateway_app` → `agentguard_gateway`, `executor_app` → `agentguard_executor`, `console_app` → `agentguard_console` (TASK-041), `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION`, passwords from `AGENTGUARD_GATEWAY_DB_PASSWORD` / `AGENTGUARD_EXECUTOR_DB_PASSWORD` / `AGENTGUARD_CONSOLE_DB_PASSWORD` (required; hashed client-side to SCRAM-SHA-256, never printed or logged).
 
 | Role | Can | Cannot |
 |---|---|---|
@@ -201,6 +202,11 @@ The application roles are `NOLOGIN` group roles created by migration 0003 (grant
 | `agentguard_policy_admin` | Read policies and update `policy_versions.status`/`revoked_at`; read requests and update their `state`/`updated_at`; read approvals and update their `status`; read tenants and grants and update grant `status` (0009, TASK-012); insert audit. Used only by the revoke CLI (`SET LOCAL ROLE`) | Insert refunds, write orders, read or write `api_credentials`, change policy documents, insert grants, change grant content (`consumed_at`, `expires_at`, fingerprint), delete anything |
 | `agentguard_auditor` | SELECT `tenants`, `action_requests`, `approvals`, `execution_grants`, `refunds`, `audit_events` (0013, TASK-020). Used only by the trace CLI | Write anything; read credentials, principals, orders, policies |
 | `agentguard_key_admin` | SELECT `tenants`, `agent_principals`, `reviewer_principals`; on `api_credentials` INSERT of the six issued columns, SELECT of every column but `key_hash`/`created_at`, UPDATE of `revoked_at` only; INSERT `audit_events` (0013, TASK-020). Used only by the key CLI | Read a key hash back, change a credential's prefix, hash or principal, delete credentials; read or write orders, refunds, requests, grants, approvals, policies, audit history |
+| `agentguard_console` | 0015, TASK-041 (ADR-004 §4): schema `console` only. Read `accounts`, the hash included, and update its password columns and `credential_generation`; read and insert `sessions` and update their idle expiry and revocation; read, insert and update `sign_in_throttle`; insert `security_events`. Used by the running console | **Anything in `public`**; create, disable or re-bind an account; delete anything; read or change `security_events` |
+| `agentguard_console_admin` | 0015: read `tenants` and `reviewer_principals`, insert `audit_events`; insert `accounts`, read them without the hash, update status, password columns and generation; read `id`, `account_id` and `revoked_at` of `sessions`, revoke and delete them; read, update and delete `sign_in_throttle`. Used only by `accounts create \| disable \| reset` | Read a hash back; read a session's token hash; reviewer permissions; anything on requests, approvals, orders; read audit events |
+| `agentguard_console_purge` | 0015 (ADR-004 Amendment 3): read and delete `sessions` and `sign_in_throttle`. Used only by `accounts purge` | Everything else: `accounts`, `security_events`, `audit_events` and the rest of `public` |
+
+`agentguard_gateway` also has, since 0015, `SELECT` on six columns of `console.accounts` and eight of `console.sessions` (never the password hash or the login name), for the session check of TASK-042. The inventories are tested in `tests/integration/test_roles.py` and `test_console_roles.py`.
 
 Grants not yet in place for tables that arrive later (approvals, grants) are added by the migration that creates each table; `action_requests` grants come with 0005. Immutable request content (arguments, fingerprint, policy version) is protected by column-level privileges. Migration 0013 also adds `ck_agent_principals_name_format` / `ck_reviewer_principals_name_format`: principal names match `PRINCIPAL_NAME_PATTERN` (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, `agentguard.auth.principal`).
 
@@ -213,6 +219,8 @@ Every operator CLI connects with `AGENTGUARD_ADMIN_DATABASE_URL` (the migration 
 | `agentguard.cli.keys issue \| revoke` | `agentguard_key_admin` | credentials and their audit events only |
 | `agentguard.cli.revoke policy \| action` | `agentguard_policy_admin` | revocation's state changes, no effect |
 | `agentguard.cli.reconcile run` | `agentguard_gateway` | the reconciler can do nothing the gateway cannot |
+| `agentguard.cli.accounts create \| disable \| reset` (container `console-admin`) | `agentguard_console_admin` | accounts, their sessions and the account events; never reads a hash |
+| `agentguard.cli.accounts purge` (container `console-admin`) | `agentguard_console_purge` | deletes old sessions and throttle rows, and can touch nothing else |
 | `alembic`, `agentguard.cli.db bootstrap-logins`, `agentguard.seed` | owner (no role switch) | schema, logins and setup: DDL and role management need the owner |
 
 ## Guarantees and non-guarantees
@@ -225,23 +233,25 @@ The full statement (G1–G8: wording, scope, evidence; deferred hardening with r
 - SHA-256 (request fingerprint, policy hash) binds data and detects a change between stored copies; it does not authenticate who wrote them.
 
 ## v0.2 (in progress)
-The design is [ADR-004](adr/ADR-004-reviewer-console.md) (accepted, with Amendments 1 and 2);
-the plan and gates are in [`ROADMAP.md`](ROADMAP.md), "Phase 5 — v0.2".
+The design is [ADR-004](adr/ADR-004-reviewer-console.md) (accepted, with Amendments 1, 2
+and 3); the plan and gates are in [`ROADMAP.md`](ROADMAP.md), "Phase 5 — v0.2".
 
-### The reviewer console: what exists (TASK-039)
+### The reviewer console: what exists (TASK-039, TASK-041)
 A third process, `console` (`src/agentguard/console/`, `python -m agentguard.serve console`,
 Dockerfile target `console`). It is a skeleton: the sign-in page as a visual shell, the
 language and theme selectors, the fixed error pages, static files, `/healthz` and `/readyz`.
-It has **no accounts, no sessions, no data and no database access**, and the gateway has no
-console route yet.
+Accounts exist since TASK-041, made by the operator's CLI ("Reviewer accounts" below), but
+**nobody can sign in yet** (TASK-042): no session is ever created, no page shows data, and
+the gateway has no console route. The process uses its database login only for `/readyz`.
 
 | Property | Value |
 |---|---|
 | Address | `http://127.0.0.1:8002`, published on `127.0.0.1` only. `AGENTGUARD_CONSOLE_ORIGIN` must be `http://127.0.0.1:<port>` or `http://localhost:<port>`; anything else, HTTPS included, exits 2 |
-| Networks | `console-front` (not internal, console only, to publish the port) and `console-gw` (internal: the console, the gateway and, under the profile `test`, the test runner). Never `backend`, `frontend`, `agent-net` or `egress` |
-| Credentials | `AGENTGUARD_CONSOLE_TOKEN` only, shared with the gateway: 256 random bits (`secrets.token_urlsafe(32)`). No call uses it yet. No database URL, no executor token |
+| Networks | `console-front` (not internal, console only, to publish the port) and `console-gw` (internal: the console, the gateway and, under the profile `test`, the test runner); `console-db` (TASK-041, internal: `db`, the console and `console-admin`). Never `backend`, `frontend`, `agent-net` or `egress` |
+| Credentials | `AGENTGUARD_CONSOLE_TOKEN`, shared with the gateway: 256 random bits (`secrets.token_urlsafe(32)`); no call uses it yet. `AGENTGUARD_CONSOLE_DATABASE_URL` (TASK-041): the login `console_app`; any other login refuses to start. No owner URL, no executor token |
+| `/readyz` | The gateway's `/readyz` and `SELECT 1` as `console_app`, 2 s each; a fixed 503 if either fails |
 | Container | uid 10001, read-only root, tmpfs `/tmp`, no capabilities, `no-new-privileges`, no volume |
-| Code | May import `agentguard.domain`, some names of `agentguard.config`, and the logging, correlation and ASGI helpers; never `persistence`, `executor`, `api` or `db` (AST guard, and a check of the modules a fresh process loads) |
+| Code | May import `agentguard.domain`, some names of `agentguard.config`, and the logging, correlation and ASGI helpers; never `persistence`, `executor` or `api` (AST guard, and a check of the modules a fresh process loads). One exception (TASK-041): `console/store.py`, and no other file, imports `build_console_engine` and `EngineProbe` from `agentguard.db` |
 | Request checks | Exact `Host`; exact `Origin` on every `POST`; then the route matrix (`routes_matrix.py`), which is the run-time allowlist. Forwarded headers are never read |
 
 Every service now runs Uvicorn with proxy-header handling off. The layer that sets the
@@ -250,18 +260,57 @@ shared by the three services; each brings its own fixed 500.
 
 **Residual: the console can open outbound connections (DR-10).** A container on internal
 networks only cannot publish a port, so `console-front` is not internal, and nothing
-constrains what the console sends out through it. Today it holds no data, and its one secret
-is the service token. The console shares no network with the database, the executor, the agent
-or the egress proxy; the reachability test by real address, with positive controls, is
-TASK-049's.
+constrains what the console sends out through it. It shows no data today, but since TASK-041
+it holds two secrets, the service token and its database password, and its role can read the
+password hashes. The console shares no network with the executor, the agent or the egress
+proxy; the reachability test by real address, with positive controls, is TASK-049's.
 
 **Browser tests (TASK-040).** The Compose service `browser` (profile `browser`, Dockerfile
 target `browser`) is test-only and never part of a running stack. It joins the console's
 network namespace and has no network, port or secret of its own
 ([`BROWSER_TESTS.md`](BROWSER_TESTS.md)).
 
+### Reviewer accounts (TASK-041)
+Migration `0015_console` creates the schema `console` and its four tables (ADR-004 §4 has the
+columns). One account belongs to one existing reviewer, for ever: triggers keep its id,
+tenant, reviewer and login name, for the owner too, and `credential_generation` never goes
+down. `security_events` is append-only. The downgrade drops the schema with everything in it;
+the account events already in `audit_events` stay.
+
+`python -m agentguard.cli.accounts` ([`DEMO.md`](DEMO.md), "Reviewer accounts"), one
+transaction per command, lock order account → sessions, `lock_timeout` 5 s:
+
+| Command | Effect | Event |
+|---|---|---|
+| `create` | A new account for an active reviewer that has none: temporary password, 24 h by the database clock, generation 1 | `console_account.created` |
+| `disable` | `disabled`, generation + 1, every live session revoked (`ACCOUNT_DISABLED`). Nothing at all if it is already disabled | `console_account.disabled` |
+| `reset` | A new temporary password, `active`, generation + 1, every live session revoked (`ACCOUNT_RESET`), the account's throttle row deleted | `console_account.reset` |
+| `purge [--dry-run]` | Deletes by the retention below and prints the two counts | none |
+
+Exit 0 done, 2 refused input or unknown target, 1 database error or lock timeout. The events
+carry `{account_id, reviewer_id}` and the operator's name as actor. They have no request id or
+correlation id, so `verify_chain`, the evidence check, the SQL oracle and `audit trace
+--request` never take one for a request's event.
+
+**Retention.** The purge is a command the operator runs; nothing schedules it.
+
+| Rows | Deleted when | Never |
+|---|---|---|
+| `sessions` | revoked, or expired (the idle expiry is never after the absolute one), more than **7 days** ago | — |
+| `sign_in_throttle` | no block in force, `updated_at` older than **24 h** | 100 or more consecutive failures (hard stop): only `reset` clears it |
+| `accounts`, `security_events`, `audit_events` | never: the role cannot | |
+
+**Passwords** (`agentguard.console.passwords`): Argon2id, t = 3, m = 64 MiB, p = 4. A new
+password is put in Unicode NFC and nothing else (no trimming, no truncation), then must have
+15 to 128 characters and at most 512 bytes, and must not be a common one, one repeated
+character, or contain the login name. The common ones are
+`src/agentguard/console/data/common_passwords.txt`: 365 entries of 15 or more characters,
+written for this project and not taken from a breach corpus; there is no outbound lookup.
+**This is not a claim of NIST SP 800-63B compliance.** At most 2 hashes run and 8 wait, 5 s at
+most, per process; the console runs one process.
+
 ### Planned
-- **Reviewer console**: its accounts, sessions and database role. It decides nothing: approve
+- **Reviewer console**: its sign-in and sessions (TASK-042), then its screens. It decides nothing: approve
   and reject go through the gateway's existing T2 and dispatch, and the gateway derives the
   reviewer from the live session.
 - **Sealed audit trail**: an operator-run sealer chains committed audit events outside the
