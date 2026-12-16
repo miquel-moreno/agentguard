@@ -51,7 +51,7 @@ jobs:
           python-version-file: .python-version
 
       - name: Install uv (the Dockerfile's version)
-        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           # = the Dockerfile's COPY --from=ghcr.io/astral-sh/uv:0.13.13 (unit-tested)
           version: "0.13.13"
