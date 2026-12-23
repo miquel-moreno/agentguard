@@ -37,7 +37,7 @@ dev = [
 # The demo agent (examples/agent, ADR-003 D2, Amendment 2). Exact pin; Dependabot (uv)
 # proposes updates. Never in the gateway or executor runtime image.
 agent = [
-    "anthropic==2.20.0",
+    "anthropic==2.23.0",
 ]
 # The reviewer console (src/agentguard/console, ADR-004 §3, TASK-039) and its account CLI
 # (`console-admin`, TASK-041: Argon2id). Exact pins. Only the `console` image installs it
