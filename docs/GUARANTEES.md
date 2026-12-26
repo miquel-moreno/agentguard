@@ -37,7 +37,7 @@ authorized transactions never create. Such states are not prevented. They are
   `verify_chain` (the events against the request row) and `verify_request_evidence`
   (the events against the approval, grant and refund rows);
 - the independent raw-SQL oracle that every owner-run integration scenario runs
-  (O1–O8: `agentguard.sql_oracle` since TASK-032, used by `tests/integration/invariants.py`
+  (O1–O9: `agentguard.sql_oracle` since TASK-032, O9 since TASK-044, used by `tests/integration/invariants.py`
   and by the demo oracle `python -m agentguard.demo.oracle`).
 
 Two more limits apply to every guarantee:
@@ -316,7 +316,7 @@ PostgreSQL, Docker or the host produce.
 - `agentguard.cli.audit`: `trace --request` verifies (exit 3 on any violation);
   `trace --correlation` only lists, and says so on stderr.
 - `tests/integration/invariants.py`: `assert_global_invariants` (the chain check through
-  the trace, the payload-value sweep and the raw-SQL oracle O1–O8 of
+  the trace, the payload-value sweep and the raw-SQL oracle O1–O9 of
   `agentguard.sql_oracle`).
 - `docs/THREAT_MODEL.md` T13, T14 and T24; ADR-002 "Audit verifier and evidence check
   (TASK-019)"; `docs/ARCHITECTURE.md` "Audit trail" and "Guarantees and

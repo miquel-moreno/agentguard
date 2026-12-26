@@ -591,6 +591,37 @@ when it ends.
    order's cumulative amount at the request and now, the next steps, the audit events and the
    technical details.
 
-**Approve and Reject are disabled until TASK-044**; the page says so. To decide, use the reviewer
-API of the README's quickstart and reload the page: it shows the stored result. A request that
-nobody decides in 15 minutes leaves the inbox; its page then says that it expired.
+A request that nobody decides in 15 minutes leaves the inbox; its page then says that it
+expired.
+
+## Approve or reject in the console (TASK-044)
+
+Owner-run, on the stack of the section above, with Alice signed in and a pending request (step 1
+there). Rebuild both images first if they are older than TASK-044:
+`sudo docker compose build app console && sudo docker compose up -d`.
+
+1. Open the request in the inbox. Under the facts are two links of the same size, "Aprobar" /
+   "Approve" and "Rechazar" / "Reject". Nothing is preselected and no key decides.
+2. Choose one. The confirmation page repeats the action, amount, currency, customer, order and
+   deadline, says what the decision does, and has one button with the verb and the amount:
+   "Approve refund of €80.00" (or "Reject refund of €80.00"), and "Go back".
+3. Press it once. With JavaScript the button says "Sending…" and cannot be pressed again;
+   without it the page works the same. The console sends the decision to the gateway once and
+   opens the request again: the page shows what the gateway stored, for an approval also
+   whether the refund was carried out, and "Approved by you at …".
+4. The audit trail has the decision with `"channel": "console"`:
+   `sudo docker compose run --rm migrate python -m agentguard.cli.audit trace --tenant acme --request <uuid>`
+   (the request id is in the technical details), exit 0.
+
+What the other answers look like:
+- **The page was open too long** (more than 10 minutes), or the form was changed: "Nothing was
+  sent. Open the request again." Nothing reached the gateway; open the request and decide again.
+- **Someone decided first**, or you did in another tab: the request's page, with a note that says
+  who decided and when, and that your decision was not recorded (yours repeated: "You approved
+  this at …").
+- **"We could not confirm the result"**: the gateway did not answer in time. The decision may or
+  may not be recorded: do not send it again; open the stored state from the link.
+- **"Your session ended"**: it never says whether a decision was sent; check the request first.
+
+The same decision through the reviewer API of the README's quickstart still works and is
+recorded without `channel`.

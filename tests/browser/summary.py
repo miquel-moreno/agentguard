@@ -1,10 +1,13 @@
 """`summary.json`, what a browser run leaves next to its screenshots (docs/BROWSER_TESTS.md).
 
-It holds counts, versions, the recorded fact about the second port and the accessibility
-findings, those that fail the run apart from the others. It holds no cookie value and no token.
+It holds counts, the failed tests with the first line of their errors, versions, the recorded
+fact about the second port and the accessibility findings, those that fail the run apart from
+the others. It holds no cookie value, no token and no password: an error line may quote one, so
+`error_line` hides them before it cuts the line.
 """
 
 import json
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,6 +15,13 @@ from typing import Any, Final
 
 FILE_NAME: Final = "summary.json"
 BLOCKING_IMPACTS: Final = frozenset({"serious", "critical"})
+ERROR_LENGTH: Final = 300
+HIDDEN: Final = "[hidden]"
+# What a session token, a form token, an API key or a generated password looks like. A UUID
+# has that form too and is no secret; neither is a long name without a digit or a capital.
+_LONG_RUN: Final = re.compile(r"[A-Za-z0-9_-]{20,}")
+_UUID: Final = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+_RANDOM: Final = re.compile(r"[A-Z0-9]")
 
 
 @dataclass(frozen=True)
@@ -31,6 +41,22 @@ def count(
     good = set(passed) - bad
     skips = set(skipped) - bad - good
     return Counts(len(good | bad | skips), len(good), len(bad), len(skips))
+
+
+def _hide_long_run(found: re.Match[str]) -> str:
+    run = found[0]
+    known = _UUID.fullmatch(run) is not None or _RANDOM.search(run) is None
+    return run if known else HIDDEN
+
+
+def error_line(error: str, secrets: Iterable[str] = ()) -> str:
+    """The first line of an error that is not empty, at most ERROR_LENGTH characters. The
+    given secrets, and whatever looks like one, are hidden first: a cut could leave half of
+    one, which nothing would recognise any more."""
+    line = next((line.strip() for line in error.splitlines() if line.strip()), "")
+    for secret in sorted(filter(None, secrets), key=len, reverse=True):
+        line = line.replace(secret, HIDDEN)
+    return _LONG_RUN.sub(_hide_long_run, line)[:ERROR_LENGTH]
 
 
 def axe_findings(
@@ -65,11 +91,17 @@ def describe(findings: Iterable[Mapping[str, object]]) -> str:
 class Summary:
     browser: str | None = None  # "<name> <version>"
     axe_core: str | None = None
+    failures: list[dict[str, str]] = field(default_factory=list)
     accessibility_blocking: list[dict[str, object]] = field(default_factory=list)
     accessibility_advisory: list[dict[str, object]] = field(default_factory=list)
     screenshots: list[str] = field(default_factory=list)
     _second_port: list[bool] = field(default_factory=list)
     _second_port_real: list[bool] = field(default_factory=list)
+
+    def record_failure(self, test_id: str, error: str, secrets: Iterable[str] = ()) -> None:
+        """One entry for each failed test, as `count` counts them: its first error stays."""
+        if all(failure["test"] != test_id for failure in self.failures):
+            self.failures.append({"test": test_id, "error": error_line(error, secrets)})
 
     def record_second_port(self, received: bool) -> None:
         self._second_port.append(received)
@@ -96,6 +128,7 @@ class Summary:
                 "failed": counts.failed,
                 "skipped": counts.skipped,
             },
+            "failures": self.failures,
             "browser": self.browser,
             "chromium_sandbox": False,  # accepted for this test container only (TASK-040)
             "second_port_receives_session_cookie": self.second_port_receives_session_cookie,

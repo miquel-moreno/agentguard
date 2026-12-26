@@ -5,6 +5,8 @@ file's bytes, computed once at start-up, so a URL names one exact content and ca
 for ever. Only the files found in `css/`, `fonts/` and `brand/` with a known type are
 served; notes and licences kept beside them are not. Nothing is read from disk after
 start-up, and no path from a request ever reaches the file system.
+
+Since TASK-044 also `js/`: the console's one script, `console.js` (CSP `script-src 'self'`).
 """
 
 import hashlib
@@ -15,9 +17,10 @@ from typing import Final
 
 STATIC_ROOT: Final = Path(__file__).resolve().parent / "static"
 DIGEST_LENGTH: Final = 16
-_FOLDERS: Final = ("css", "fonts", "brand")
+_FOLDERS: Final = ("css", "fonts", "brand", "js")
 _MEDIA_TYPES: Final[Mapping[str, str]] = {
     ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
     ".woff2": "font/woff2",
     ".png": "image/png",
     ".ico": "image/x-icon",

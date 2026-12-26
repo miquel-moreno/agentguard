@@ -119,12 +119,16 @@ def test_what_this_task_implements() -> None:
         "GET /{lang}/",
         "GET /{lang}/approvals",
         "GET /{lang}/approvals/{id}",
+        "GET /{lang}/approvals/{id}/approve",  # TASK-044
+        "GET /{lang}/approvals/{id}/reject",
+        "POST /{lang}/approvals/{id}/approve",
+        "POST /{lang}/approvals/{id}/reject",
         "GET /static/{digest}/{name}",
         "GET /healthz",
         "GET /readyz",
     ]
     assert all(row.status == "implemented" for row in IMPLEMENTED)
-    assert all(re.fullmatch(r"planned \(TASK-04[4-8]\)", row.status) for row in PLANNED)
+    assert all(re.fullmatch(r"planned \(TASK-04[5-8]\)", row.status) for row in PLANNED)
 
 
 def test_every_post_has_a_csrf_rule_and_no_get_has_one() -> None:

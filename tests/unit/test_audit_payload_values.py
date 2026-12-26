@@ -26,6 +26,7 @@ from agentguard.domain.audit import (
     CATALOGUE,
     KNOWN_REASON_CODES,
     OUTCOME_UNKNOWN_CAUSES,
+    Channel,
     validate_payload_values,
 )
 from agentguard.domain.execution import ReasonCode
@@ -76,21 +77,19 @@ def _examples() -> list[tuple[str, Payload]]:
             {"request_id": _id(), "approval_id": _id(), "expires_at": now.isoformat()},
         )
     )
-    # T2 (persistence.approvals), every reviewer outcome with its audited reason.
+    # T2 (persistence.approvals), every reviewer outcome with its audited reason; from the
+    # console (TASK-044, DR-12) the same payload with `channel`.
     for event in approvals_module._EVENTS.values():
         for reason in ReviewReason:
-            add(
-                (
-                    event,
-                    {
-                        "request_id": _id(),
-                        "approval_id": _id(),
-                        "reason_code": approvals_module._AUDIT_REASONS.get(reason, reason.value),
-                        "reviewer_id": _id(),
-                        "reviewer_correlation_id": _id(),
-                    },
-                )
-            )
+            t2: dict[str, object] = {
+                "request_id": _id(),
+                "approval_id": _id(),
+                "reason_code": approvals_module._AUDIT_REASONS.get(reason, reason.value),
+                "reviewer_id": _id(),
+                "reviewer_correlation_id": _id(),
+            }
+            add((event, t2))
+            add((event, {**t2, "channel": Channel.CONSOLE.value}))
     # T3 (persistence.grants): end without a grant, grant issued, outcome unknown.
     for reason in GrantReason:
         for event in ("action.expired", "action.revoked"):
@@ -229,6 +228,13 @@ _REQUESTED = {
     "effect": "allow",
     "reason_code": "REFUND_WITHIN_AUTO_LIMIT",
 }
+_T2 = {
+    "request_id": _id(),
+    "approval_id": _id(),
+    "reason_code": "APPROVED",
+    "reviewer_id": _id(),
+    "reviewer_correlation_id": _id(),
+}
 _ISSUED = {
     "credential_id": _id(),
     "key_prefix": generate_key().prefix,
@@ -317,6 +323,11 @@ REJECTED: dict[str, tuple[str, Payload, str]] = {
         {"policy_version_id": _id(), "reason_code": "POLICY_ERROR", "requests_revoked": True},
         "requests_revoked",
     ),
+    "unknown_channel": ("action.approved", {**_T2, "channel": "AGSENTINEL"}, "channel"),
+    "api_as_channel": ("action.approved", {**_T2, "channel": "api"}, "channel"),
+    "int_channel": ("action.rejected", {**_T2, "channel": 1}, "channel"),
+    "list_channel": ("action.rejected", {**_T2, "channel": ["console"]}, "channel"),
+    "uppercase_channel": ("action.revoked", {**_T2, "channel": "CONSOLE"}, "channel"),
 }
 
 

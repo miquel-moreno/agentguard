@@ -52,6 +52,13 @@ PREFIX = "/internal/v1/console"
 READ_ONLY_SQL_TRANSACTION = "25006"
 TOTAL = 100_000
 HOSTILE = "<script>alert(1)</script>\"'&{{ 7*7 }}"
+# The whole tag of the console's one script (TASK-044): its own file, and nothing inside.
+THE_SCRIPT = re.compile(r'<script src="/static/[0-9a-f]{16}/console\.js" defer></script>')
+
+
+def _decision_links(page: Reply) -> list[str]:
+    """Where the page's links to a confirmation page lead, for any approval."""
+    return re.findall(r'href="([^"]*/approvals/[^"/]+/(?:approve|reject))"', page.text)
 
 
 @pytest.fixture(autouse=True)
@@ -289,7 +296,7 @@ def test_an_elapsed_approval_leaves_the_queue_and_can_still_be_read(
     assert (body["approval_status"], body["request_state"]) == ("PENDING", "PENDING_APPROVAL")
     assert body["expires_at"] < body["observed_at"]
     page = reader.browser.get(f"approvals/{approval}")
-    assert page.status == 200 and 'type="button" disabled' not in page.text
+    assert page.status == 200 and _decision_links(page) == []  # nothing left to decide
     assert "no se ha movido dinero" in page.text
 
 
@@ -655,8 +662,9 @@ def test_looking_changes_nothing(
 def test_the_story(
     reader: Reader, alice: Person, tenant: Tenant, module_engine: Engine, gateway_engine: Engine
 ) -> None:
-    """Home, inbox, decision: Alice sees the request and cannot decide it yet. The customer's
-    name is hostile."""
+    """Home, inbox, decision: Alice sees the request, with a link to the confirmation page of
+    each verb (TASK-044; what they lead to is test_console_decisions.py). The customer's name
+    is hostile: it is shown escaped, and the console's own file is the only script."""
     as_admin(
         module_engine,
         "UPDATE customers SET name = :n WHERE tenant_id = :t",
@@ -676,8 +684,12 @@ def test_the_story(
         rows = re.findall(r'<a class="row" href="([^"]*)" aria-current="true"', page.text)
         assert rows == [f"/es/approvals/{approval}"]
         assert f'data-request-id="{action.id}"' in page.text
-        assert page.text.count('type="button" disabled') == 2
-        assert "<script" not in page.text and "&lt;script&gt;alert(1)" in page.text
+        path = f"/es/approvals/{approval}"
+        assert sorted(_decision_links(page)) == [f"{path}/approve", f"{path}/reject"]
+        assert " disabled" not in page.text
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page.text and HOSTILE not in page.text
+        assert page.text.lower().count("<script") == 1
+        assert len(THE_SCRIPT.findall(page.text)) == 1
         assert f"60,00{chr(0xA0)}€" in page.text
     logs = reader.stack.logs.everything()
     for private in (HOSTILE, "60,00", alice.reviewer.name, alice.login):

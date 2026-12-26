@@ -41,7 +41,14 @@ def test_the_token_mounts_the_console_routes_and_changes_no_other() -> None:
     added = _paths(with_token) - _paths(create_app(_settings()))
     assert added == {
         f"/internal/v1/console{path}"
-        for path in ("/session", "/overview", "/approvals", "/approvals/{approval_id}")
+        for path in (
+            "/session",
+            "/overview",
+            "/approvals",
+            "/approvals/{approval_id}",
+            "/approvals/{approval_id}/approve",  # TASK-044
+            "/approvals/{approval_id}/reject",
+        )
     }
     client = TestClient(with_token)
     for path in ("", "/", "/requests", "/sessions"):

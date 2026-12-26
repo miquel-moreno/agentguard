@@ -1,0 +1,53 @@
+{# The confirmation page (ADR-004 §5, §8; AMENDMENTS change 2; TASK-044). It repeats what will
+   be decided, from the gateway's read, and sends it by POST with the confirmation token. Approve
+   and reject have the same structure: they differ in their words and in the button's colour.
+   Nothing is preselected, the button has no autofocus, there is no shortcut and no reason
+   field. The script only disables the button once it is pressed. #}
+{% extends "shell.html" %}
+{% from "_money.html" import figure %}
+{% block title %}{{ [c.title, t.brand] | join(" · ") }}{% endblock %}
+{% macro missing(gap) %}
+{{ r.not_available }}{% if gap %}<span class="sub">{{ gap.reason }}</span>{% endif %}
+{% endmacro %}
+{% block main %}
+<article class="confirm">
+  <div class="ph">
+    <h1>{{ c.title }}</h1>
+  </div>
+  <dl class="kv confirm-facts">
+    <dt>{{ r.action_label }}</dt>
+    <dd>{{ c.action }}</dd>
+    <dt>{{ r.amount_label }}</dt>
+    <dd class="sum">{% if c.amount %}{{ figure(c.amount) }}{% else %}{{ missing(c.amount_gap) }}{% endif %}</dd>
+    <dt>{{ r.currency_label }}</dt>
+    <dd class="mono">{% if c.currency %}{{ c.currency }}{% else %}{{ missing(c.amount_gap) }}{% endif %}</dd>
+    <dt>{{ r.customer }}</dt>
+    <dd>{% if c.customer %}<bdi dir="auto">{{ c.customer }}</bdi>{% else %}{{ missing(c.customer_gap) }}{% endif %}</dd>
+    <dt>{{ r.order }}</dt>
+    <dd>
+      {% if c.order %}<span class="mono">{{ c.order }}</span>{% endif %}
+      {% if c.order_total %}
+      <span class="sub">{{ c.order_total }}{% if c.order_total_code %} <span class="code-beside">{{ c.order_total_code }}</span>{% endif %}</span>
+      {% else %}
+      <span class="sub">{{ missing(c.order_gap) }}</span>
+      {% endif %}
+    </dd>
+    <dt>{{ r.deadline_label }}</dt>
+    <dd><time datetime="{{ c.deadline.utc }}">{{ c.deadline.text }}</time>{{ " · " }}{{ c.left }}</dd>
+  </dl>
+  <p class="banner c-neu consequence">{{ c.consequence }}</p>
+  <form class="confirm-form" method="post" action="{{ form.action_path }}" data-decision="{{ c.verb }}">
+    {% include "_csrf.html" %}
+    <input type="hidden" name="confirmation" value="{{ form.token }}">
+    <input type="hidden" name="issued_at" value="{{ form.issued_at }}">
+    <input type="hidden" name="request_id" value="{{ form.request_id }}">
+    <input type="hidden" name="args_fingerprint" value="{{ form.args_fingerprint }}">
+    <input type="hidden" name="action" value="{{ form.verb }}">
+    <div class="choices">
+      <a class="btn btn-ghost" href="{{ back_path }}">{{ r.go_back }}</a>
+      <button class="btn {% if c.verb == "approve" %}btn-primary{% else %}btn-danger{% endif %}" type="submit" data-sending="{{ r.sending }}">{{ c.submit }}</button>
+    </div>
+  </form>
+  <p class="foot">{{ r.no_shortcuts }}</p>
+</article>
+{% endblock %}

@@ -5,7 +5,9 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from agentguard.console.catalogue_review import REVIEW
 from agentguard.console.formatting import EXPONENTS, Clock, money, percent, share, utc
+from agentguard.console.review import when
 
 GAP = chr(0xA0)
 MADRID = ZoneInfo("Europe/Madrid")
@@ -91,3 +93,78 @@ def test_lengths_are_whole_hundredths_and_stop_at_the_end() -> None:
     assert percent(share(0, 20000)) == "0.00%"
     assert percent(share(30000, 20000)) == "100.00%"
     assert percent(5) == "0.05%"
+
+
+# --- times relative to today (TASK-044, carry-over of the checkpoint) ----------------------
+
+# The page's own time is the gateway's `observed_at`; the zone is the console's setting.
+LATE = datetime(2026, 12, 13, 22, 50, tzinfo=UTC)  # 23:50 in Madrid
+
+
+@pytest.mark.parametrize(
+    ("value", "spanish", "english"),
+    [
+        # Before the local midnight: today.
+        (LATE + timedelta(minutes=5), "a las 23:55 CET", "at 23:55 CET"),
+        # Just after it, though still the same UTC day: tomorrow.
+        (LATE + timedelta(minutes=22), "mañana a las 00:12 CET", "tomorrow at 00:12 CET"),
+        (LATE + timedelta(hours=24), "mañana a las 23:50 CET", "tomorrow at 23:50 CET"),
+        # The day after tomorrow, and yesterday: the full date.
+        (
+            LATE + timedelta(hours=25),
+            "el 2026-12-15 a las 00:50 CET",
+            "on 2026-12-15 at 00:50 CET",
+        ),
+        (LATE - timedelta(days=1), "el 2026-12-12 a las 23:50 CET", "on 2026-12-12 at 23:50 CET"),
+    ],
+)
+def test_a_time_is_said_from_the_pages_own_day(value: datetime, spanish: str, english: str) -> None:
+    clock = Clock(MADRID, LATE)
+    assert when(REVIEW["es"], clock, value) == spanish
+    assert when(REVIEW["en"], clock, value) == english
+
+
+def test_after_the_local_midnight_the_same_instant_is_today() -> None:
+    """The page read at 00:05 local (23:05 UTC the day before) says "today" for 00:12."""
+    deadline = datetime(2026, 12, 13, 23, 12, tzinfo=UTC)
+    before = Clock(MADRID, datetime(2026, 12, 13, 22, 55, tzinfo=UTC))  # 23:55 local
+    after = Clock(MADRID, datetime(2026, 12, 13, 23, 5, tzinfo=UTC))  # 00:05 local
+    assert when(REVIEW["en"], before, deadline) == "tomorrow at 00:12 CET"
+    assert when(REVIEW["en"], after, deadline) == "at 00:12 CET"
+    assert when(REVIEW["es"], after, deadline) == "a las 00:12 CET"
+
+
+@pytest.mark.parametrize(
+    ("observed", "value", "english"),
+    [
+        # 2027-03-28: at 02:00 CET the clocks go to 03:00 CEST. A deadline after the change
+        # is the same day, with the summer abbreviation.
+        (
+            datetime(2027, 3, 28, 0, 50, tzinfo=UTC),  # 01:50 CET
+            datetime(2027, 3, 28, 1, 5, tzinfo=UTC),  # 03:05 CEST
+            "at 03:05 CEST",
+        ),
+        # 2027-10-31: at 03:00 CEST back to 02:00 CET; 02:30 happens twice.
+        (
+            datetime(2027, 10, 31, 0, 20, tzinfo=UTC),  # 02:20 CEST
+            datetime(2027, 10, 31, 1, 30, tzinfo=UTC),  # 02:30 CET, the second one
+            "at 02:30 CET",
+        ),
+        # The night before the change: a 23-hour day still ends at the local midnight.
+        (
+            datetime(2027, 3, 27, 22, 30, tzinfo=UTC),  # 23:30 CET
+            datetime(2027, 3, 27, 23, 10, tzinfo=UTC),  # 00:10 CET, the 28th
+            "tomorrow at 00:10 CET",
+        ),
+    ],
+)
+def test_a_change_of_the_clocks(observed: datetime, value: datetime, english: str) -> None:
+    clock = Clock(MADRID, observed)
+    assert when(REVIEW["en"], clock, value) == english
+    assert when(REVIEW["es"], clock, value) == (
+        english.replace("tomorrow at", "mañana a las").replace("at ", "a las ")
+    )
+
+
+def test_the_utc_attribute_never_moves() -> None:
+    assert utc(LATE + timedelta(minutes=22)) == "2026-12-13T23:12:00Z"

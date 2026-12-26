@@ -1,0 +1,14 @@
+{# A fixed page after a decision (TASK-044; ADR-004 §8 "Races"): nothing was sent, nothing
+   changed, or the result could not be confirmed. It shows nothing of the request or of an
+   answer: only the way back to the request, which reads the stored state, and the correlation
+   id as the "Reference". The message takes the focus. #}
+{% extends "shell.html" %}
+{% block title %}{{ [title, t.brand] | join(" · ") }}{% endblock %}
+{% block main %}
+<div class="ph" id="message" tabindex="-1" autofocus>
+  <h1>{{ title }}</h1>
+  <p>{{ message }}</p>
+</div>
+<p class="foot">{{ t.reference }} <span class="mono reference">{{ correlation_id }}</span></p>
+<div><a class="btn btn-primary" href="{{ link_path }}">{{ link_label }}</a></div>
+{% endblock %}

@@ -43,7 +43,7 @@ class ReviewText:
     nothing_decided: str
     states: Mapping[str, str]  # domain.actions.ActionState
     nothing_waiting: str
-    read_at: str  # {time}
+    read_at: str  # {when}
     go_to_inbox: str
     # The inbox.
     by_expiry: str
@@ -59,8 +59,8 @@ class ReviewText:
     refund_request: str
     refund_of: str
     to_customer: str
-    expires_at: str  # {time}
-    expired_at: str  # {time}
+    expires_at: str  # {when}
+    expired_at: str  # {when}
     brief_over_limit: str  # {agent}, {amount}, {order}, {limit}
     brief_cumulative: str  # {agent}, {amount}, {order}, {limit}, {cumulative}
     brief_other: str  # {agent}, {amount}, {order}
@@ -68,10 +68,10 @@ class ReviewText:
     request_status: str
     steps: tuple[str, str, str, str]
     situations: Mapping[str, SituationText]  # states.Situation
-    approved_by_me: str  # {time}
-    approved_by: str  # {name}, {time}
-    rejected_by_me: str  # {time}
-    rejected_by: str  # {name}, {time}
+    approved_by_me: str  # {when}
+    approved_by: str  # {name}, {when}
+    rejected_by_me: str  # {when}
+    rejected_by: str  # {name}, {when}
     refresh: str
     checked: str
     customer: str
@@ -105,7 +105,7 @@ class ReviewText:
     next_steps: tuple[Step, Step, Step]
     reject: str
     approve: str  # {amount}
-    decisions_later: str
+    no_shortcuts: str
     no_agent_statement: str
     audit_log: str
     events: Mapping[str, str]  # domain.audit.CATALOGUE
@@ -119,6 +119,48 @@ class ReviewText:
     fingerprint: str
     approval_deadline: str
     window: str  # {minutes}
+    # A time, as `{when}` above (TASK-044): today, tomorrow, or another day with its date.
+    today_at: str  # {time}
+    tomorrow_at: str  # {time}
+    day_at: str  # {date}, {time}
+    # The decision screen's last rows (TASK-044; ADR-004 §8).
+    unknown_advice: str
+    # The confirmation page (TASK-044; ADR-004 §5, §8; AMENDMENTS change 2).
+    confirm_approve_title: str
+    confirm_reject_title: str
+    action_label: str
+    action_approve: str
+    action_reject: str
+    amount_label: str
+    currency_label: str
+    deadline_label: str
+    approve_consequence: str
+    reject_consequence: str
+    confirm_approve: str  # {amount}
+    confirm_reject: str  # {amount}
+    go_back: str
+    sending: str
+    # After a decision that was not recorded: from the attempted verb and the stored state.
+    recorded: str
+    already_decided: str
+    decided_by_other: str
+    you_approved: str  # {when}
+    you_rejected: str  # {when}
+    you_had_approved: str  # {when}
+    you_had_rejected: str  # {when}
+    other_approved: str  # {name}, {when}
+    other_rejected: str  # {name}, {when}
+    not_recorded_title: str
+    not_recorded: str
+    # The fixed pages of a decision.
+    nothing_sent_title: str
+    nothing_sent: str
+    open_request: str
+    mismatch_title: str
+    mismatch: str
+    unconfirmed_title: str
+    unconfirmed: str
+    see_stored_state: str
 
 
 _ES: Final = ReviewText(
@@ -144,7 +186,7 @@ _ES: Final = ReviewText(
         "UNKNOWN": "Sin confirmar",
     },
     nothing_waiting="No hay nada esperando tu decisión.",
-    read_at="Leído a las {time}.",
+    read_at="Leído {when}.",
     go_to_inbox="Ir a la bandeja",
     by_expiry="Por caducidad",
     inbox_lead="Aquí solo llega lo que necesita a una persona.",
@@ -158,8 +200,8 @@ _ES: Final = ReviewText(
     refund_request="Petición de reembolso",
     refund_of="Reembolso de",
     to_customer="a",
-    expires_at="Caduca a las {time}",
-    expired_at="Caducó a las {time}",
+    expires_at="Caduca {when}",
+    expired_at="Caducó {when}",
     brief_over_limit=(
         "El agente de IA {agent} pide devolver {amount} del pedido {order}. Supera el límite "
         "automático de {limit}, así que decide una persona."
@@ -247,10 +289,10 @@ _ES: Final = ReviewText(
             ("No se sabe", "No se sabe", "No se sabe"),
         ),
     },
-    approved_by_me="Aprobada por ti · {time}",
-    approved_by="Aprobada por {name} · {time}",
-    rejected_by_me="Rechazada por ti · {time}",
-    rejected_by="Rechazada por {name} · {time}",
+    approved_by_me="Aprobada por ti {when}",
+    approved_by="Aprobada por {name} {when}",
+    rejected_by_me="Rechazada por ti {when}",
+    rejected_by="Rechazada por {name} {when}",
     refresh="Actualizar",
     checked="Comprobado por Actarven",
     customer="Cliente",
@@ -363,6 +405,8 @@ _ES: Final = ReviewText(
         "CONNECTION_ERROR": "Se perdió la conexión con el ejecutor.",
         "HTTP_STATUS": "El ejecutor respondió con un error.",
         "INVALID_RESPONSE": "No se pudo entender la respuesta del ejecutor.",
+        # A console decision that the gateway refused before T2 (TASK-044).
+        "REVIEW_MISMATCH": "Lo que confirmaste no coincide con la petición guardada.",
     },
     other_reason="La política o el sistema dieron un motivo que esta consola no conoce.",
     your_decision="Tu decisión",
@@ -380,10 +424,7 @@ _ES: Final = ReviewText(
     ),
     reject="Rechazar…",
     approve="Aprobar {amount}",
-    decisions_later=(
-        "Todavía no puedes decidir desde aquí: aprobar y rechazar llegan en la próxima versión "
-        "de la consola."
-    ),
+    no_shortcuts="Sin atajos de teclado: cada decisión pide confirmación.",
     no_agent_statement=(
         "Actarven no recoge la explicación del agente: aquí solo ves datos comprobados."
     ),
@@ -414,6 +455,62 @@ _ES: Final = ReviewText(
     fingerprint="Huella de argumentos",
     approval_deadline="Plazo de aprobación",
     window="{minutes} min desde la solicitud",
+    today_at="a las {time}",
+    tomorrow_at="mañana a las {time}",
+    day_at="el {date} a las {time}",
+    unknown_advice=(
+        "Resultado desconocido. No la pidas otra vez: un operador tiene que comprobarla. "
+        "Revocar la política no la cancela."
+    ),
+    confirm_approve_title="Confirma la aprobación",
+    confirm_reject_title="Confirma el rechazo",
+    action_label="Acción",
+    action_approve="Aprobar este reembolso",
+    action_reject="Rechazar este reembolso",
+    amount_label="Importe",
+    currency_label="Moneda",
+    deadline_label="Plazo",
+    approve_consequence=(
+        "Aprobar autoriza el reembolso. Se vuelve a comprobar antes de llevarlo a cabo, y todavía "
+        "puede fallar o caducar."
+    ),
+    reject_consequence=(
+        "Rechazar termina la petición: el reembolso no se hará y se le comunica al agente."
+    ),
+    confirm_approve="Aprobar reembolso de {amount}",
+    confirm_reject="Rechazar reembolso de {amount}",
+    go_back="Volver",
+    sending="Enviando…",
+    recorded="Decisión registrada",
+    already_decided="Ya decidida",
+    decided_by_other="Decidida por otra persona",
+    you_approved="Ya lo aprobaste {when}.",
+    you_rejected="Ya lo rechazaste {when}.",
+    you_had_approved=(
+        "Ya lo habías aprobado {when}. Esa decisión se mantiene; este rechazo no se ha registrado."
+    ),
+    you_had_rejected=(
+        "Ya lo habías rechazado {when}. Esa decisión se mantiene; esta aprobación no se ha "
+        "registrado."
+    ),
+    other_approved="{name} ya lo aprobó {when}. Tu decisión no se ha registrado.",
+    other_rejected="{name} ya lo rechazó {when}. Tu decisión no se ha registrado.",
+    not_recorded_title="Decisión no registrada",
+    not_recorded="Tu decisión no se ha registrado.",
+    nothing_sent_title="No se ha enviado nada",
+    nothing_sent="No se ha enviado nada. Abre la petición otra vez.",
+    open_request="Abrir la petición",
+    mismatch_title="No ha cambiado nada",
+    mismatch=(
+        "Tu decisión no se ha registrado y no ha cambiado nada: lo que confirmaste no coincide con "
+        "la petición guardada. Abre la petición otra vez."
+    ),
+    unconfirmed_title="No hemos podido confirmar el resultado",
+    unconfirmed=(
+        "Puede que tu decisión se haya registrado o no. No la envíes otra vez: consulta el estado "
+        "guardado."
+    ),
+    see_stored_state="Ver el estado guardado",
 )
 
 _EN: Final = ReviewText(
@@ -439,7 +536,7 @@ _EN: Final = ReviewText(
         "UNKNOWN": "Unconfirmed",
     },
     nothing_waiting="Nothing is waiting for your decision.",
-    read_at="Read at {time}.",
+    read_at="Read {when}.",
     go_to_inbox="Go to the inbox",
     by_expiry="By expiry",
     inbox_lead="Only what needs a person comes here.",
@@ -453,8 +550,8 @@ _EN: Final = ReviewText(
     refund_request="Refund request",
     refund_of="Refund of",
     to_customer="to",
-    expires_at="Expires at {time}",
-    expired_at="Expired at {time}",
+    expires_at="Expires {when}",
+    expired_at="Expired {when}",
     brief_over_limit=(
         "The AI agent {agent} asks to refund {amount} on order {order}. It is above the "
         "automatic limit of {limit}, so a person decides."
@@ -540,10 +637,10 @@ _EN: Final = ReviewText(
             ("Not known", "Not known", "Not known"),
         ),
     },
-    approved_by_me="Approved by you · {time}",
-    approved_by="Approved by {name} · {time}",
-    rejected_by_me="Rejected by you · {time}",
-    rejected_by="Rejected by {name} · {time}",
+    approved_by_me="Approved by you {when}",
+    approved_by="Approved by {name} {when}",
+    rejected_by_me="Rejected by you {when}",
+    rejected_by="Rejected by {name} {when}",
     refresh="Refresh",
     checked="Checked by Actarven",
     customer="Customer",
@@ -654,6 +751,8 @@ _EN: Final = ReviewText(
         "CONNECTION_ERROR": "The connection to the executor was lost.",
         "HTTP_STATUS": "The executor answered with an error.",
         "INVALID_RESPONSE": "The executor's answer could not be understood.",
+        # A console decision that the gateway refused before T2 (TASK-044).
+        "REVIEW_MISMATCH": "What you confirmed does not match the stored request.",
     },
     other_reason="The policy or the system gave a reason that this console does not know.",
     your_decision="Your decision",
@@ -668,10 +767,7 @@ _EN: Final = ReviewText(
     ),
     reject="Reject…",
     approve="Approve {amount}",
-    decisions_later=(
-        "You cannot decide from here yet: approving and rejecting come in the next version of "
-        "the console."
-    ),
+    no_shortcuts="No keyboard shortcuts: every decision asks for confirmation.",
     no_agent_statement=(
         "Actarven does not collect the agent's explanation: you only see checked facts here."
     ),
@@ -702,6 +798,63 @@ _EN: Final = ReviewText(
     fingerprint="Argument fingerprint",
     approval_deadline="Approval deadline",
     window="{minutes} min from the request",
+    today_at="at {time}",
+    tomorrow_at="tomorrow at {time}",
+    day_at="on {date} at {time}",
+    unknown_advice=(
+        "Result unknown. Do not request it again: an operator must check it. Revoking the policy "
+        "does not cancel it."
+    ),
+    confirm_approve_title="Confirm the approval",
+    confirm_reject_title="Confirm the rejection",
+    action_label="Action",
+    action_approve="Approve this refund",
+    action_reject="Reject this refund",
+    amount_label="Amount",
+    currency_label="Currency",
+    deadline_label="Deadline",
+    approve_consequence=(
+        "Approving authorises the refund. It is checked again before it is carried out, and it "
+        "can still fail or expire."
+    ),
+    reject_consequence=(
+        "Rejecting ends the request: the refund will not be made, and the agent is told."
+    ),
+    confirm_approve="Approve refund of {amount}",
+    confirm_reject="Reject refund of {amount}",
+    go_back="Go back",
+    sending="Sending…",
+    recorded="Decision recorded",
+    already_decided="Already decided",
+    decided_by_other="Decided by someone else",
+    you_approved="You approved this {when}.",
+    you_rejected="You rejected this {when}.",
+    you_had_approved=(
+        "You had already approved this {when}. That decision stands; this rejection was not "
+        "recorded."
+    ),
+    you_had_rejected=(
+        "You had already rejected this {when}. That decision stands; this approval was not "
+        "recorded."
+    ),
+    other_approved="{name} already approved this {when}. Your decision was not recorded.",
+    other_rejected="{name} already rejected this {when}. Your decision was not recorded.",
+    not_recorded_title="Decision not recorded",
+    not_recorded="Your decision was not recorded.",
+    nothing_sent_title="Nothing was sent",
+    nothing_sent="Nothing was sent. Open the request again.",
+    open_request="Open the request",
+    mismatch_title="Nothing changed",
+    mismatch=(
+        "Your decision was not recorded and nothing changed: what you confirmed does not match the "
+        "stored request. Open the request again."
+    ),
+    unconfirmed_title="We could not confirm the result",
+    unconfirmed=(
+        "Your decision may or may not have been recorded. Do not send it again: read the stored "
+        "state."
+    ),
+    see_stored_state="See the stored state",
 )
 
 REVIEW: Final[Mapping[str, ReviewText]] = {"es": _ES, "en": _EN}

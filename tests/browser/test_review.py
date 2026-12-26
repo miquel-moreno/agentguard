@@ -13,6 +13,7 @@ from agentguard.console.formatting import money
 from tests.browser.summary import Summary
 from tests.browser.support import (
     FINISHED,
+    FOR_THE_CONSOLE,
     WAITING_AMOUNT,
     WAITING_TOO_AMOUNT,
     OpenView,
@@ -94,12 +95,16 @@ def test_the_review_inbox(
     shown = _amount(WAITING_AMOUNT, view.language)
     assert shown in _plain(page.get_by_role("heading", level=1).inner_text())
 
+    # The two `waiting` ones first, by expiry; after them those that the decision tests of
+    # TASK-044 have not decided yet (test_decisions.py), which were made later.
     rows = page.locator(".inbox a.row")
     links = [row.get_attribute("href") for row in rows.all()]
     prefix = f"/{view.language}/approvals/"
-    assert links == [prefix + mine["waiting"], prefix + mine["waiting_too"]]  # by expiry
-    assert [row.get_attribute("aria-current") for row in rows.all()] == ["true", None]
-    for row, minor in zip(rows.all(), (WAITING_AMOUNT, WAITING_TOO_AMOUNT), strict=True):
+    assert links[:2] == [prefix + mine["waiting"], prefix + mine["waiting_too"]]
+    assert set(links[2:]) <= {prefix + mine[name] for name in FOR_THE_CONSOLE}
+    current = [row.get_attribute("aria-current") for row in rows.all()]
+    assert current == ["true"] + [None] * (len(links) - 1)
+    for row, minor in zip(rows.all()[:2], (WAITING_AMOUNT, WAITING_TOO_AMOUNT), strict=True):
         amount = row.locator(".ramt")
         assert _amount(minor, view.language) in _plain(amount.inner_text())
         assert amount.evaluate(WHOLE)  # never cut
@@ -118,9 +123,8 @@ def test_a_review_that_waits(
     view: View,
 ) -> None:
     """The second request of the list, chosen there. Everything is there, its row is marked,
-    and the two buttons say that they are disabled, and why."""
-    from playwright.sync_api import expect
-
+    and approve and reject are two links to their confirmation pages (TASK-044): nothing on
+    this screen sends a decision."""
     visitor, mine = open_signed_in(view), approvals[view.language]
     page, text = visitor.page, visitor.strings.review
     path = f"approvals/{mine['waiting_too']}"
@@ -131,12 +135,13 @@ def test_a_review_that_waits(
     shown = _amount(WAITING_TOO_AMOUNT, view.language)
     assert shown in _plain(page.get_by_role("heading", level=1).inner_text())
     assert page.locator(".chip").first.inner_text() == text.situations["waiting"].chip
-    assert page.locator("main form, script").count() == 0
+    assert page.locator("main form, main script, main button").count() == 0
     _assert_one_screen(visitor, view.width)
 
     # The marked row: sunken, with the accent bar at its right edge.
     page.mouse.move(0, 0)  # a row under the pointer is sunken too
-    other, chosen = page.locator(".inbox a.row").all()
+    # The first two rows, as in the inbox test above: TASK-044's requests may follow them.
+    other, chosen = page.locator(".inbox a.row").all()[:2]
     sunken, accent = page.evaluate(SUNKEN_AND_ACCENT)
     assert (other.get_attribute("aria-current"), chosen.get_attribute("aria-current")) == (
         None,
@@ -158,12 +163,11 @@ def test_a_review_that_waits(
     assert abs(own["width"] / track["width"] - share) < 0.02 and own["height"] == 10
 
     approve = text.approve.format(amount=money(WAITING_TOO_AMOUNT, "EUR", view.language).text)
-    for name in (text.reject, approve):
-        button = page.get_by_role("button", name=name, exact=True, disabled=True)
-        assert button.is_visible() and button.is_disabled()
-        expect(button).to_have_accessible_description(text.decisions_later)
-        button.click(force=True)
-    assert visitor.at(path)
+    for name, verb in ((text.reject, "reject"), (approve, "approve")):
+        link = page.get_by_role("link", name=name, exact=True)
+        assert link.is_visible()
+        assert link.get_attribute("href") == f"/{view.language}/{path}/{verb}"
+    assert page.get_by_text(text.no_shortcuts, exact=True).is_visible()
     take_screenshot(visitor, summary, out_dir, f"decision-waiting-{view}")
 
 
@@ -184,8 +188,8 @@ def test_a_review_that_is_over(
         expected = text.situations[name]
         assert page.locator(".chip").first.inner_text() == expected.chip, name
         assert page.get_by_text(expected.message, exact=True).is_visible(), name
-        assert page.locator("main button").count() == 0, name
-        assert page.locator(".inbox a.row").count() == 2, name
+        assert page.locator("main button, main form").count() == 0, name
+        assert page.locator(".inbox a.row").count() >= 2, name  # TASK-044's may still wait
         assert page.locator(".inbox a.row[aria-current]").count() == 0, name
         _assert_one_screen(visitor, view.width)
         take_screenshot(visitor, summary, out_dir, f"decision-{name}-{view}")

@@ -51,6 +51,7 @@ from agentguard.domain.approvals import (
     Verdict,
     decide_review,
 )
+from agentguard.domain.audit import Channel
 from agentguard.domain.canonical import JsonValue, canonical_text
 from agentguard.persistence.actions import StoredAction
 from agentguard.persistence.locks import lock_policy_shared
@@ -240,6 +241,7 @@ def _apply(
     action: StoredAction,
     decision: ApplyReview,
     reviewer_correlation_id: uuid.UUID,
+    channel: Channel | None,
 ) -> None:
     # Each update may only start from the status / state observed under the locks.
     keys: dict[str, object] = {"tenant_id": reviewer.tenant_id, "approval_id": approval_id}
@@ -275,6 +277,8 @@ def _apply(
         "reviewer_id": str(reviewer.principal_id),
         "reviewer_correlation_id": str(reviewer_correlation_id),
     }
+    if channel is not None:  # the console's routes only (TASK-044, DR-12)
+        payload["channel"] = channel.value
     connection.execute(
         _INSERT_AUDIT,
         {
@@ -294,11 +298,15 @@ def review_approval(
     approval_id: uuid.UUID,
     verdict: Verdict,
     reviewer_correlation_id: uuid.UUID,
+    channel: Channel | None = None,
 ) -> ReviewOutcome | None:
     """Run T2 on `connection` (the caller owns the transaction and commits it).
 
     None: no such approval visible to this reviewer (map to 404). Raises ReviewRaceError
     if a conditional update under the locks hits no row (the caller rolls back).
+
+    `channel` is written into the audit event's payload and changes nothing else: the
+    console's routes pass `Channel.CONSOLE`, the API-key routes nothing (TASK-044, DR-12).
     """
     _require_reviewer(reviewer)
     tenant_id = reviewer.tenant_id
@@ -349,7 +357,7 @@ def review_approval(
         return ReviewOutcome(
             approval_id, decision.approval_status, action, ReviewReason.APPROVAL_NOT_PENDING
         )
-    _apply(connection, reviewer, approval_id, action, decision, reviewer_correlation_id)
+    _apply(connection, reviewer, approval_id, action, decision, reviewer_correlation_id, channel)
     return ReviewOutcome(
         approval_id,
         decision.approval_status,
@@ -432,8 +440,10 @@ class ApprovalStore(Protocol):
         approval_id: uuid.UUID,
         verdict: Verdict,
         correlation_id: uuid.UUID,
+        channel: Channel | None = None,
     ) -> ReviewOutcome | None:
-        """Run T2 in its own transaction and commit it; None if not visible."""
+        """Run T2 in its own transaction and commit it; None if not visible. `channel`: the
+        console's routes only."""
 
 
 class EngineApprovalStore:
@@ -460,10 +470,13 @@ class EngineApprovalStore:
         approval_id: uuid.UUID,
         verdict: Verdict,
         correlation_id: uuid.UUID,
+        channel: Channel | None = None,
     ) -> ReviewOutcome | None:
         try:
             with self._engine.begin() as connection:
-                return review_approval(connection, reviewer, approval_id, verdict, correlation_id)
+                return review_approval(
+                    connection, reviewer, approval_id, verdict, correlation_id, channel
+                )
         except ReviewRaceError:
             # Rolled back; report what the database holds now, never overwrite it.
             with self._engine.connect() as connection:

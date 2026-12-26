@@ -174,6 +174,14 @@ Catalogue (`agentguard.domain.audit.CATALOGUE`, the single authoritative list; a
 | `api_credential.issued` / `.revoked` | operator-cli | not a request event (no correlation id) | key CLI |
 | `console_account.created` / `.disabled` / `.reset` | operator-cli | not a request event (no correlation id, no request id) | account CLI (`{account_id, reviewer_id}`, TASK-041) |
 
+**The `channel` key (TASK-044, ADR-004 Amendment 6, DR-12).** When a reviewer decides in the console, T2's payload of `action.approved`, `action.rejected`, `action.approval_expired` or `action.revoked` has one more key, `"channel": "console"`: the shape is T2's own plus `channel` (`CONSOLE_SHAPE`), allowed only for the actor T2 writes the event as (`CONSOLE_SHAPE_ACTORS`; otherwise `verify_chain` reports `CHANNEL_ACTOR_NOT_ALLOWED`), and `console` is its only value. On an expiry or a revocation it records the channel of the attempt, not an approval. The same decision through `POST /v1/approvals/{id}/…` with a reviewer key writes T2's shape without it, byte for byte as before. The reconciler, T3, T4 and the revoke CLI never write it. The SQL oracle checks it as O9 ([`GUARANTEES.md`](GUARANTEES.md)).
+
+| Event (from T2) | Actor allowed with `channel` | Shape without `channel` (API key) | Shape with `channel` (console) |
+|---|---|---|---|
+| `action.approved` / `action.rejected` | the reviewer | `{request_id, approval_id, reason_code, reviewer_id, reviewer_correlation_id}` | the same + `channel` |
+| `action.approval_expired` (T2's, not the reconciler's) | service `gateway` | the same five keys | the same + `channel` |
+| `action.revoked` (T2's, not T3's, T4's or the CLI's) | service `gateway` | the same five keys | the same + `channel` |
+
 Each entry also lists the exact payload key sets its emitting code paths write (for example `action.revoked` has the T2, T3 and T4 shapes) and, since TASK-019, the service actor ids allowed for it (`service_actors`, from `gateway`, `executor`, `reconciler`; for example `action.executed` only `executor`, `action.expired` all three; empty when the event has no service actor). `FORBIDDEN_PAYLOAD_KEYS` = `arguments`, `args`, `args_canonical`, `amount_minor`, `currency`, `order_id`, `key`, `key_hash`, `token`, `password`, at any depth.
 
 `verify_chain(events, current_state, context)` (pure; `context` = the request row's id, agent, tool, version and effect, TASK-019) replays one request's events in id order from `RECEIVED` through the state machine and reports every violation: first event not `action.requested`, an event type that is not a catalogued request event, an illegal transition, a replayed final state different from the stored one, more than one correlation id or request id (the context's included), a missing correlation id, an actor type not allowed for the event, a payload key set not in the catalogue, a forbidden key, an `action.requested` with an unknown effect. Since TASK-019 (audit finding M03) it also checks:
@@ -234,15 +242,14 @@ The full statement (G1–G8: wording, scope, evidence; deferred hardening with r
 
 ## v0.2 (in progress)
 The design is [ADR-004](adr/ADR-004-reviewer-console.md) (accepted, with Amendments 1 to
-5); the plan and gates are in [`ROADMAP.md`](ROADMAP.md), "Phase 5 — v0.2".
+6); the plan and gates are in [`ROADMAP.md`](ROADMAP.md), "Phase 5 — v0.2".
 
-### The reviewer console: what exists (TASK-039, TASK-041 to TASK-043)
+### The reviewer console: what exists (TASK-039, TASK-041 to TASK-044)
 A third process, `console` (`src/agentguard/console/`, `python -m agentguard.serve console`,
 Dockerfile target `console`). A reviewer with an account ("Reviewer accounts" below) can sign
 in, choose a password, see the counts of their tenant, the inbox of pending refunds and
-everything about one of them, and sign out ("Sign-in and sessions" and "The inbox and the
-decision screen" below). **Nothing can be decided yet**: the two buttons are disabled until
-TASK-044.
+everything about one of them, approve or reject one through the gateway, and sign out
+("Sign-in and sessions", "The inbox and the decision screen" and "Approve and reject" below).
 
 | Property | Value |
 |---|---|
@@ -397,10 +404,25 @@ answer into texts, and `catalogue_review.py` has the words in both languages, wi
 for every reason code. A page shows only what the gateway answered for that visit: if the
 gateway does not answer, the page is the fixed 503.
 
+### Approve and reject (TASK-044)
+ADR-004 §5 "Review binding" and §8 have the contract, and its Amendment 6 how it was read. The
+console decides nothing: it asks the gateway, which runs the existing T2 and dispatch.
+
+| Step | Where | What |
+|---|---|---|
+| 1 | console `GET /{lang}/approvals/{id}/approve\|reject` | Reads the approval; only one still waiting and in time gets a form, with a confirmation token (an HMAC under the session token over account, approval, request, fingerprint, verb and time, 10 minutes) |
+| 2 | console `POST` same path | `Origin`, `Host`, full session, form token, exact fields, verb, token, freshness; any failure is one 400 page, "Nothing was sent", and nothing is sent |
+| 3 | gateway `POST /internal/v1/console/approvals/{id}/approve\|reject` | Body exactly `{request_id, args_fingerprint}`; the approval in the session's scope (404); the stored request id and fingerprint compared (409 `REVIEW_MISMATCH`, nothing written); then T2 with `channel` = `console`, and dispatch, as `POST /v1/approvals/{id}/…` |
+| 4 | console | One call, 20 s, never repeated; the result is read back from the gateway: 303 to the decision screen; a 409 shows the stored state with a note; no usable answer is the 502 "We could not confirm the result" |
+
+The reviewer and the tenant come from the live session; the body has no field for them. One
+script, `static/js/console.js`, disables the button while a decision is sent and shows the
+session notice; every page works without it.
+
 ### Planned
-- **Decisions in the console** (TASK-044), then History, Audit and the Policy Lab. The console
-  decides nothing: approve and reject will go through the gateway's existing T2 and dispatch,
-  and the gateway derives the reviewer from the live session.
+- **History, Audit and the Policy Lab** (TASK-045 on). The console decides nothing: approve and
+  reject go through the gateway's existing T2 and dispatch, and the gateway derives the reviewer
+  from the live session.
 - **Sealed audit trail**: an operator-run sealer chains committed audit events outside the
   core transactions, and an offline verifier checks them against signed checkpoints.
 - **Policy Lab**: a read-only comparison of a draft policy with the published one, on

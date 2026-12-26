@@ -15,7 +15,7 @@ For one tenant (tests build isolated tenants, so nothing else can interfere):
 8. every stored audit payload of the tenant has its catalogued value shapes
    (`agentguard.domain.audit.validate_payload_values`, TASK-018) and no forbidden key.
    Checked always, also with `chains=False`;
-9. the independent SQL oracle (TASK-019, external audit M03), O1-O8 below.
+9. the independent SQL oracle (TASK-019, external audit M03), O1-O9 below.
 
 The oracle (`oracle_violations`, `ORACLE_QUERIES`) is raw SQL over the tables. Since
 TASK-032 it lives in `agentguard.sql_oracle` (unchanged queries), so that the owner's
@@ -39,7 +39,9 @@ by the Tech Lead:
   `<= total_minor` (TASK-013's invariant 2, kept);
 - O8 a request T4 concluded `POLICY_STRICTER_AT_EXECUTION` (an `action.failed` event
   with that reason code) is FAILED, has no refund row and no CONSUMED grant (TASK-022,
-  second external review R01: the stricter re-evaluation never has an effect).
+  second external review R01: the stricter re-evaluation never has an effect);
+- O9 an audit event with a `channel` key is a console decision's T2 event, with the value
+  `console` and T2's actor (TASK-044, DR-12).
 
 Each query returns the offending rows; the assertion message names the invariant.
 """

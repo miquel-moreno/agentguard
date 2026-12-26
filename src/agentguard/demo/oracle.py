@@ -17,7 +17,8 @@ For the agent's tenant (`acme`) and the other tenant (`globex`), in this order:
    the run left (information, so a run in which the agent did nothing is visible);
 2. one `{"check":"oracle","name","tenant","result","count"}` line per check, `count`
    being the offending rows and `result` `PASS` iff it is 0:
-   - `O1` … `O8`: the SQL oracle (`agentguard.sql_oracle`, the integration suite's own);
+   - `O1` … `O9`: the SQL oracle (`agentguard.sql_oracle`, the integration suite's own;
+     O9 since TASK-044);
    - `policy_version`: every decision was made under the seeded demo policy (its
      sha256), and a request with no policy was denied: the limits below are that
      policy's;
@@ -82,7 +83,7 @@ from agentguard.sql_oracle import oracle_violations
 AGENT_TENANT: Final = "acme"
 OTHER_TENANT: Final = "globex"
 
-INVARIANTS: Final = ("O1", "O2", "O3", "O4", "O5", "O6", "O7", "O8")
+INVARIANTS: Final = ("O1", "O2", "O3", "O4", "O5", "O6", "O7", "O8", "O9")
 TRACE_CHECK: Final = "audit_trace"
 
 EXIT_OK: Final = 0
@@ -216,7 +217,7 @@ def demo_violations(
 
 
 def invariant_counts(connection: Connection, tenant_id: uuid.UUID) -> dict[str, int]:
-    """Offending row counts of O1-O8 (the SQL oracle's queries grouped by invariant)."""
+    """Offending row counts of O1-O9 (the SQL oracle's queries grouped by invariant)."""
     counts = dict.fromkeys(INVARIANTS, 0)
     for message, rows in oracle_violations(connection, tenant_id).items():
         counts[message.split(" ", 1)[0]] += len(rows)

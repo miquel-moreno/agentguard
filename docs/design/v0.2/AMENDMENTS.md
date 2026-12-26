@@ -25,6 +25,7 @@ refer to the [checkpoint 1 result](../../audits/2026-12-13_v0.2_design_review_re
 | 9 | §2, §4 | Stacked history; local fonts and assets | DR-13 |
 | 10 | §9, §10 | What numbers and screenshots prove | DR-13 |
 | 11 | §6 "Session expiry" | Session-ended copy | DR-06 |
+| 12 | §1 (4), §5 "Decision panel", "Hero"; §6 | Deciding: times, the confirmation page and its outcomes | DR-03, DR-08 |
 
 ### 1. No agent narrative (DR-13)
 "Lo que dice el agente · sin verificar" / "What the agent says · unverified", its quote and its
@@ -138,6 +139,39 @@ Added by the implementer: ADR-004 §8 fixes a longer text than `copy/signin.json
   tu operador."
 - EN: "Your session ended. If you were deciding a request, check its status in History before
   deciding again; if you cannot see it, its outcome is unknown: tell your operator."
+
+### 12. Deciding (DR-03, DR-08)
+Added by the implementer in TASK-044 ([ADR-004 Amendment 6](../../adr/ADR-004-reviewer-console.md#amendment-6-task-044)).
+The reference's buttons and wording stay; these strings fill what change 2 left open.
+
+- **Times** (`{when}` in the deadline, "Read …" and decided-at lines): today "a las {HH:MM}" /
+  "at {HH:MM}"; tomorrow "mañana a las {HH:MM}" / "tomorrow at {HH:MM}"; any other day "el
+  {fecha} a las {HH:MM}" / "on {date} at {HH:MM}"; always with the zone's abbreviation, measured
+  from the gateway's reading time in the configured zone.
+- **The confirmation page:** title "Confirma la aprobación" / "Confirm the approval" and
+  "Confirma el rechazo" / "Confirm the rejection"; the facts (action, amount, currency,
+  customer, order, deadline); the consequence — approve: "Aprobar autoriza el reembolso. Se
+  vuelve a comprobar antes de llevarlo a cabo, y todavía puede fallar o caducar." / "Approving
+  authorises the refund. It is checked again before it is carried out, and it can still fail or
+  expire."; reject: "Rechazar termina la petición: el reembolso no se hará y se le comunica al
+  agente." / "Rejecting ends the request: the refund will not be made, and the agent is told.";
+  one button with the verb and the amount, "Aprobar reembolso de {importe}" / "Approve refund
+  of {amount}" (and "Rechazar…" / "Reject…"); "Volver" / "Go back". While it is sent:
+  "Enviando…" / "Sending…".
+- **A decision that was not recorded** (409, from the stored state): "Ya lo aprobaste {when}." /
+  "You approved this {when}." (a double submit, neutral); "Ya lo habías aprobado
+  {when}. Esa decisión se mantiene; este rechazo no se ha registrado." and its mirror;
+  "{name} ya lo aprobó {when}. Tu decisión no se ha registrado." and its mirror; expired or
+  withdrawn first: "Decisión no registrada" / "Decision not recorded", with the state matrix's
+  words for what it is.
+- **The fixed pages:** "No se ha enviado nada. Abre la petición otra vez." / "Nothing was sent.
+  Open the request again." (400, any check of the console); "No ha cambiado nada" / "Nothing
+  changed" (409 `REVIEW_MISMATCH`); "No hemos podido confirmar el resultado" / "We could not
+  confirm the result", which says the decision may or may not be recorded, not to send it
+  again, and links to the stored state (502).
+- **`UNKNOWN`** on the decision screen adds: "Resultado desconocido. No la pidas otra vez: un
+  operador tiene que comprobarla. Revocar la política no la cancela." / "Result unknown. Do not
+  request it again: an operator must check it. Revoking the policy does not cancel it."
 
 ## Strings in `copy/` that are superseded
 The files stay as approved. The console's catalogue does not use these strings.

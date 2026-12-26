@@ -6,13 +6,15 @@
 - Chromium is launched in one place, explicitly without its sandbox;
 - the second-port listener notes whether `ag_console` arrived, and never its value;
 - the synthetic cookie has exactly the attributes of the console's own;
-- summary.json: counts, the recorded fact, and which axe findings fail the run.
+- summary.json: counts, the failed tests without any secret, the recorded fact, and which axe
+  findings fail the run.
 """
 
 import ast
 import collections
 import http.client
 import json
+import os
 import re
 import secrets
 import subprocess
@@ -30,7 +32,7 @@ from agentguard.console.states import Situation
 from agentguard.domain.accounts import SOURCE_FAILURE_LIMIT
 from agentguard.seed import TENANTS
 from tests.browser.second_port import SecondPort, names_session_cookie
-from tests.browser.summary import Counts, Summary, axe_findings, count, describe
+from tests.browser.summary import Counts, Summary, axe_findings, count, describe, error_line
 from tests.browser.support import (
     CONSOLE,
     FINISHED,
@@ -130,7 +132,7 @@ def test_the_order_of_the_tests() -> None:
         for node in ast.parse(path.read_text(encoding="utf-8")).body
         if isinstance(node, ast.FunctionDef) and "approvals" in {a.arg for a in node.args.args}
     }
-    assert len(using) == 6
+    assert len(using) == 12  # six since TASK-043, six more for the decisions of TASK-044
     early = names[2 : 2 + sum(name in using for name in names)]
     assert set(early) == using
 
@@ -315,6 +317,126 @@ def test_a_test_that_passed_but_failed_in_its_teardown_is_failed() -> None:
     assert count([], [], [], []) == Counts(0, 0, 0, 0)
 
 
+def test_a_failure_is_its_id_and_the_first_line_of_its_error() -> None:
+    summary = Summary()
+    summary.record_failure("t.py::a[es]", "\n  TimeoutError: 10000ms exceeded.\nCall log:\n - x")
+    summary.record_failure("t.py::a[es]", "assert [1] == []")  # its teardown: still one test
+    summary.record_failure("t.py::b[en]", "x " * 400)
+    summary.record_failure("t.py::c[en]", "")
+    assert summary.document(Counts(3, 0, 3, 0))["failures"] == [
+        {"test": "t.py::a[es]", "error": "TimeoutError: 10000ms exceeded."},
+        {"test": "t.py::b[en]", "error": ("x " * 150)},
+        {"test": "t.py::c[en]", "error": ""},
+    ]
+
+
+def test_an_error_line_hides_secrets_before_it_is_cut() -> None:
+    short = f"{secrets.token_hex(3)}-pw"  # nothing but the list says that it is one
+    known = [short, f"{short}-longer", "browser-es", ""]
+    assert error_line(f"typed {short}-longer, {short} as browser-es", known) == (
+        "typed [hidden], [hidden] as [hidden]"
+    )
+    for token in (
+        secrets.token_urlsafe(32),  # a session
+        secrets.token_hex(32),  # a form token, a confirmation token
+        new_password(),
+        f"ag_{secrets.token_urlsafe(32)}",
+    ):
+        random = re.search(r"[A-Z0-9]", token) is not None
+        assert random  # else it would be one in millions that looks like a long name
+        line = error_line(f"assert 'ag_console={token}; Path=/' == ''")
+        same = line == "assert 'ag_console=[hidden]; Path=/' == ''"
+        assert same
+        # Across the cut: no part of it is left.
+        line = error_line("x " * 145 + token)
+        same = line == ("x " * 145 + "[hidden]")[:300]
+        assert same
+
+
+def test_an_error_line_keeps_what_is_no_secret() -> None:
+    for line in (
+        f"assert '{CONSOLE}/es/approvals/{uuid.uuid4()}/approve' == ''",
+        "playwright._impl._errors.TimeoutError: Locator.click: Timeout 10000ms exceeded.",
+        "ValueError: too many values to unpack (expected 2, got 7)",
+        "NameError: name 'test_the_review_confirmation_pages' is not defined",
+    ):
+        assert error_line(line) == line
+
+
+FAILING_FILE = """
+import pytest
+
+
+@pytest.fixture
+def broken():
+    raise ValueError("in the setup")
+
+
+@pytest.fixture
+def leaves_something():
+    yield
+    assert [1] == []
+
+
+def test_passes(people):
+    pass
+
+
+def test_fails(people):
+    raise RuntimeError("typed " + people["es"].password + " as " + people["es"].login)
+
+
+def test_setup(broken):
+    pass
+
+
+def test_teardown(leaves_something):
+    pass
+
+
+def test_what_the_last_test_sees(summary):
+    assert [failure["test"].rpartition("::")[2] for failure in summary.failures] == [
+        "test_fails",
+        "test_setup",
+        "test_teardown",
+    ]
+"""
+
+
+def test_the_failures_of_a_run_reach_the_summary(tmp_path: Path) -> None:
+    """A real run of pytest with the suite's conftest.py, on a file that fails in the three
+    phases. The last test of the suite reads them as they are, before the file is written."""
+    file, results = tmp_path / "test_failing.py", tmp_path / "out"
+    file.write_text(FAILING_FILE, encoding="utf-8")
+    results.mkdir()
+    passwords = {named.password_variable: new_password() for named in PEOPLE.values()}
+    result = subprocess.run(  # noqa: S603 - fixed program, this interpreter
+        [
+            *(sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"),
+            *("-p", "tests.browser.conftest", str(file)),
+        ],
+        cwd=ROOT,
+        env={**os.environ, **passwords, "AGENTGUARD_BROWSER_OUT": str(results)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 1
+    written = (results / "summary.json").read_text(encoding="utf-8")
+    shown = any(password in written for password in passwords.values())
+    assert not shown
+    document = json.loads(written)
+    assert document["tests"] == {"run": 5, "passed": 2, "failed": 3, "skipped": 0}
+    failures = [(each["test"].rpartition("::")[2], each["error"]) for each in document["failures"]]
+    assert failures == [
+        ("test_fails", "RuntimeError: typed [hidden] as [hidden]"),
+        ("test_setup", "ValueError: in the setup"),
+        ("test_teardown", failures[2][1]),
+    ]
+    assert failures[2][1].startswith("assert [1] == []")
+
+
 def test_serious_and_critical_findings_fail_and_the_others_are_listed() -> None:
     violations = [
         {"id": impact or "none", "impact": impact, "help": "h", "nodes": [{"target": ["#x"]}]}
@@ -359,6 +481,7 @@ def test_the_second_port_fact(tmp_path: Path, recorded: list[bool], expected: bo
     document = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
     assert document == {
         "tests": {"run": 3, "passed": 2, "failed": 1, "skipped": 0},
+        "failures": [],
         "browser": "chromium 1.2.3",
         "chromium_sandbox": False,
         "second_port_receives_session_cookie": expected,

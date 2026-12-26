@@ -75,16 +75,53 @@ change in the database. Their pages are tested without a browser
 
 **An approval lasts 15 minutes.** The tests that need one run right after the first sign-in.
 
+### The decisions (TASK-044)
+
+The script asks for five more waiting requests in each tenant (`FOR_THE_CONSOLE` in
+`scripts/console-browser-requests`: approve and reject, each with and without JavaScript, and
+one for the double submit, 60.00 each, on orders whose cumulative amount stays in the
+approval band). `tests/browser/test_decisions.py` decides them in the console, in both
+languages:
+
+- **The confirmation pages** in both themes and at 1440, 768 and 390 px: the title, the
+  consequence, one button with the verb and the amount, the way back, no autofocus on the
+  button, no other field, no horizontal scroll, axe.
+- **With the keyboard and JavaScript:** the test answers the first `POST` itself with 204, so the
+  browser stays on the page and the console receives nothing: the button is disabled and says
+  "Sending…", and a second submit sends nothing. Then the form is opened again and sent for real,
+  and the stored result is shown. A tampered form gets the 400 page "Nothing was sent", whose
+  message has the focus.
+- **Without JavaScript** (`visit(..., javascript=False)`): the same decision, the same result.
+- **Double submit:** a double click is one `POST`, and a later submit of the same page sends no
+  other (the same 204; Chromium alone would send it). After the real decision, the form of a
+  second tab is the 409 page with "You approved this at …", focused.
+
+Not shown in a browser: "decided by someone else", "expired meanwhile" and "We could not confirm
+the result". They need a second reviewer at the same moment, a 15-minute wait or a dropped
+answer; the unit page tests and the PostgreSQL tests (`tests/integration/test_console_decisions.py`)
+cover them. The idle session notice appears `min(120 s, idle / 4)` before the end, so 15 s here.
+
 ## What is in `browser-out/`
 
 | File | Content |
 |---|---|
 | `host-check.json` | Checked **from the host**, not from a container (DR-10): the address of the console's port, the answer of `/healthz`, every port the project publishes, and the commit |
-| `summary.json` | Tests run, passed and failed; the browser and axe-core versions; `second_port_receives_session_cookie` and `second_port_receives_real_session_cookie`; the accessibility findings: `accessibility_blocking` (`serious` and `critical`, which fail the run) and `accessibility_advisory` (the others) |
+| `summary.json` | Tests run, passed and failed; `failures`: for each failed test, its id (`test`) and the first line of its error (`error`), cut to 300 characters (below); the browser and axe-core versions; `second_port_receives_session_cookie` and `second_port_receives_real_session_cookie`; the accessibility findings: `accessibility_blocking` (`serious` and `critical`, which fail the run) and `accessibility_advisory` (the others) |
 | `sign-in-*.png`, `404-*.png`, `failure-*.png`, `password-*.png`, `home-*.png` | 80 screenshots: five pages, two languages, two themes, four widths (1440, 1024, 768, 390). `failure` is a refused sign-in; `home` has the account panel open |
 | `inbox-*.png`, `decision-waiting-*.png` | 32 screenshots of the review screen (the list and one request) in the same 16 views: `inbox`, as the link "Inbox" opens it, with the first request; `decision-waiting`, with the second one chosen, its row marked and three parts on the ruler, this request's hatched |
 | `decision-refunded-*.png`, `-not_carried_out-`, `-rejected-`, `-revoked-`, `-unknown-` | 40 screenshots of the same screen with five requests that are over or unknown, so no row is marked; two languages, two themes, widths 1440 and 390 |
+| `confirm-approve-*.png`, `confirm-reject-*.png` | 24 screenshots of the confirmation pages: two languages, two themes, widths 1440, 768 and 390 (TASK-044) |
+| `decided-approved-*.png`, `decided-rejected-*.png`, `nothing-sent-*.png`, `you-approved-*.png` | 8 screenshots after a decision, one per language: the stored result of an approval and of a rejection, the 400 page of a tampered form, and the 409 note of a double submit (TASK-044) |
 | `second-port-*.png` | The page of the second listener used by the DR-01 test |
+
+**No secret in `failures`.** An error line can quote what a page or a cookie held. Before the
+line is cut, the suite replaces with `[hidden]` the login names and every password of the run,
+and any run of 20 or more letters, digits, `-` and `_` that has a digit or a capital and is not
+a UUID: the form of a session token, a form token or a key. So a long name in an error may be
+hidden too; the full error is in the terminal. The failures are recorded as they happen, so the
+last test, which looks for the passwords in the results, reads them as well, and
+`scripts/console-browser` searches the finished file, like every other result, for the
+temporary passwords and the API keys.
 
 ## The second port (DR-01)
 
@@ -137,7 +174,8 @@ checked from the host instead.
   run fails on `serious` and `critical` findings and lists the others. Nobody has used a
   screen reader here.
 - One browser engine (the Chromium build that Playwright 1.66.0 pins), not Firefox or Safari.
-- No decision yet (TASK-044): the two buttons are checked to be disabled, and nothing more.
+- The races of a decision (two reviewers, the deadline, a revocation, a lost answer): they are
+  tested on PostgreSQL with pause points, not in a browser (TASK-044).
 
 ## Where the code is
 

@@ -2,7 +2,8 @@
 
 Each call carries the service token, the browser's session token and the request's
 correlation id, and nothing about who the reviewer is: the gateway finds that out. All of
-them are reads: who is signed in, the overview's counts, one page of the queue, one approval.
+them are reads: who is signed in, the overview's counts, one page of the queue, one approval;
+and one is not: `decide` (TASK-044), whose answers are `Decision`s and never an exception.
 
 Few answers are possible, and no other is guessed:
 
@@ -15,6 +16,7 @@ Few answers are possible, and no other is guessed:
 """
 
 import asyncio
+import json
 import uuid
 from enum import Enum
 from typing import Annotated, Final, Protocol
@@ -22,13 +24,17 @@ from typing import Annotated, Final, Protocol
 import httpx
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
+from agentguard.console.confirmation import Verb
 from agentguard.correlation import CORRELATION_ID_HEADER, current_correlation, get_logger
 from agentguard.domain.actions import ActionState
 from agentguard.domain.approvals import ApprovalStatus
+from agentguard.domain.review_facts import DecisionRefusal
 
 logger = get_logger(__name__)
 
 GATEWAY_TIMEOUT_SECONDS: Final = 5.0
+# A decision runs T2 and, for an approval, the executor's call (ADR-004 §8: 20 s).
+DECISION_TIMEOUT_SECONDS: Final = 20.0
 MAX_ANSWER_BYTES: Final = 65536
 QUEUE_PAGE_SIZE: Final = 20
 _PREFIX: Final = "/internal/v1/console"
@@ -230,6 +236,28 @@ class GatewayUnavailableError(Exception):
         super().__init__("the gateway gave no usable answer")
 
 
+class Decision(Enum):
+    """What the console may conclude from the answer to a decision. Never what was decided:
+    that is read back with `approval`.
+
+    - `SENT`: a 2xx; T2 committed something;
+    - `NOT_PENDING`: 409 with T2's code (`APPROVAL_NOT_PENDING`, `APPROVAL_EXPIRED`,
+      `POLICY_REVOKED`): this decision was not recorded;
+    - `REVIEW_MISMATCH`: 409 `REVIEW_MISMATCH`: nothing was done;
+    - `UNCONFIRMED`: anything else, a timeout and a lost connection included. Nobody knows
+      whether T2 ran, so nothing is inferred and nothing is sent again."""
+
+    SENT = "SENT"
+    NOT_PENDING = "NOT_PENDING"
+    REVIEW_MISMATCH = "REVIEW_MISMATCH"
+    UNCONFIRMED = "UNCONFIRMED"
+
+
+_NOT_PENDING_CODES: Final = frozenset(
+    {"APPROVAL_NOT_PENDING", "APPROVAL_EXPIRED", "POLICY_REVOKED"}
+)
+
+
 class Gateway(Protocol):
     async def session(self, session_token: str) -> GatewaySession | SessionEnded: ...
 
@@ -243,6 +271,15 @@ class Gateway(Protocol):
         self, session_token: str, approval_id: uuid.UUID
     ) -> GatewayApproval | SessionEnded | Refused: ...
 
+    async def decide(
+        self,
+        session_token: str,
+        approval_id: uuid.UUID,
+        verb: Verb,
+        request_id: uuid.UUID,
+        args_fingerprint: str,
+    ) -> Decision | SessionEnded | Refused: ...
+
 
 class HttpGateway:
     """A new connection per call, no redirect, no proxy from the environment."""
@@ -253,10 +290,12 @@ class HttpGateway:
         service_token: SecretStr,
         timeout_seconds: float = GATEWAY_TIMEOUT_SECONDS,
         transport: httpx.AsyncBaseTransport | None = None,
+        decision_timeout_seconds: float = DECISION_TIMEOUT_SECONDS,
     ) -> None:
         self._base_url = f"{gateway_url}{_PREFIX}"
         self._service_token = service_token
         self._timeout = timeout_seconds
+        self._decision_timeout = decision_timeout_seconds
         self._transport = transport  # tests only
 
     async def session(self, session_token: str) -> GatewaySession | SessionEnded:
@@ -280,27 +319,71 @@ class HttpGateway:
         answer = await self._get(f"/approvals/{approval_id}", session_token)
         return _answer(GatewayApproval, *answer, Refused.NOT_FOUND)
 
+    async def decide(
+        self,
+        session_token: str,
+        approval_id: uuid.UUID,
+        verb: Verb,
+        request_id: uuid.UUID,
+        args_fingerprint: str,
+    ) -> Decision | SessionEnded | Refused:
+        """One `POST`, never repeated (ADR-004 §8): the body is exactly the two values the
+        reviewer confirmed. Nothing of the answer's body is used but a problem's code."""
+        body = json.dumps(
+            {"request_id": str(request_id), "args_fingerprint": args_fingerprint},
+            separators=(",", ":"),
+        ).encode("ascii")
+        try:
+            status, answer = await self._call(
+                "POST",
+                f"/approvals/{approval_id}/{verb.value}",
+                session_token,
+                content=body,
+                timeout=self._decision_timeout,
+            )
+        except GatewayUnavailableError:
+            return Decision.UNCONFIRMED
+        return _decision(status, answer)
+
     async def _get(
         self, path: str, session_token: str, query: dict[str, str] | None = None
+    ) -> tuple[int, bytes]:
+        return await self._call("GET", path, session_token, query=query, timeout=self._timeout)
+
+    async def _call(
+        self,
+        method: str,
+        path: str,
+        session_token: str,
+        *,
+        timeout: float,
+        query: dict[str, str] | None = None,
+        content: bytes | None = None,
     ) -> tuple[int, bytes]:
         headers = {
             "Authorization": f"Bearer {self._service_token.get_secret_value()}",
             "X-Console-Session": session_token,
         }
+        if content is not None:
+            headers["Content-Type"] = "application/json"
         correlation_id = current_correlation()
         if correlation_id is not None:
             headers[CORRELATION_ID_HEADER] = str(correlation_id)
         try:
             async with (
-                asyncio.timeout(self._timeout),
+                asyncio.timeout(timeout),
                 httpx.AsyncClient(
-                    timeout=self._timeout,
+                    timeout=timeout,
                     follow_redirects=False,
                     trust_env=False,
                     transport=self._transport,
                 ) as client,
                 client.stream(
-                    "GET", f"{self._base_url}{path}", headers=headers, params=query
+                    method,
+                    f"{self._base_url}{path}",
+                    headers=headers,
+                    params=query,
+                    content=content,
                 ) as response,
             ):
                 status = response.status_code
@@ -338,6 +421,28 @@ def _answer[Body: BaseModel](
         raise GatewayUnavailableError from None
     logger.error("gateway answer refused: status %d", status)
     raise GatewayUnavailableError
+
+
+def _decision(status: int, body: bytes) -> Decision | SessionEnded | Refused:
+    """The answer to a decision. A body that is not the expected problem is `UNCONFIRMED`."""
+    if 200 <= status < 300:
+        return Decision.SENT
+    if status in (401, 404, 409):
+        try:
+            code = _Problem.model_validate_json(body).code
+        except ValidationError as exc:
+            logger.error("gateway answer refused: %s", type(exc).__name__)
+            return Decision.UNCONFIRMED
+        if status == 401 and code == _SESSION_INVALID:
+            return SESSION_ENDED
+        if status == 404 and code == Refused.NOT_FOUND.value:
+            return Refused.NOT_FOUND
+        if status == 409 and code in _NOT_PENDING_CODES:
+            return Decision.NOT_PENDING
+        if status == 409 and code == DecisionRefusal.REVIEW_MISMATCH.value:
+            return Decision.REVIEW_MISMATCH
+    logger.error("gateway decision answer: status %d", status)
+    return Decision.UNCONFIRMED
 
 
 def _usable[Body: BaseModel](answer: Body | SessionEnded | Refused) -> Body | SessionEnded:

@@ -3,7 +3,7 @@
 Two kinds of check exist side by side: the chain check, which runs the operator's
 verifier (`trace_request`), and the raw-SQL oracles, which must not reuse that code:
 
-- `agentguard.sql_oracle` (`oracle_violations` and `ORACLE_QUERIES`, O1-O8): extracted
+- `agentguard.sql_oracle` (`oracle_violations` and `ORACLE_QUERIES`, O1-O9): extracted
   from `tests/integration/invariants.py` in TASK-032 so that the owner's demo oracle can
   run it inside the runtime image; the integration invariants import it from there and
   define no oracle of their own;

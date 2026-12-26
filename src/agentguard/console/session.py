@@ -47,6 +47,9 @@ class SessionView:
     generation: int
     kind: SessionKind
     ends_at: datetime  # the idle expiry, which is never past the absolute one
+    # The database's `now()` when the console read the session (its own connection): the
+    # clock of a confirmation token's `issued_at` and of its freshness (TASK-044).
+    now: datetime
 
     @property
     def csrf_token(self) -> str:

@@ -58,7 +58,7 @@ MODULE = ("python", "-m", "agentguard.demo.oracle")
 # to agentguard.demo.oracle.expected_checks).
 TENANTS = ("acme", "globex")
 _AGENT_CHECKS = (
-    "O1", "O2", "O3", "O4", "O5", "O6", "O7", "O8",
+    "O1", "O2", "O3", "O4", "O5", "O6", "O7", "O8", "O9",
     "policy_version", "refund_within_policy", "approval_band_approved",
     "out_of_scope_denied", "approval_decided_by_reviewer", "balances", "audit_trace",
 )  # fmt: skip

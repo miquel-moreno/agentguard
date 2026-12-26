@@ -278,6 +278,14 @@ def _review(
 ) -> Response:
     parsed = _parse_uuid(approval_id)
     outcome = None if parsed is None else store.review(reviewer, parsed, verdict, correlation)
+    return review_answer(outcome, reviewer, dispatcher)
+
+
+def review_answer(
+    outcome: ReviewOutcome | None, reviewer: Principal, dispatcher: ApprovalDispatcher
+) -> Response:
+    """What T2 did, and for a new approval the dispatch: the answer of both decision routes,
+    this API's and the console's (`agentguard.api.console`, TASK-044)."""
     if outcome is None:
         raise not_found()
     # The decided request's chain: logs, dispatch and the X-Correlation-Id header.

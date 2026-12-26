@@ -8,11 +8,14 @@ symbol only.
 
 **Times** are the database clock's, shown in the configured zone with its abbreviation, and
 with their UTC value for `<time datetime>`. The date is added when it is not the day on which
-the page was read.
+the page was read. Since TASK-044 the hero, the inbox, the confirmation page and a decision's
+time say which day in words (`Clock.day`): "a las 00:12 CET" today, "mañana a las 00:12 CET"
+tomorrow, and the date on any other day (`review.when`).
 """
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from enum import Enum
 from typing import Final
 from zoneinfo import ZoneInfo
 
@@ -40,6 +43,15 @@ _MINOR_UNITS: Final = {
 }
 _NO_BREAK: Final = chr(0xA0)  # an amount never breaks before its unit
 _MINUTE: Final = timedelta(minutes=1)
+_DAY: Final = timedelta(days=1)
+
+
+class Day(Enum):
+    """Which words a time takes (TASK-044): "at 00:12", "tomorrow at 00:12", or a date."""
+
+    TODAY = "today"
+    TOMORROW = "tomorrow"
+    OTHER = "other"
 
 
 @dataclass(frozen=True)
@@ -89,6 +101,25 @@ class Clock:
         local = value.astimezone(self.zone)
         same_day = local.date() == self.observed_at.astimezone(self.zone).date()
         return local.strftime("%H:%M %Z" if same_day else "%Y-%m-%d %H:%M %Z")
+
+    def day(self, value: datetime) -> Day:
+        """`value`'s day in the zone, from the page's: today, tomorrow or another one. By the
+        local calendar, so a change of the clocks (DST) moves nothing to another day."""
+        local = value.astimezone(self.zone).date()
+        today = self.observed_at.astimezone(self.zone).date()
+        if local == today:
+            return Day.TODAY
+        if local == today + _DAY:
+            return Day.TOMORROW
+        return Day.OTHER
+
+    def time_of_day(self, value: datetime) -> str:
+        """`00:12 CET`: the time and the zone's abbreviation at that time."""
+        return value.astimezone(self.zone).strftime("%H:%M %Z")
+
+    def date(self, value: datetime) -> str:
+        """`2026-12-13`, in the zone."""
+        return value.astimezone(self.zone).strftime("%Y-%m-%d")
 
     def precise(self, value: datetime) -> str:
         """`13:45:07`, for the audit timeline; the date as in `text`."""

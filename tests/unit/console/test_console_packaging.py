@@ -291,8 +291,9 @@ def test_the_wheel_contains_the_templates_and_the_static_files(tmp_path: Path) -
         for path in sorted((CONSOLE_ROOT / folder).rglob("*"))
         if path.is_file()
     ]
-    # 16 templates, 2 CSS, FONTS.md, the 13 owner files and the list of common passwords.
-    assert len(expected) == 33
+    # 18 templates, 2 CSS, 1 script (TASK-044), FONTS.md, the 13 owner files and the list of
+    # common passwords.
+    assert len(expected) == 36
     for path in expected:
         name = path.relative_to(ROOT / "src").as_posix()
         assert packed.get(name) == path.read_bytes(), name
@@ -344,7 +345,13 @@ def test_the_owners_binaries_are_unchanged(name: str) -> None:
 
 def test_there_is_no_other_static_file() -> None:
     found = {p.relative_to(STATIC_ROOT).as_posix() for p in STATIC_ROOT.rglob("*") if p.is_file()}
-    assert found == {*BINARIES, "css/tokens.css", "css/console.css", "fonts/FONTS.md"}
+    assert found == {
+        *BINARIES,
+        "css/tokens.css",
+        "css/console.css",
+        "fonts/FONTS.md",
+        "js/console.js",  # TASK-044
+    }
 
 
 def test_the_fonts_record_is_complete() -> None:

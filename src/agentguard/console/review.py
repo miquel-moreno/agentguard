@@ -14,7 +14,8 @@ from datetime import datetime
 from typing import Final
 
 from agentguard.console.catalogue_review import ReviewText, Step
-from agentguard.console.formatting import Clock, Money, money, percent, share, utc
+from agentguard.console.confirmation import Verb
+from agentguard.console.formatting import Clock, Day, Money, money, percent, share, utc
 from agentguard.console.gateway import (
     GatewayApproval,
     GatewayNow,
@@ -59,6 +60,19 @@ def _reason(text: ReviewText, code: str) -> str:
     return text.reasons.get(code, text.other_reason)
 
 
+def when(text: ReviewText, clock: Clock, value: datetime) -> str:
+    """`a las 00:12 CET`, `mañana a las 00:12 CET` or `el 2026-12-13 a las 00:12 CET`: the day
+    in words from the page's own time (TASK-044)."""
+    time = clock.time_of_day(value)
+    match clock.day(value):
+        case Day.TODAY:
+            return text.today_at.format(time=time)
+        case Day.TOMORROW:
+            return text.tomorrow_at.format(time=time)
+        case Day.OTHER:
+            return text.day_at.format(date=clock.date(value), time=time)
+
+
 # --- the overview -------------------------------------------------------------------------
 
 
@@ -91,7 +105,8 @@ def overview_view(overview: GatewayOverview, text: ReviewText, clock: Clock) -> 
 
 
 def _read_at(text: ReviewText, clock: Clock) -> Moment:
-    return Moment(text.read_at.format(time=clock.text(clock.observed_at)), utc(clock.observed_at))
+    observed = clock.observed_at
+    return Moment(text.read_at.format(when=when(text, clock, observed)), utc(observed))
 
 
 # --- the inbox ----------------------------------------------------------------------------
@@ -259,7 +274,8 @@ class DecisionView:
     now_gap: Gap | None
     ruler: RulerView | None
     next_steps: tuple[Step, ...]
-    approve: str | None
+    approve: str  # the link to the confirmation page, when `waiting`
+    advice: str | None  # what to do, beside the message (UNKNOWN)
     events: tuple[EventView, ...]
     events_truncated: bool
     technical: tuple[Fact, ...]
@@ -313,13 +329,13 @@ def _decided(found: GatewayApproval, text: ReviewText, clock: Clock) -> Moment |
     decided = found.decided
     if decided is None:
         return None
-    time = clock.text(decided.decided_at)
+    moment = when(text, clock, decided.decided_at)
     if found.approval_status is ApprovalStatus.REJECTED:
         mine, theirs = text.rejected_by_me, text.rejected_by
     else:  # approved, and possibly revoked later
         mine, theirs = text.approved_by_me, text.approved_by
     sentence = mine if decided.is_me else theirs
-    return Moment(sentence.format(name=decided.reviewer_name, time=time), utc(decided.decided_at))
+    return Moment(sentence.format(name=decided.reviewer_name, when=moment), utc(decided.decided_at))
 
 
 def _rule(found: GatewayApproval, text: ReviewText, language: str) -> tuple[str, str | None]:
@@ -454,7 +470,9 @@ def decision_view(
         deadline=(
             None
             if deadline is None
-            else Moment(deadline.format(time=clock.text(found.expires_at)), utc(found.expires_at))
+            else Moment(
+                deadline.format(when=when(text, clock, found.expires_at)), utc(found.expires_at)
+            )
         ),
         left=left,
         amount=amount,
@@ -506,8 +524,115 @@ def decision_view(
         now_gap=_gap(found, text, "cumulative.now"),
         ruler=None if now is None or scale is None else _ruler(now, scale, text, language),
         next_steps=text.next_steps,
-        approve=None if amount is None else text.approve.format(amount=amount.text),
+        approve=text.action_approve if amount is None else text.approve.format(amount=amount.text),
+        advice=text.unknown_advice if state is Situation.UNKNOWN else None,
         events=_events(found, text, clock),
         events_truncated="events" in found.missing,
         technical=_technical(found, text),
+    )
+
+
+# --- deciding (TASK-044) ------------------------------------------------------------------
+
+
+def decidable(found: GatewayApproval, clock: Clock) -> bool:
+    """Only the stored pair `PENDING`/`PENDING_APPROVAL`, before its deadline, gets a form. T2
+    judges the deadline again: this only decides what the page offers."""
+    state = situation(
+        found.approval_status,
+        found.request_state,
+        in_time=clock.in_time(found.expires_at),
+        decided=found.decided is not None,
+    )
+    return state is Situation.WAITING
+
+
+@dataclass(frozen=True)
+class ConfirmView:
+    """The confirmation page (ADR-004 §8: what, how much, which currency, for whom, which order,
+    until when, and what follows). Approve and reject have the same fields."""
+
+    verb: str
+    title: str
+    action: str
+    amount: Money | None
+    amount_gap: Gap | None
+    currency: str | None
+    customer: str | None
+    customer_gap: Gap | None
+    order: str | None
+    order_total: str | None
+    order_total_code: str | None
+    order_gap: Gap | None
+    deadline: Moment
+    left: str
+    consequence: str
+    submit: str
+
+
+def confirm_view(
+    found: GatewayApproval, verb: Verb, text: ReviewText, language: str, clock: Clock
+) -> ConfirmView:
+    action, order = found.action, found.order
+    amount = None if action is None else money(action.amount_minor, action.currency, language)
+    total = None if order is None else money(order.total_minor, order.currency, language)
+    approving = verb is Verb.APPROVE
+    if amount is None:
+        submit = text.action_approve if approving else text.action_reject
+    else:
+        submit = (text.confirm_approve if approving else text.confirm_reject).format(
+            amount=amount.text
+        )
+    return ConfirmView(
+        verb=verb.value,
+        title=text.confirm_approve_title if approving else text.confirm_reject_title,
+        action=text.action_approve if approving else text.action_reject,
+        amount=amount,
+        amount_gap=_gap(found, text, "action"),
+        currency=None if action is None else action.currency,
+        customer=None if found.customer is None else _shown_name(found.customer.name),
+        customer_gap=_gap(found, text, "customer"),
+        order=None if action is None else action.order_label,
+        order_total=None if total is None else text.order_total.format(total=total.text),
+        order_total_code=None if total is None else total.code_beside,
+        order_gap=_gap(found, text, "order"),
+        deadline=Moment(
+            text.expires_at.format(when=when(text, clock, found.expires_at)),
+            utc(found.expires_at),
+        ),
+        left=_left(text, clock, found.expires_at),
+        consequence=text.approve_consequence if approving else text.reject_consequence,
+        submit=submit,
+    )
+
+
+@dataclass(frozen=True)
+class AttemptNote:
+    """What the decision screen says about a decision that the gateway did not record (409).
+    From the verb the reviewer tried and the stored state only: never from the `POST` answer."""
+
+    title: str
+    text: str
+    kind: str  # a colour class of tokens.css
+
+
+def attempt_note(found: GatewayApproval, verb: Verb, text: ReviewText, clock: Clock) -> AttemptNote:
+    decided = found.decided
+    if decided is None:
+        # Expired or withdrawn before anyone decided: the matrix's words say what it is.
+        return AttemptNote(text.not_recorded_title, text.not_recorded, "c-warn")
+    moment = when(text, clock, decided.decided_at)
+    stored = Verb.REJECT if found.approval_status is ApprovalStatus.REJECTED else Verb.APPROVE
+    if decided.is_me and stored is verb:
+        # A double submit: the reviewer's own decision, not an error (ADR-004 §8, "Races").
+        sentence = text.you_approved if stored is Verb.APPROVE else text.you_rejected
+        return AttemptNote(text.recorded, sentence.format(when=moment), "c-neu")
+    if decided.is_me:
+        sentence = text.you_had_approved if stored is Verb.APPROVE else text.you_had_rejected
+        return AttemptNote(text.already_decided, sentence.format(when=moment), "c-warn")
+    sentence = text.other_approved if stored is Verb.APPROVE else text.other_rejected
+    return AttemptNote(
+        text.decided_by_other,
+        sentence.format(name=decided.reviewer_name, when=moment),
+        "c-warn",
     )

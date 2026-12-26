@@ -45,7 +45,9 @@ from agentguard.seed import (
     seed_id,
 )
 from tests.browser.support import (
+    CONSOLE_AMOUNT,
     FINISHED,
+    FOR_THE_CONSOLE,
     IDLE_SECONDS,
     PEOPLE,
     WAITING_AMOUNT,
@@ -451,7 +453,7 @@ def test_the_requests_are_made_through_the_gateways_api(stack: Stack) -> None:
     result = stack.run()
     assert result.returncode == 0, result.stderr
     found = read_requests(stack.received_requests())
-    names = {"waiting", "waiting_too", *FINISHED}
+    names = {"waiting", "waiting_too", *FINISHED, *FOR_THE_CONSOLE}
     assert {language: set(ids) for language, ids in found.items()} == {"es": names, "en": names}
     by_id = {approval["id"]: approval for approval in stack.gateway.approvals}
     assert len(by_id) == 2 * len(names)
@@ -487,6 +489,17 @@ def test_the_amounts_are_in_the_bands_of_the_demo_policy() -> None:
     for _, order, amount in others:
         assert ALLOW_LIMIT_MINOR < amount <= APPROVAL_LIMIT_MINOR
         assert (amount > totals[order]) == (order == module.NOT_CARRIED_OUT[1])
+    # TASK-044: what the console's decision tests decide, counted as T1 counts on each order
+    # when they are made (after everything above; only `revoked` is still in flight).
+    assert [name for name, _, _ in module.FOR_THE_CONSOLE] == list(FOR_THE_CONSOLE)
+    in_flight = {"order-1": 0, "order-2": module.REFUNDED[2], "order-3": module.REVOKED[2]}
+    for name, order, amount in module.FOR_THE_CONSOLE:
+        assert amount == CONSOLE_AMOUNT
+        in_flight[order] += amount
+        assert amount > ALLOW_LIMIT_MINOR and in_flight[order] <= APPROVAL_LIMIT_MINOR, name
+    # The two approvals that must refund fit in their order; `double` need not.
+    approved = sum(a for n, o, a in module.FOR_THE_CONSOLE if n.startswith("approve"))
+    assert approved <= totals["order-3"]
     assert {person.reviewer for person in PEOPLE.values()}.isdisjoint(
         {"reviewer-bob", "reviewer-dave"}
     )

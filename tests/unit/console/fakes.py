@@ -18,7 +18,9 @@ from datetime import UTC, datetime, timedelta
 from argon2.exceptions import VerifyMismatchError
 from pydantic import BaseModel
 
+from agentguard.console.confirmation import Verb
 from agentguard.console.gateway import (
+    Decision,
     GatewayApproval,
     GatewayOverview,
     GatewayQueue,
@@ -402,6 +404,8 @@ class FakeGateway:
         self.approval_answer: GatewayApproval | SessionEnded | Refused | Exception = (
             gateway_approval()
         )
+        self.decide_answer: Decision | SessionEnded | Refused | Exception = Decision.SENT
+        self.after_decide: GatewayApproval | None = None
         self.tokens: list[str] = []
         self.calls: list[tuple[str, object]] = []
 
@@ -428,6 +432,24 @@ class FakeGateway:
     ) -> GatewayApproval | SessionEnded | Refused:
         self._called("approval", session_token, approval_id)
         return _given(self.approval_answer)
+
+    async def decide(
+        self,
+        session_token: str,
+        approval_id: uuid.UUID,
+        verb: Verb,
+        request_id: uuid.UUID,
+        args_fingerprint: str,
+    ) -> Decision | SessionEnded | Refused:
+        """Records the one `POST`; `after_decide`, if set, is what the next reads return."""
+        self._called("decide", session_token, (approval_id, verb, request_id, args_fingerprint))
+        if self.after_decide is not None:
+            self.approval_answer = self.after_decide
+        return _given(self.decide_answer)
+
+    @property
+    def decisions(self) -> list[object]:
+        return [argument for name, argument in self.calls if name == "decide"]
 
 
 # --- the gateway's answers ----------------------------------------------------------------

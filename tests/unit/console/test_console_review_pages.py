@@ -273,17 +273,21 @@ def test_this_request_is_hatched_on_the_ruler(alice: Visitor) -> None:
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
-def test_the_two_buttons_do_nothing_yet(alice: Visitor, language: str) -> None:
-    """TASK-044 enables them. Until then: disabled, outside any form, and the page says why."""
+def test_approve_and_reject_are_links_to_their_confirmation_pages(
+    alice: Visitor, language: str
+) -> None:
+    """TASK-044: no form and no button on the decision screen; nothing is decided here."""
     review = _review(language)
     main = _main(alice.page(f"/{language}/{DECISION}"))
-    assert "<form" not in main and "<input" not in main
-    buttons = re.findall(r"<button([^>]*)>(.*?)</button>", main)
+    assert "<form" not in main and "<input" not in main and "<button" not in main
+    links = re.findall(r'<a class="btn (btn-danger|btn-primary)" href="([^"]*)">(.*?)</a>', main)
     amount = {"es": f"60,00{chr(0xA0)}€", "en": "€60.00"}[language]
-    assert [text for _, text in buttons] == [review.reject, review.approve.format(amount=amount)]
-    for attributes, _ in buttons:
-        assert 'type="button" disabled aria-describedby="later"' in attributes
-    assert re.search(rf'id="later">{review.decisions_later}</p>', main)
+    assert links == [
+        ("btn-danger", f"/{language}/{DECISION}/reject", review.reject),
+        ("btn-primary", f"/{language}/{DECISION}/approve", review.approve.format(amount=amount)),
+    ]
+    assert review.no_shortcuts in main
+    assert "disabled" not in main and "accesskey" not in main and "autofocus" not in main
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
@@ -320,10 +324,19 @@ def test_every_row_of_the_state_matrix(
     assert f">{review.situations[expected].chip}</span>" in main
     waiting = expected == "waiting"
     assert (review.situations[expected].message in main) == (not waiting)
-    assert ("<button" in main) == waiting and (review.your_decision in main) == waiting
+    assert (review.your_decision in main) == waiting
+    # The confirmation pages are offered only while it waits and is in time (TASK-044).
+    for verb in ("approve", "reject"):
+        assert (f'href="/{language}/{DECISION}/{verb}"' in main) == waiting
+    assert "<button" not in main
     refresh = rf'href="/{language}/{DECISION}">{review.refresh}</a>'
     assert bool(re.search(refresh, main)) == (expected in ("unknown", "unconfirmed"))
     assert (review.reasons["CUMULATIVE_LIMIT_EXCEEDED"] in main) == (state == "FAILED")
+    # UNKNOWN says what to do, and it is never "withdrawn" nor "no money moved".
+    assert (_escaped(review.unknown_advice) in main) == (expected == "unknown")
+    # Who decided, and when, on every decided row.
+    if decided:
+        assert f"reviewer-bob {review.today_at.format(time='09:59 CET')}" in main
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
@@ -406,8 +419,10 @@ def test_every_string_of_the_gateway_is_only_text(alice: Visitor, language: str)
     for path in (f"/{language}/approvals", f"/{language}/{DECISION}"):
         html = alice.page(path)
         structure = _Structure(html)
-        assert "script" not in structure.tags
-        assert "<script" not in html and "49" not in _main(html)
+        # The one script is the console's own file (TASK-044), after <main>.
+        assert structure.tags.count("script") == 1 and html.count("<script") == 1
+        assert re.search(r'<script src="/static/[0-9a-f]{16}/console\.js" defer></script>', html)
+        assert "<script" not in _main(html) and "49" not in _main(html)
         assert _list(html).count(shown) == 2 and _detail(html).count(shown) >= 10
 
 

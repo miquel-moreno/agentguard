@@ -105,8 +105,16 @@ p.banner{margin:0}
 .sw-refunded{background:var(--text)}
 .sw-reserved{background:var(--text2)}
 .sw-own{background:var(--accent)}
-/* not a wait: the buttons do nothing in this version */
-.choices .btn:disabled{cursor:not-allowed}
+/* TASK-044: a decision button once pressed (the script disables it while the form is sent) */
+.choices .btn:disabled{cursor:progress;opacity:.7}
+/* the confirmation page: one column, the width of the request's own */
+.confirm{min-width:0;width:100%;max-width:720px;padding:32px clamp(16px,3.6vw,48px) 56px;display:flex;flex-direction:column;gap:24px}
+.confirm .ph{margin:0}
+.confirm-facts .sum{font-size:22px}
+/* the session notice, above the page; the script unhides it */
+.session-notice{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin:12px clamp(16px,3.6vw,48px) 0}
+.session-notice[hidden]{display:none}
+.session-notice form{margin:0}
 @media (max-width:620px){.sums{gap:8px 16px;grid-template-columns:minmax(0,1fr) auto}.sums dd{margin-bottom:0}}
 
 .app a.btn-primary{color:var(--on-accent);text-decoration:none}

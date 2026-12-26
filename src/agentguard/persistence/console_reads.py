@@ -20,6 +20,7 @@ The refund totals "now" are the parts of T4's own prefix (`persistence.cumulativ
 without locks: they inform the reviewer, and T4 will compute them again.
 """
 
+import dataclasses
 import datetime
 import re
 import uuid
@@ -34,7 +35,7 @@ from sqlalchemy.exc import DataError
 from agentguard.auth.principal import Principal, PrincipalType
 from agentguard.domain.actions import FINAL_STATES, ActionState
 from agentguard.domain.approvals import ApprovalStatus
-from agentguard.domain.audit import CATALOGUE
+from agentguard.domain.audit import CATALOGUE, Channel
 from agentguard.domain.execution import MAX_STORED_ARGS_BYTES
 from agentguard.domain.policy import REASON_CODE_PATTERN
 from agentguard.domain.review_facts import ApprovalScale, FactGap, approval_scale, clip_name
@@ -137,6 +138,16 @@ class Decided:
     reviewer_name: str
     is_me: bool
     decided_at: datetime.datetime
+    channel: str | None = None  # `console`, from the decision's audit event (TASK-044)
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewBinding:
+    """What a console decision must name (ADR-004 §5, "Review binding"; TASK-044): both values
+    are immutable once the request exists."""
+
+    request_id: uuid.UUID
+    args_fingerprint: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,6 +261,23 @@ _DETAIL = text(
     "WHERE a.tenant_id = :tenant_id AND a.id = :approval_id "
     "AND EXISTS (SELECT 1 FROM reviewer_tool_permissions p WHERE p.tenant_id = a.tenant_id "
     "AND p.reviewer_id = :reviewer_id AND p.tool_id = r.tool_id)"
+)
+# The values a console decision is checked against before T2 (TASK-044), with the scope of
+# `_DETAIL`: the session's tenant and the reviewer's permitted tools.
+_BINDING = text(
+    "SELECT r.id AS request_id, r.args_fingerprint FROM approvals a "
+    "JOIN action_requests r ON r.tenant_id = a.tenant_id AND r.id = a.action_request_id "
+    "WHERE a.tenant_id = :tenant_id AND a.id = :approval_id "
+    "AND EXISTS (SELECT 1 FROM reviewer_tool_permissions p WHERE p.tenant_id = a.tenant_id "
+    "AND p.reviewer_id = :reviewer_id AND p.tool_id = r.tool_id)"
+)
+# Through which door the reviewer's decision came: the `channel` of its audit event, written
+# by T2 for the console's routes only (TASK-044). Only after `_DETAIL` found the request.
+_CHANNEL = text(
+    "SELECT payload ->> 'channel' AS channel FROM audit_events "
+    "WHERE tenant_id = :tenant_id AND payload ->> 'request_id' = :request_id "
+    "AND event_type IN ('action.approved', 'action.rejected') "
+    "ORDER BY id LIMIT 1"
 )
 # Only after `_DETAIL` found the request in the reviewer's scope. Names, times and reason
 # codes: never the actor or the rest of a payload. Served by ix_audit_events_tenant_request.
@@ -412,8 +440,15 @@ def _detail(connection: Connection, reviewer: Principal, row: Row[Any]) -> Appro
         missing["outcome_reason_code"] = FactGap.NOT_RECORDED
     decided = _decided(row, reviewer)
     if decided is not None:
-        # The audit event will say through which door a decision came from TASK-044 on.
-        missing["decided.channel"] = FactGap.NOT_RECORDED
+        # The decision's own event says which door it came through; an API key's, and every
+        # decision before TASK-044, says nothing. Any other value is not believed.
+        channel = connection.execute(
+            _CHANNEL, {"tenant_id": tenant_id, "request_id": str(row.request_id)}
+        ).scalar_one_or_none()
+        if channel in {c.value for c in Channel}:
+            decided = dataclasses.replace(decided, channel=channel)
+        else:
+            missing["decided.channel"] = FactGap.NOT_RECORDED
 
     return ApprovalDetail(
         approval_id=row.id,
@@ -451,6 +486,8 @@ class ConsoleReadStore(Protocol):
     def queue(self, reviewer: Principal, limit: int, after: QueuePosition | None) -> QueuePage: ...
 
     def detail(self, reviewer: Principal, approval_id: uuid.UUID) -> ApprovalDetail | None: ...
+
+    def binding(self, reviewer: Principal, approval_id: uuid.UUID) -> ReviewBinding | None: ...
 
 
 def _scope(reviewer: Principal) -> dict[str, object]:
@@ -517,3 +554,13 @@ class EngineConsoleReadStore:
         with self._snapshot() as connection:
             row = connection.execute(_DETAIL, parameters).one_or_none()
             return None if row is None else _detail(connection, reviewer, row)
+
+    def binding(self, reviewer: Principal, approval_id: uuid.UUID) -> ReviewBinding | None:
+        """The request and the fingerprint of an approval in the reviewer's scope; None for the
+        identical 404. Read without locks: neither value ever changes."""
+        parameters = {**_scope(reviewer), "approval_id": approval_id}
+        with self._snapshot() as connection:
+            row = connection.execute(_BINDING, parameters).one_or_none()
+        if row is None:
+            return None
+        return ReviewBinding(row.request_id, str(row.args_fingerprint))

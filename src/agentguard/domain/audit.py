@@ -151,8 +151,20 @@ def _by(*actor_ids: str) -> frozenset[str]:
     return frozenset(actor_ids)
 
 
+class Channel(StrEnum):
+    """The door a reviewer's decision came through (ADR-004 §5, DR-12; TASK-044). Only the
+    console's is recorded: a decision taken with an API key has no `channel` key at all."""
+
+    CONSOLE = "console"
+
+
 # T2 (gateway, persistence.approvals): one shape for every reviewer decision outcome.
 _T2 = _keys("request_id", "approval_id", "reason_code", "reviewer_id", "reviewer_correlation_id")
+# T2 when the decision came through the console's routes (TASK-044): the same keys and
+# `channel`, set by the gateway. On `action.approval_expired` and `action.revoked` it records
+# the channel of the attempt, not an approval. Only the actors of `CONSOLE_SHAPE_ACTORS`.
+_T2_CONSOLE = _T2 | {"channel"}
+CONSOLE_SHAPE: Final = _T2_CONSOLE
 # T3 (gateway, persistence.grants) ending without a grant, and the gateway's UNKNOWN.
 _GATEWAY_END = _keys("request_id", "reason_code")
 # T4 (executor, executor.service): `approval_id` is added on conclusions of a request
@@ -181,13 +193,23 @@ _SPECS = (
         None,
         service_actors=_by(_GATEWAY),
     ),
-    EventSpec(EventType.APPROVED, frozenset({ActorType.REVIEWER}), (_T2,), ActionState.AUTHORIZED),
-    EventSpec(EventType.REJECTED, frozenset({ActorType.REVIEWER}), (_T2,), ActionState.REJECTED),
+    EventSpec(
+        EventType.APPROVED,
+        frozenset({ActorType.REVIEWER}),
+        (_T2, _T2_CONSOLE),
+        ActionState.AUTHORIZED,
+    ),
+    EventSpec(
+        EventType.REJECTED,
+        frozenset({ActorType.REVIEWER}),
+        (_T2, _T2_CONSOLE),
+        ActionState.REJECTED,
+    ),
     # T2 (reviewer decided after the deadline) or the reconciler (deadline passed).
     EventSpec(
         EventType.APPROVAL_EXPIRED,
         _SERVICE,
-        (_T2, _RECONCILER_APPROVAL),
+        (_T2, _T2_CONSOLE, _RECONCILER_APPROVAL),
         ActionState.EXPIRED,
         service_actors=_by(_GATEWAY, _RECONCILER),
     ),
@@ -231,7 +253,7 @@ _SPECS = (
     EventSpec(
         EventType.REVOKED,
         frozenset({ActorType.SERVICE, ActorType.OPERATOR_CLI}),
-        (_T2, _GATEWAY_END, _T4, _T4_APPROVAL, _OPERATOR_REVOCATION),
+        (_T2, _T2_CONSOLE, _GATEWAY_END, _T4, _T4_APPROVAL, _OPERATOR_REVOCATION),
         ActionState.REVOKED,
         service_actors=_by(_GATEWAY, _EXECUTOR),
     ),
@@ -306,6 +328,20 @@ CATALOGUE: Mapping[str, EventSpec] = MappingProxyType(
     {spec.event_type.value: spec for spec in _SPECS}
 )
 
+# The console shape (`_T2` plus `channel`) belongs to T2's reviewer branch only, so each of its
+# four events may carry it only as the actor T2 writes it as: the human reviewer for a
+# decision, the service `gateway` for an expiry or a revocation found by the attempt (DR-12).
+# The reconciler, the executor, the revocation CLI and an agent never write it. The second
+# value is the service's actor id; None for a reviewer, whose id `_check_actor_id` checks.
+CONSOLE_SHAPE_ACTORS: Mapping[str, tuple[ActorType, str | None]] = MappingProxyType(
+    {
+        EventType.APPROVED.value: (ActorType.REVIEWER, None),
+        EventType.REJECTED.value: (ActorType.REVIEWER, None),
+        EventType.APPROVAL_EXPIRED.value: (ActorType.SERVICE, _GATEWAY),
+        EventType.REVOKED.value: (ActorType.SERVICE, _GATEWAY),
+    }
+)
+
 
 # --- chain verifier -----------------------------------------------------------------------
 
@@ -358,6 +394,8 @@ class ViolationKind(StrEnum):
     REVIEWER_ID_MISMATCH = "REVIEWER_ID_MISMATCH"  # reviewer actor id is not reviewer_id
     SERVICE_ACTOR_NOT_ALLOWED = "SERVICE_ACTOR_NOT_ALLOWED"  # not in the event's set
     OPERATOR_ID_INVALID = "OPERATOR_ID_INVALID"  # not a revoke-CLI operator name
+    # The console shape written by an actor that is not T2's for that event (TASK-044).
+    CHANNEL_ACTOR_NOT_ALLOWED = "CHANNEL_ACTOR_NOT_ALLOWED"
     # --- values ------------------------------------------------------------------------
     PAYLOAD_VALUE_INVALID = "PAYLOAD_VALUE_INVALID"  # validate_payload_values (TASK-018)
 
@@ -562,6 +600,7 @@ VALUE_SHAPES: Mapping[str, _Check] = MappingProxyType(
         "principal_type": _member(_PRINCIPAL_TYPES, "not a principal type"),
         "principal_name": _pattern(_PRINCIPAL_NAME, "not a principal name"),
         "requests_revoked": _count,
+        "channel": _member(frozenset(c.value for c in Channel), "not a known channel"),
     }
 )
 
@@ -659,6 +698,26 @@ def _check_actor_id(
             if not valid_operator(event.actor_id):
                 kind, detail = ViolationKind.OPERATOR_ID_INVALID, "not an operator name"
     return [] if kind is None else [ChainViolation(kind, event.id, f"{spec.event_type}: {detail}")]
+
+
+def _check_channel(event: AuditRecord, spec: EventSpec) -> list[ChainViolation]:
+    """The console shape only as T2 writes it (`CONSOLE_SHAPE_ACTORS`, DR-12). A `channel` key
+    in any other key set is PAYLOAD_KEYS_MISMATCH already, and a wrong value is
+    PAYLOAD_VALUE_INVALID. Never quotes the actor id."""
+    if frozenset(event.payload) != CONSOLE_SHAPE:
+        return []
+    expected = CONSOLE_SHAPE_ACTORS.get(spec.event_type.value)
+    if expected is not None:
+        actor_type, actor_id = expected
+        if event.actor_type == actor_type.value and actor_id in (None, event.actor_id):
+            return []
+    return [
+        ChainViolation(
+            ViolationKind.CHANNEL_ACTOR_NOT_ALLOWED,
+            event.id,
+            f"{spec.event_type}: the console shape is not T2's for this actor",
+        )
+    ]
 
 
 def _check_values(event: AuditRecord, spec: EventSpec) -> list[ChainViolation]:
@@ -844,7 +903,9 @@ def verify_chain(
       `action.grant_issued`;
     - **actors**: an agent event's actor id is the request's agent, a reviewer event's is
       the payload's `reviewer_id`, a service event's is in the event's `service_actors`,
-      an operator-cli event's matches the revoke CLI's operator-name pattern;
+      an operator-cli event's matches the revoke CLI's operator-name pattern; the console
+      shape (`_T2` plus `channel: "console"`, TASK-044) only on the four T2 events and only
+      as T2's actor for each (`CONSOLE_SHAPE_ACTORS`);
     - **replay**: the state changes from RECEIVED are a legal path through the state
       machine (and each event's `from_states`) that ends in `current_state`;
       `action.read_served` belongs to a read-only tool and `action.grant_issued` does
@@ -873,6 +934,7 @@ def verify_chain(
             continue
         violations.extend(_check_event(event, spec))
         violations.extend(_check_actor_id(event, spec, context))
+        violations.extend(_check_channel(event, spec))
         violations.extend(_check_values(event, spec))
         violations.extend(_check_links(event, spec, links))
         mismatch = _tool_kind_mismatch(spec, read_only)

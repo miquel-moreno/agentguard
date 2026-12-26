@@ -3,17 +3,20 @@
 `tests/integration/test_console_sessions.py`."""
 
 import hashlib
+import json
 import secrets
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from httpx import Response
 from pydantic import SecretStr
 
 from agentguard.api import console
+from agentguard.api.console_bodies import parse_decision_body
 from agentguard.auth.principal import Principal, PrincipalType
 from agentguard.config import Settings
 from agentguard.domain.accounts import AccountStatus, SessionKind
@@ -180,6 +183,27 @@ def test_every_refused_session_is_one_answer(
     assert logs.containing(store.token, service) == []
     assert logged == "KIND" or logged not in answer.text
     assert not [item for item in store.asked if isinstance(item, Principal)]
+
+
+def test_every_route_refuses_a_temporary_passwords_session(
+    client: TestClient, store: FakeStore, service: str
+) -> None:
+    """Each route with its own method, and a body the decision routes accept: only the session
+    is wrong, and nothing but the session is read."""
+    store.snapshot = replace(GOOD, kind=SessionKind.PASSWORD_CHANGE, must_change_password=True)
+    routes = [route for route in console.router.routes if isinstance(route, APIRoute)]
+    assert len(routes) == len(console.router.routes)
+    asked = sorted((method, route.path) for route in routes for method in route.methods)
+    approval = "/internal/v1/console/approvals/{approval_id}"
+    assert {("POST", f"{approval}/approve"), ("POST", f"{approval}/reject")} <= set(asked)
+    headers = {"Authorization": f"Bearer {service}", "X-Console-Session": store.token}
+    decision = {"request_id": str(uuid.uuid4()), "args_fingerprint": "0" * 64}
+    assert parse_decision_body(json.dumps(decision).encode()).args_fingerprint == "0" * 64
+    for method, template in asked:
+        path = template.replace("{approval_id}", str(uuid.uuid4()))
+        body = decision if method == "POST" else None
+        _refused(client.request(method, path, headers=headers, json=body), "SESSION_INVALID")
+    assert store.asked == [hashlib.sha256(store.token.encode()).hexdigest()] * len(asked)
 
 
 def test_an_account_without_its_reviewer_is_refused(

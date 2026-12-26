@@ -1,6 +1,6 @@
 # ADR-004: v0.2 — the reviewer console, audit sealing and the Policy Lab
 
-Status: **Accepted (with Amendments 1 to 5)** · Date: 2026-12-13 · Proposed by: the Tech Lead's
+Status: **Accepted (with Amendments 1 to 6)** · Date: 2026-12-13 · Proposed by: the Tech Lead's
 brief (TASK-037) and the implementer's analysis · Base: `c4d301a` (`v0.1.1`) · Reviewed at
 checkpoint 1 on `51c8fe7`: **APTO CON CORRECCIONES**
 ([result](../audits/2026-12-13_v0.2_design_review_result.md)). Amendment 1 (TASK-038)
@@ -10,7 +10,7 @@ tasks that implement them (`docs/ROADMAP.md`, "Checkpoint 1 conditions by task")
 Amendment 2 (TASK-039) closes the question of the History filters. Amendment 3 (TASK-041) adds
 the purge role and its retention. Amendment 4 (TASK-042) records how sign-in and sessions read
 §5 to §7. Amendment 5 (TASK-043) does the same for the read routes, the inbox and the decision
-screen.
+screen, and Amendment 6 (TASK-044) for approve and reject.
 
 Inputs: the external reviewer's vision
 ([`2026-12-12_v0.2_product_vision.md`](../audits/2026-12-12_v0.2_product_vision.md), an
@@ -1269,6 +1269,117 @@ part of §5, §7 and §8 was read. No transaction that decides or executes chang
 - A refusal is the security event `password.refused`, with a fixed reason code.
 - **Residual:** someone with a stolen live session can now disable the password of its account,
   as anybody who knows a login name already could (T28).
+
+## Amendment 6 (TASK-044)
+
+From the TASK-044 brief (Tech Lead, 2026-12-13) and its implementation. It records how §5
+"Review binding", §8 and DR-03, DR-08 and DR-12 were read for approve and reject. T1, T3, T4,
+R, the reconciler, revocation and their lock order did not change; T2 changed only by the
+`channel` value below. Amendment 5's "two disabled buttons" is superseded.
+
+**The gateway's decision routes (§5, DR-03)**
+- `POST /internal/v1/console/approvals/{id}/approve` and `…/reject`, on the console `router`
+  (service token and `X-Console-Session`, a full session). The order: the session (401); the
+  body, at most 1 KiB, parsed strictly (`parse_strict_json`: an object with exactly
+  `request_id`, a hyphenated UUID string as the read routes accept it, and `args_fingerprint`,
+  64 lower-case hex digits; anything else 400 `INVALID_REQUEST`, echoing nothing) and the path id, both before any read of the database; a query is 400; then
+  the approval in the session's scope, by tenant **and** permitted tools (the identical 404 of
+  the read routes); then the comparison (409 `REVIEW_MISMATCH`); then the existing T2 and
+  dispatch through `review_answer`, the same function that answers the API-key route.
+- **The comparison is a read of its own** (`ConsoleReadStore.binding`: one `REPEATABLE READ,
+  READ ONLY` transaction, scoped as above), before T2 and outside it: the request id by equality,
+  the fingerprint with `hmac.compare_digest`. A mismatch writes no event and no row and
+  dispatches nothing; the gateway logs the fixed line `console decision refused:
+  REVIEW_MISMATCH`, never a value. Between this read and T2 the stored request id and
+  fingerprint cannot change (they are immutable), so the read adds no race; whether the
+  approval still waits is T2's question, as for the API-key route.
+- The `X-Correlation-Id` of the console's call is T2's `reviewer_correlation_id`.
+
+**The `channel` key (DR-12)**
+- T2 (`review_approval`, and through it `_apply`) takes `channel: Channel | None = None`; the console route passes
+  `Channel.CONSOLE`. When it is not `None`, the payload of `action.approved`, `action.rejected`,
+  `action.approval_expired` and `action.revoked` that T2 writes gets `"channel": "console"`.
+  Nothing else in T2 reads it. The API-key route passes nothing, so its payloads are
+  byte-identical to before.
+- The catalogue gives those four events a second shape (`CONSOLE_SHAPE`) that only the actor
+  T2 writes each of them as may use (`CONSOLE_SHAPE_ACTORS`: the reviewer for an approval or a
+  rejection, the service `gateway` for an expiry or a revocation found by the attempt, where it
+  records the channel of the attempt, not an approval); the chain verifier reports any other
+  actor as `CHANNEL_ACTOR_NOT_ALLOWED`, and `channel` has the value shape `console`, nothing
+  else. The reconciler, T3, T4 and the revoke CLI never write it.
+- **Consumers.** The SQL oracle has a ninth check, O9 (`channel` only on those four events, as
+  those actors, with a `reviewer_id`, only `console`); `agentguard.demo.oracle`, `scripts/demo-oracle` and
+  `scripts/demo-agent-run` count nine. `GET /approvals/{id}` reads `decided.channel` from the
+  decision's event: `"console"`, or `null` with `missing["decided.channel"] = NOT_RECORDED`
+  (an API-key decision, or one older than this task). `decided.is_me` says whether the session's
+  reviewer decided it. The committed evidence files hold no audit event (pinned by a test).
+
+**The confirmation token (§5, DR-03)**
+- `HMAC-SHA256(key, "ag-console-confirm-v1\n" ‖ JCS{account_id, approval_id, request_id,
+  args_fingerprint, action, issued_at})`, written as 64 lower-case hex digits. The key is the
+  session token's ASCII bytes, as for the form token, whose message (`ag-console-csrf-v1`) is
+  different, so the two never sign the same bytes. Every member is a string: the ids as a
+  canonical UUID (lower case, hyphenated), the fingerprint as the gateway gave it, `action`
+  `approve` or `reject`, `issued_at` the database's `now()` of the console's read of the
+  session, in UTC with microseconds and `Z` (`2026-12-20T09:04:00.123456Z`).
+- **Fresh** means `issued_at` at most 600 s before the database's `now()` of the `POST`'s own
+  session read, and at most 5 s after it (one database clock, so the bound only absorbs
+  rounding). The approval's deadline is not judged by the console: T2 judges it.
+- The form carries exactly `confirmation`, `issued_at`, `request_id`, `args_fingerprint`,
+  `action` and `csrf_token`, each once; the token is never in a URL.
+
+**The console's checks and answers (§5, §8)**
+- `GET /{lang}/approvals/{id}/approve|reject` reads the session and the approval from the
+  gateway. Only an approval that is `PENDING` with its request `PENDING_APPROVAL`, before its
+  deadline by the gateway's `observed_at`, gets the form; anything else is a 303 to the decision
+  screen, which says what it is. A query is 400. The page repeats action, amount, currency,
+  customer, order and deadline, says the consequence, and has one submit button with the verb
+  and the amount, and a back link: nothing preselected, no `autofocus` on the button, no
+  shortcut, no reason field.
+- `POST` (route matrix `Csrf.CONFIRMATION`): the middleware's `Origin` and `Host` and the full
+  session come first, with their usual answers (403, 303 to sign-in). Then, in order: no query;
+  the form (`forms.read_post_form`: form type, at most 4 KiB, exactly those fields once, the
+  form token); the verb is the route's; the token verifies for the path's approval and this
+  session's account; it is fresh. **Any of these failing is one page, 400 "Nothing was sent.
+  Open the request again."**, with its reference: which check failed is not said.
+- Then one call to the gateway, timeout 20 s, **never repeated**. Its answer is mapped and the
+  result is read back, never assumed: 2xx → 303 to the decision screen (the stored state, read
+  again); 409 `APPROVAL_NOT_PENDING`, `APPROVAL_EXPIRED` or `POLICY_REVOKED` → the decision
+  screen itself with status 409 and a note from the stored state (focused): the reviewer's own
+  same decision ("You approved this at …", a double submit, neutral), their own opposite one,
+  someone else's (with name and time), or "Decision not recorded" with the matrix's words when it
+  expired or was withdrawn first; 409 `REVIEW_MISMATCH` → the fixed 409 page "Nothing changed";
+  401 → the session-ended page (which never says whether a decision was sent, DR-06); 404 → 404;
+  a timeout, a lost or unreadable answer or a 5xx → the fixed 502 page "We could not confirm the
+  result" (it may or may not be recorded; do not send it again; a link to the stored state).
+  Nothing new is logged by the console.
+- **`UNKNOWN`** on the decision screen adds that the result is unknown, not to request it again,
+  and that revoking the policy does not cancel it. It is never "withdrawn" or "nothing refunded".
+
+**The script (§9)**
+- One file, `static/js/console.js`, served from the console's own static path under the
+  unchanged CSP (`script-src 'self'`, `connect-src 'none'`, Trusted Types). It writes no markup
+  (`textContent` only), makes no request and stores nothing. It does two things: on submit, a
+  decision form's button is disabled and reads "Sending…" (a second submit of the same page
+  does nothing; a page restored from the back-forward cache is enabled again, and the gateway
+  answers a second decision with a 409); and it unhides the session notice, whose form is the
+  existing "stay signed in" `POST`, at a time the server wrote. Every page works without it.
+- **The notice's lead** is `min(120 s, idle / 4)` before the idle end: a shortened idle time
+  (the browser stack's 60 s) would otherwise show it at once.
+
+**Times (§8; carried over from TASK-043)**
+- A time is said relative to the gateway's `observed_at` in the configured zone: today "at
+  00:12", tomorrow "tomorrow at 00:12", any other day with its date, always with the zone's
+  abbreviation, in `<time datetime>` in UTC. Used in the hero, the inbox, the confirmation page
+  and the decided-at lines.
+
+**Tests and gaps.** Unit: `tests/unit/console/test_console_confirmation.py`,
+`test_console_decisions.py`, `test_console_gateway_client.py`, `test_console_formatting.py`,
+`tests/unit/test_gateway_console_decisions.py`, `tests/unit/test_audit_channel.py`. PostgreSQL
+(owner-run): `tests/integration/test_console_decisions.py`, with the races at pause points.
+Browser (owner-run): `tests/browser/test_decisions.py`. The browser suite does not show "decided
+by someone else", "expired meanwhile" or "could not confirm": they need a second reviewer, a
+15-minute wait or a dropped answer, and are covered by the unit page tests and on PostgreSQL.
 
 ## Sources
 Read on 2026-12-13: NIST SP 800-63B-4 (§3.1.1.2 passwords, §3.2.2 rate limiting); RFC 9106

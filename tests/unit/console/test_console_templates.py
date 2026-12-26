@@ -84,9 +84,14 @@ def _tree_violations(source: str) -> list[str]:
     return found
 
 
+# The one script (TASK-044): the console's own file, by digest, deferred, in `shell.html`.
+THE_SCRIPT = "<script src=\"{{ static('console.js') }}\" defer></script>"
+
+
 def violations(source: str) -> list[str]:
     found = _tree_violations(source)
     markup = re.sub(r"\{#.*?#\}", "", source, flags=re.DOTALL)
+    markup = markup.replace(THE_SCRIPT, "")
     markup = re.sub(r"\{\{.*?\}\}", HOLE, markup, flags=re.DOTALL)
     markup = re.sub(r"\{%.*?%\}", "", markup, flags=re.DOTALL)
     parser = _Markup()
@@ -132,6 +137,28 @@ _BAD = {
 @pytest.mark.parametrize("name", sorted(_BAD))
 def test_positive_control_the_scanner_catches(name: str) -> None:
     assert violations(_BAD[name]) != []
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "<script src=\"{{ static('console.js') }}\"></script>",  # not deferred
+        "<script src=\"{{ static('other.js') }}\" defer></script>",
+        "<script src=\"{{ static('console.js') }}\" defer>alert(1)</script>",
+        '<script src="{{ x }}" defer></script>',
+        "<script defer src=\"{{ static('console.js') }}\"></script>",
+    ],
+)
+def test_positive_control_only_the_one_script_tag_passes(variant: str) -> None:
+    assert violations(variant) != []
+    assert violations(THE_SCRIPT) == []
+
+
+def test_only_the_shell_has_the_script() -> None:
+    """Every page with the console's header loads it; the sign-in page needs nothing of it."""
+    found = {path.name for path in TEMPLATES if "<script" in path.read_text(encoding="utf-8")}
+    assert found == {"shell.html"}
+    assert (TEMPLATES_ROOT / "shell.html").read_text(encoding="utf-8").count(THE_SCRIPT) == 1
 
 
 def test_negative_control_a_clean_template_passes() -> None:
@@ -182,7 +209,13 @@ def test_a_page_is_self_contained(app: ConsoleApp, language: str, path: str) -> 
     assert html.startswith("<!doctype html>")
     assert page.all("html") == [{"lang": language}]
     assert len(page.all("h1")) == len(page.all("main")) == len(page.all("title")) == 1
-    assert page.all("script") == page.all("style") == []
+    assert page.all("style") == []
+    # The console's own script only, on the pages with its header (TASK-044).
+    scripts = page.all("script")
+    if path == "sign-in":
+        assert scripts == []
+    else:
+        assert scripts == [{"src": app.static_files.url("console.js"), "defer": None}]
     assert "localStorage" not in html
     for _, attributes in page.tags:
         for name in ("href", "src", "action"):
@@ -284,6 +317,71 @@ def test_the_css_asks_for_nothing_else() -> None:
         css = (STATIC_ROOT / "css" / name).read_text(encoding="utf-8")
         assert "@import" not in css and "http" not in css and "expression(" not in css
         assert name != "tokens.css" or "url(" not in css
+
+
+SCRIPT = STATIC_ROOT / "js" / "console.js"
+
+
+def _code(source: str) -> str:
+    """The script without its comments, which may name what it does not do."""
+    without_blocks = re.sub(r"/\*.*?\*/", "", source, flags=re.DOTALL)
+    return "\n".join(line.split("//", 1)[0] for line in without_blocks.splitlines())
+
+
+def test_the_one_script_does_only_its_two_jobs() -> None:
+    """TASK-044: no markup written, no network, no storage, no code from strings, no inline
+    handler, no framework. Its only effects: the decision button and the session notice."""
+    assert sorted(path.name for path in (STATIC_ROOT / "js").iterdir()) == ["console.js"]
+    code = _code(SCRIPT.read_text(encoding="utf-8"))
+    for forbidden in (
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        "eval(",
+        "Function(",
+        "setInterval",
+        "fetch(",
+        "XMLHttpRequest",
+        "WebSocket",
+        "EventSource",
+        "sendBeacon",
+        "localStorage",
+        "sessionStorage",
+        "indexedDB",
+        "document.cookie",
+        "import(",
+        "import ",
+        "require(",
+        "http",
+        ".submit(",
+        "location",
+        "postMessage",
+        "onclick",
+        'setAttribute("on',
+    ):
+        assert forbidden not in code, forbidden
+    # A timer only with a function, never with a string of code.
+    assert re.findall(r"setTimeout\(\s*([^,\s]+)", code) == ["function"]
+    assert set(re.findall(r'querySelector(?:All)?\("([^"]*)"\)', code)) == {
+        "form[data-decision]",
+        "button[type=submit]",
+    }
+    assert re.findall(r'getElementById\("([^"]*)"\)', code) == ["session-notice"]
+
+
+def test_the_script_is_served_as_a_script(app: ConsoleApp) -> None:
+    url = app.static_files.url("console.js")
+    answer = call(app, "GET", url)
+    assert answer.status == 200
+    assert answer.one("content-type") == "text/javascript; charset=utf-8"
+    assert answer.body == SCRIPT.read_bytes()
+
+
+def test_positive_control_the_script_scanner_sees_code_but_not_comments() -> None:
+    assert "innerHTML" not in _code("// innerHTML is never used\nvar a = 1;")
+    assert "innerHTML" in _code("el.innerHTML = x; // no")
+    assert "fetch(" not in _code("/* fetch(url) */ var b;")
 
 
 def test_the_design_tokens_are_the_approved_file() -> None:

@@ -12,10 +12,13 @@ import pytest
 from pydantic import SecretStr
 
 from agentguard import correlation
+from agentguard.console.confirmation import Verb
 from agentguard.console.gateway import (
+    DECISION_TIMEOUT_SECONDS,
     GATEWAY_TIMEOUT_SECONDS,
     MAX_ANSWER_BYTES,
     SESSION_ENDED,
+    Decision,
     GatewayUnavailableError,
     HttpGateway,
     Refused,
@@ -241,3 +244,122 @@ def test_the_client_follows_nothing_and_reads_no_environment(
         }
     ]
     assert GATEWAY_TIMEOUT_SECONDS == 5.0
+
+
+# --- the decisions of TASK-044 --------------------------------------------------------------
+
+REQUEST_ID = uuid.UUID("22222222-0000-4000-8000-000000000002")
+FINGERPRINT = "ab" * 32
+
+
+def _decide(handler: Handler, verb: Verb = Verb.APPROVE, timeout: float = 1.0) -> object:
+    transport = httpx.MockTransport(handler)
+    gateway = HttpGateway(
+        "http://app:8000",
+        SecretStr("s" * 43),
+        0.2,
+        transport,
+        decision_timeout_seconds=timeout,
+    )
+    return asyncio.run(gateway.decide("x", APPROVAL_ID, verb, REQUEST_ID, FINGERPRINT))
+
+
+@pytest.mark.parametrize("verb", list(Verb))
+def test_a_decision_is_one_post_with_exactly_the_two_confirmed_values(verb: Verb) -> None:
+    token, service = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    requests: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"id": str(REQUEST_ID), "state": "SUCCEEDED"})
+
+    transport = httpx.MockTransport(answer)
+    gateway = HttpGateway("http://app:8000", SecretStr(service), 0.2, transport)
+    found = asyncio.run(gateway.decide(token, APPROVAL_ID, verb, REQUEST_ID, FINGERPRINT))
+    assert found is Decision.SENT
+    [request] = requests
+    assert (request.method, str(request.url)) == (
+        "POST",
+        f"http://app:8000/internal/v1/console/approvals/{APPROVAL_ID}/{verb.value}",
+    )
+    assert request.headers.get_list("authorization") == [f"Bearer {service}"]
+    assert request.headers.get_list("x-console-session") == [token]
+    assert request.headers["content-type"] == "application/json"
+    assert json.loads(request.content) == {
+        "request_id": str(REQUEST_ID),
+        "args_fingerprint": FINGERPRINT,
+    }
+    assert request.content == (
+        f'{{"request_id":"{REQUEST_ID}","args_fingerprint":"{FINGERPRINT}"}}'.encode()
+    )
+    assert "cookie" not in request.headers
+    assert DECISION_TIMEOUT_SECONDS == 20.0
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "expected"),
+    [
+        (200, b"{}", Decision.SENT),
+        (201, b"", Decision.SENT),
+        (409, {"code": "APPROVAL_NOT_PENDING"}, Decision.NOT_PENDING),
+        (409, {"code": "APPROVAL_EXPIRED"}, Decision.NOT_PENDING),
+        (409, {"code": "POLICY_REVOKED"}, Decision.NOT_PENDING),
+        (409, {"code": "REVIEW_MISMATCH"}, Decision.REVIEW_MISMATCH),
+        (401, {"code": "SESSION_INVALID"}, SESSION_ENDED),
+        (404, {"code": "NOT_FOUND"}, Refused.NOT_FOUND),
+        # Anything else: nobody knows whether T2 ran.
+        (401, {"code": "UNAUTHORIZED"}, Decision.UNCONFIRMED),
+        (404, {"detail": "Not Found"}, Decision.UNCONFIRMED),
+        (409, {"code": SENTINEL}, Decision.UNCONFIRMED),
+        (409, b"not json", Decision.UNCONFIRMED),
+        (400, {"code": "INVALID_REQUEST"}, Decision.UNCONFIRMED),
+        (422, {"code": "INVALID_REQUEST"}, Decision.UNCONFIRMED),
+        (302, b"", Decision.UNCONFIRMED),
+        (500, {}, Decision.UNCONFIRMED),
+        (502, b"", Decision.UNCONFIRMED),
+        (503, {"code": "REVIEW_MISMATCH"}, Decision.UNCONFIRMED),
+    ],
+)
+def test_each_answer_to_a_decision_and_exactly_one_post(
+    status: int, body: object, expected: object
+) -> None:
+    calls: list[httpx.Request] = []
+    content = body if isinstance(body, bytes) else json.dumps(body).encode()
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(status, content=content)
+
+    with capture_all_logs() as logs:
+        assert _decide(answer) is expected
+    assert [request.method for request in calls] == ["POST"]
+    assert logs.containing(SENTINEL) == []
+    assert logs.containing(FINGERPRINT) == []
+
+
+def test_a_lost_or_slow_answer_is_unconfirmed_and_never_sent_again() -> None:
+    calls: list[str] = []
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        calls.append(request.method)
+        raise httpx.ConnectError(SENTINEL)
+
+    def cut(request: httpx.Request) -> httpx.Response:
+        calls.append(request.method)
+        raise httpx.ReadError(SENTINEL)
+
+    async def hang(request: httpx.Request) -> httpx.Response:
+        calls.append(request.method)
+        await asyncio.sleep(30)
+        raise AssertionError("not reached")
+
+    def too_long(request: httpx.Request) -> httpx.Response:
+        calls.append(request.method)
+        return httpx.Response(409, content=b"x" * (MAX_ANSWER_BYTES + 1))
+
+    with capture_all_logs() as logs:
+        for handler in (refuse, cut, hang, too_long):
+            assert _decide(handler, timeout=0.05) is Decision.UNCONFIRMED  # type: ignore[arg-type]
+    assert calls == ["POST"] * 4
+    assert logs.containing(SENTINEL) == []
+    assert len(logs.containing("gateway call failed: TimeoutError")) == 1

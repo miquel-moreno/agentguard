@@ -19,7 +19,9 @@ Without AGENTGUARD_CONSOLE_TOKEN nothing is mounted: the v0.1 stack runs as it d
 """
 
 import hashlib
+import hmac
 import re
+import uuid
 from dataclasses import dataclass
 from typing import Annotated, Final, NoReturn
 
@@ -28,11 +30,22 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, SecretStr
 from sqlalchemy import Engine
 
+from agentguard.api.actions import correlation_id
+from agentguard.api.approvals import (
+    ApprovalDispatcher,
+    get_approval_dispatcher,
+    get_approval_store,
+    review_answer,
+)
 from agentguard.api.console_bodies import (
+    MAX_DECISION_BODY_BYTES,
     PENDING,
+    DecisionBody,
     detail_body,
     invalid_cursor,
+    invalid_decision_body,
     overview_body,
+    parse_decision_body,
     parse_id,
     parse_queue_query,
     queue_body,
@@ -44,7 +57,11 @@ from agentguard.auth.principal import Principal
 from agentguard.auth.service_token import token_matches
 from agentguard.config import Settings
 from agentguard.correlation import get_logger
+from agentguard.domain.approvals import Verdict
+from agentguard.domain.audit import Channel
+from agentguard.domain.review_facts import DecisionRefusal
 from agentguard.domain.sessions import FULL_ONLY, session_refusal
+from agentguard.persistence.approvals import ApprovalStore
 from agentguard.persistence.console_reads import ConsoleReadStore, EngineConsoleReadStore
 from agentguard.persistence.console_sessions import (
     ConsoleSessionStore,
@@ -225,6 +242,101 @@ def get_approval(
         raise _not_found()
     settings: Settings = request.app.state.settings
     return JSONResponse(detail_body(detail, settings.approval_ttl_seconds))
+
+
+# --- decisions (TASK-044) -----------------------------------------------------------------
+
+# ADR-004 §5, "Review binding". In this order, nothing of it before the session is admitted:
+# the approval's id and the body are parsed (400; no database), the approval is found in the
+# session's scope (the identical 404), the body is compared with what is stored (409
+# `REVIEW_MISMATCH`: no event, no row, no dispatch), and only then the existing T2 and
+# dispatch run, unchanged but for the audit payload's `channel` (DR-12). The reviewer and
+# the tenant are the session's: the body has no field for them.
+
+
+def _review_mismatch() -> ProblemError:
+    return ProblemError(
+        409,
+        "Conflict",
+        "The request or its arguments are not the ones that were confirmed.",
+        extensions={"code": DecisionRefusal.REVIEW_MISMATCH.value},
+    )
+
+
+async def decision_body(request: Request) -> DecisionBody:
+    """At most MAX_DECISION_BODY_BYTES, then `parse_decision_body`."""
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > MAX_DECISION_BODY_BYTES:
+            raise invalid_decision_body()
+        chunks.append(chunk)
+    return parse_decision_body(b"".join(chunks))
+
+
+def _decide(
+    approval_id: str,
+    caller: ConsoleCaller,
+    request: Request,
+    correlation: uuid.UUID,
+    body: DecisionBody,
+    reads: ConsoleReadStore,
+    store: ApprovalStore,
+    dispatcher: ApprovalDispatcher,
+    verdict: Verdict,
+) -> Response:
+    refuse_query(request.query_params.multi_items())
+    parsed = parse_id(approval_id)
+    if parsed is None:
+        raise _not_found()
+    stored = reads.binding(caller.principal, parsed)
+    if stored is None:
+        raise _not_found()
+    same_request = body.request_id == stored.request_id
+    same_arguments = hmac.compare_digest(
+        body.args_fingerprint.encode("ascii"), stored.args_fingerprint.encode("ascii")
+    )
+    if not (same_request and same_arguments):
+        logger.info("console decision refused: %s", DecisionRefusal.REVIEW_MISMATCH.value)
+        raise _review_mismatch()
+    outcome = store.review(caller.principal, parsed, verdict, correlation, channel=Channel.CONSOLE)
+    return review_answer(outcome, caller.principal, dispatcher)
+
+
+@router.post("/approvals/{approval_id}/approve", response_model=None)
+def approve_from_console(
+    approval_id: str,
+    caller: Annotated[ConsoleCaller, Depends(require_console_caller)],
+    request: Request,
+    correlation: Annotated[uuid.UUID, Depends(correlation_id)],
+    body: Annotated[DecisionBody, Depends(decision_body)],
+    reads: Annotated[ConsoleReadStore, Depends(get_console_read_store)],
+    store: Annotated[ApprovalStore, Depends(get_approval_store)],
+    dispatcher: Annotated[ApprovalDispatcher, Depends(get_approval_dispatcher)],
+) -> Response:
+    """T2 approve, then T3 and the executor: what `POST /v1/approvals/{id}/approve` answers.
+    The console reads the result back with `GET /approvals/{id}`, whatever this says."""
+    return _decide(
+        approval_id, caller, request, correlation, body, reads, store, dispatcher, Verdict.APPROVE
+    )
+
+
+@router.post("/approvals/{approval_id}/reject", response_model=None)
+def reject_from_console(
+    approval_id: str,
+    caller: Annotated[ConsoleCaller, Depends(require_console_caller)],
+    request: Request,
+    correlation: Annotated[uuid.UUID, Depends(correlation_id)],
+    body: Annotated[DecisionBody, Depends(decision_body)],
+    reads: Annotated[ConsoleReadStore, Depends(get_console_read_store)],
+    store: Annotated[ApprovalStore, Depends(get_approval_store)],
+    dispatcher: Annotated[ApprovalDispatcher, Depends(get_approval_dispatcher)],
+) -> Response:
+    """T2 reject: what `POST /v1/approvals/{id}/reject` answers."""
+    return _decide(
+        approval_id, caller, request, correlation, body, reads, store, dispatcher, Verdict.REJECT
+    )
 
 
 def mount_console_routes(app: FastAPI, token: SecretStr | None) -> None:

@@ -19,7 +19,7 @@ from agentguard.domain.audit import CATALOGUE as AUDIT_CATALOGUE
 from agentguard.domain.audit import KNOWN_REASON_CODES
 from agentguard.domain.policy import parse_policy
 from agentguard.domain.reconcile import AnomalyKind, SkipReason
-from agentguard.domain.review_facts import FactGap
+from agentguard.domain.review_facts import DecisionRefusal, FactGap
 from agentguard.executor.client import UnavailableCode
 from agentguard.seed import DEMO_POLICY_DOCUMENT
 from tests.unit.console.support import LANGUAGES, flat
@@ -28,7 +28,11 @@ ROOT = Path(__file__).resolve().parents[3]
 DEMO_POLICY = parse_policy(DEMO_POLICY_DOCUMENT)
 REASON_CODES = {
     *KNOWN_REASON_CODES,
-    *(str(code) for enum in (AnomalyKind, SkipReason, UnavailableCode) for code in enum),
+    *(
+        str(code)
+        for enum in (AnomalyKind, SkipReason, UnavailableCode, DecisionRefusal)
+        for code in enum
+    ),
     *(rule.reason_code for rule in DEMO_POLICY.rules),
 }
 NO_MONEY = {"es": "No se ha movido dinero|no se ha movido dinero", "en": "[Nn]o money moved"}
@@ -131,6 +135,12 @@ APPROVED = [
     "situations.unknown.message",
     "situations.rejected.chip",
     "situations.revoked.chip",
+    # TASK-044.
+    "no_shortcuts",
+    "go_back",
+    "recorded",
+    "already_decided",
+    "decided_by_other",
 ]
 
 
@@ -158,9 +168,41 @@ def test_the_amended_strings_are_the_amendments(language: str) -> None:
     for path in AMENDED:
         text = strings[path].replace("{time}", "{HH:MM}").replace("{minutes}", "{N}")
         assert f'"{text}"' in document, path
-    deadline = f"{strings['expires_at']} · {strings['minutes_left']}"
-    deadline = deadline.replace("{time}", "{HH:MM}").replace("{minutes}", "{N}")
+    # The deadline of today (TASK-044: tomorrow and other days add their words).
+    today = strings["today_at"].replace("{time}", "{HH:MM}")
+    deadline = f"{strings['expires_at'].format(when=today)} · {strings['minutes_left']}"
+    deadline = deadline.replace("{minutes}", "{N}")
     assert f'"{deadline}"' in document
+
+
+def test_the_unknown_outcome_says_do_not_request_it_again_and_never_withdrawn() -> None:
+    """ADR-004 §8 (TASK-044): UNKNOWN is exempt from revocation (AMENDMENTS change 6)."""
+    for language, words, never in (
+        ("es", ("No la pidas otra vez", "un operador tiene que comprobarla"), r"[Rr]etirad"),
+        ("en", ("Do not request it again", "an operator must check it"), r"[Ww]ithdrawn"),
+    ):
+        advice = REVIEW[language].unknown_advice
+        assert all(part in advice for part in words)
+        unknown = REVIEW[language].situations[Situation.UNKNOWN.value]
+        for text in (advice, unknown.message, *unknown.notes):
+            assert re.search(never, text) is None
+            assert re.search(NO_MONEY[language], text) is None
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_approval_is_not_authorization_nor_execution(language: str) -> None:
+    """The confirmation page and the notes never say that an approval refunded anything."""
+    review = REVIEW[language]
+    refunded = {"es": r"[Dd]evuelt|[Rr]eembolsad|[Ee]jecutad", "en": r"[Rr]efunded|[Ee]xecuted"}
+    for text in (
+        review.approve_consequence,
+        review.confirm_approve,
+        review.you_approved,
+        review.you_had_approved,
+        review.other_approved,
+        review.recorded,
+    ):
+        assert re.search(refunded[language], text) is None, text
 
 
 def test_the_unknown_outcome_says_what_to_do() -> None:

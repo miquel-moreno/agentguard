@@ -1,7 +1,7 @@
 """Fixtures of the browser tests. Playwright is imported inside the fixture that starts it."""
 
 import os
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 
 OUT_VARIABLE: Final = "AGENTGUARD_BROWSER_OUT"
 _SUMMARY: Final = pytest.StashKey[Summary]()
+_PEOPLE: Final = pytest.StashKey[dict[str, Person]]()
 FIRST: Final = "test_the_first_sign_in"
 LAST: Final = "test_no_password_is_in_the_results"
 REVIEW: Final = "_review_"  # in the name of every test about the inbox or a decision
@@ -51,10 +52,34 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     items.sort(key=place)  # stable: the others keep their order
 
 
+def _record_failure(config: pytest.Config, report: Any) -> None:
+    """Into `failures`, without what the people of this run type."""
+    crash = getattr(report.longrepr, "reprcrash", None)
+    error = str(report.longrepr) if crash is None else crash.message
+    people = config.stash.get(_PEOPLE, {}).values()
+    secrets = [hidden for person in people for hidden in (person.login, *person.used)]
+    config.stash[_SUMMARY].record_failure(report.nodeid, error, secrets)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(
+    item: pytest.Item,
+) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+    """Recorded as they happen, the setup and the teardown included, so that the test that
+    looks for passwords in the results (LAST) looks at them too."""
+    report = yield
+    if report.failed:
+        _record_failure(item.config, report)
+    return report
+
+
 def pytest_terminal_summary(terminalreporter: Any, config: pytest.Config) -> None:
     folder = os.environ.get(OUT_VARIABLE)
     if folder is None or config.option.collectonly:
         return
+    for outcome in ("failed", "error"):  # a file that could not be collected has no item
+        for report in terminalreporter.stats.get(outcome, []):
+            _record_failure(config, report)
     ids = {
         outcome: [report.nodeid for report in terminalreporter.stats.get(outcome, [])]
         for outcome in ("passed", "failed", "error", "skipped")
@@ -76,13 +101,15 @@ def summary(pytestconfig: pytest.Config) -> Summary:
 
 
 @pytest.fixture(scope="session")
-def people() -> dict[str, Person]:
+def people(pytestconfig: pytest.Config) -> dict[str, Person]:
     """Who signs in, by language. scripts/console-browser gives the temporary passwords as
     variables of this process; they are taken out of it here."""
-    return {
+    made = {
         language: Person(named.login, named.reviewer, os.environ.pop(named.password_variable))
         for language, named in PEOPLE.items()
     }
+    pytestconfig.stash[_PEOPLE] = made  # what _record_failure hides
+    return made
 
 
 @pytest.fixture(scope="session")
@@ -125,8 +152,11 @@ def visit(browser: "Browser") -> Iterator[Visit]:
         width: int = 1440,
         color_scheme: str = "light",
         locale: str | None = None,
+        javascript: bool = True,
     ) -> Visitor:
-        options: dict[str, Any] = {"color_scheme": color_scheme}
+        # Without JavaScript (TASK-044) the CSP listener cannot run either: such a page has
+        # no script of its own to break the policy.
+        options: dict[str, Any] = {"color_scheme": color_scheme, "java_script_enabled": javascript}
         context = browser.new_context(
             locale=locale or LOCALES[language],
             viewport={"width": width, "height": HEIGHT},

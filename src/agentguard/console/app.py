@@ -7,6 +7,11 @@ shared with the other services), `GateMiddleware` (Host, Origin, route matrix, h
 the fixed error pages, the routes. The routes are exactly the implemented rows of
 `routes_matrix.ROUTE_MATRIX`. There is no API documentation route and debug is never on.
 
+**Decisions** (ADR-004 §5, §8; TASK-044). The confirmation page reads the approval and binds
+its form to what it shows (`confirmation`); the `POST` checks that form in the order of §5,
+sends one decision to the gateway and never repeats it, and the page after it reads the
+stored state again. The console decides nothing: the gateway's T2 does.
+
 **Sessions** (ADR-004 §6, TASK-042). A route whose matrix row needs a session is mounted
 through `_route`, which admits the session first (`_admit`) and only then calls the route.
 In a `POST` the form token is checked before anything else is done with the request.
@@ -34,6 +39,14 @@ from starlette.types import ASGIApp, Scope
 
 from agentguard.asgi import GuardedFastAPIBase, RequestGuardMiddleware
 from agentguard.config import Settings
+from agentguard.console.confirmation import (
+    DECISION_FIELDS,
+    Confirmation,
+    Verb,
+    confirmation_token,
+    confirmed,
+    issued_at_text,
+)
 from agentguard.console.cookies import (
     SESSION_COOKIE,
     THEMES,
@@ -45,10 +58,12 @@ from agentguard.console.cookies import (
     theme_cookie,
 )
 from agentguard.console.credentials import Attempt, ChangeRefusal, Credentials, NewSession
+from agentguard.console.formatting import Clock
 from agentguard.console.forms import read_post_form
 from agentguard.console.gate import GateMiddleware
 from agentguard.console.gateway import (
     SESSION_ENDED,
+    Decision,
     Gateway,
     GatewayUnavailableError,
     HttpGateway,
@@ -58,14 +73,19 @@ from agentguard.console.headers import PAGE_HEADERS, STATIC_HEADERS
 from agentguard.console.language import choose_language
 from agentguard.console.pages import (
     AFTER,
+    ConfirmForm,
     Notice,
     Pages,
+    Undecided,
+    approval_path,
+    decision_path,
     home_path,
     password_path,
     sign_in_path,
 )
 from agentguard.console.passwords import Passwords, new_password_gate
 from agentguard.console.readiness import GatewayProbe, HttpGatewayProbe
+from agentguard.console.review import decidable
 from agentguard.console.routes_matrix import Auth, auth_of, safe_next, safe_next_after_sign_in
 from agentguard.console.session import SessionView, csrf_token, token_hash
 from agentguard.console.settings import ConsoleConfig, console_config
@@ -89,6 +109,7 @@ PASSWORD_FIELDS: Final = frozenset({"current", "new", "confirm"})
 EXTEND_FIELDS: Final = frozenset({"next"})
 NO_FIELDS: Final[frozenset[str]] = frozenset()
 ENDED_QUERY: Final = "ended=1"
+NOTHING_SENT: Final = Undecided.NOTHING_SENT
 _CURSOR: Final = re.compile(r"[A-Za-z0-9_-]{1,200}")
 # If the error page itself cannot be rendered. No markup, both languages.
 _PLAIN_INTERNAL_ERROR: Final = "Error interno. / Internal error.\n"
@@ -165,6 +186,14 @@ class ConsoleApp(GuardedFastAPIBase):
                 self._route("GET", "/{lang}/", self.home),
                 self._route("GET", "/{lang}/approvals", self.inbox),
                 self._route("GET", "/{lang}/approvals/{id}", self.decision_page),
+                self._route(
+                    "GET", "/{lang}/approvals/{id}/approve", self._confirmation_page(Verb.APPROVE)
+                ),
+                self._route(
+                    "GET", "/{lang}/approvals/{id}/reject", self._confirmation_page(Verb.REJECT)
+                ),
+                self._route("POST", "/{lang}/approvals/{id}/approve", self._decision(Verb.APPROVE)),
+                self._route("POST", "/{lang}/approvals/{id}/reject", self._decision(Verb.REJECT)),
                 Route("/static/{digest}/{name}", self.static_file, methods=["GET"]),
                 Route("/healthz", self.healthz, methods=["GET"]),
                 Route("/readyz", self.readyz, methods=["GET"]),
@@ -242,6 +271,7 @@ class ConsoleApp(GuardedFastAPIBase):
             generation=stored.snapshot.generation,
             kind=stored.snapshot.kind,
             ends_at=stored.snapshot.idle_expires_at,
+            now=stored.snapshot.now,
         )
         return view, session_refusal(stored.snapshot, kinds)
 
@@ -362,7 +392,8 @@ class ConsoleApp(GuardedFastAPIBase):
         if overview is SESSION_ENDED:
             return self._ended_by_gateway(request)
         language = request.path_params["lang"]
-        return self.pages.home(request.scope, language, who, ends_at, overview)
+        notice = self.pages.session_notice(language, ends_at, session.now, self.idle_seconds)
+        return self.pages.home(request.scope, language, who, ends_at, overview, notice)
 
     async def inbox(self, request: Request, session: SessionView) -> Response:
         """The queue, with its first request beside it."""
@@ -374,14 +405,19 @@ class ConsoleApp(GuardedFastAPIBase):
         return await self._review_screen(request, session, uuid.UUID(request.path_params["id"]))
 
     async def _review_screen(
-        self, request: Request, session: SessionView, chosen: uuid.UUID | None
+        self,
+        request: Request,
+        session: SessionView,
+        chosen: uuid.UUID | None,
+        attempted: Verb | None = None,
     ) -> Response:
         """The queue as the gateway orders it, and one approval as it is stored now. It shows
-        and does not decide (TASK-044). The cursor is the gateway's: the console only refuses
-        what cannot be one."""
+        and does not decide. The cursor is the gateway's: the console only refuses what cannot
+        be one. `attempted`: the verb of a decision the gateway did not record (a 409 page)."""
         after = _cursor(request.query_params.multi_items())
+        ends_at = session.ends_at
         if request.method == "GET":
-            await self._still_here(session)
+            ends_at = await self._still_here(session)
         who = await self.gateway.session(session.token)
         if who is SESSION_ENDED:
             return self._ended_by_gateway(request)
@@ -403,15 +439,113 @@ class ConsoleApp(GuardedFastAPIBase):
                 # by its id, so this is not a 404. The page is right again when it is reloaded.
                 raise HTTPException(503 if chosen is None else 404)
             approval = answer
+        language = request.path_params["lang"]
         return self.pages.inbox(
             request.scope,
-            request.path_params["lang"],
+            language,
             who,
             queue,
             after,
             approval,
             chosen=chosen is not None,
+            notice=self.pages.session_notice(language, ends_at, session.now, self.idle_seconds),
+            attempted=attempted,
         )
+
+    # --- deciding (TASK-044) --------------------------------------------------------------
+
+    def _confirmation_page(self, verb: Verb) -> _SessionRoute:
+        async def route(request: Request, session: SessionView) -> Response:
+            return await self._confirm(request, session, verb)
+
+        return route
+
+    def _decision(self, verb: Verb) -> _SessionRoute:
+        async def route(request: Request, session: SessionView) -> Response:
+            return await self._decide(request, session, verb)
+
+        return route
+
+    async def _confirm(self, request: Request, session: SessionView, verb: Verb) -> Response:
+        """The confirmation page. It decides nothing: it reads the approval and, only if it
+        still waits and is in time, gives a form bound to what it shows (ADR-004 §5)."""
+        if request.scope["query_string"]:
+            raise HTTPException(400)
+        language = request.path_params["lang"]
+        approval_id = uuid.UUID(request.path_params["id"])
+        ends_at = session.ends_at
+        if request.method == "GET":
+            ends_at = await self._still_here(session)
+        who = await self.gateway.session(session.token)
+        if who is SESSION_ENDED:
+            return self._ended_by_gateway(request)
+        approval = await self.gateway.approval(session.token, approval_id)
+        if approval is SESSION_ENDED:
+            return self._ended_by_gateway(request)
+        if isinstance(approval, Refused):
+            raise HTTPException(404)
+        if not decidable(approval, Clock(self.pages.timezone, approval.observed_at)):
+            return _see_other(approval_path(language, approval_id))
+        confirmation = Confirmation(
+            account_id=session.account_id,
+            approval_id=approval_id,
+            request_id=approval.request_id,
+            args_fingerprint=approval.args_fingerprint,
+            action=verb,
+            issued_at=issued_at_text(session.now),
+        )
+        form = ConfirmForm(
+            action_path=decision_path(language, approval_id, verb),
+            token=confirmation_token(session.token, confirmation),
+            issued_at=confirmation.issued_at,
+            request_id=str(confirmation.request_id),
+            args_fingerprint=confirmation.args_fingerprint,
+            verb=verb.value,
+        )
+        notice = self.pages.session_notice(language, ends_at, session.now, self.idle_seconds)
+        return self.pages.confirm(request.scope, language, who, approval, verb, form, notice)
+
+    async def _decide(self, request: Request, session: SessionView, verb: Verb) -> Response:
+        """The checks of ADR-004 §5 in order, then one `POST` to the gateway, never repeated.
+        Any check that fails is the same 400 page, and nothing is sent. What happened is read
+        back from the gateway: never taken from this answer."""
+        language = request.path_params["lang"]
+        approval_id = uuid.UUID(request.path_params["id"])
+        if request.scope["query_string"]:
+            return self.pages.undecided(request.scope, language, approval_id, NOTHING_SENT)
+        try:
+            form = await self._form(request, session, DECISION_FIELDS)
+        except HTTPException:
+            return self.pages.undecided(request.scope, language, approval_id, NOTHING_SENT)
+        confirmation = confirmed(
+            form,
+            session_token=session.token,
+            account_id=session.account_id,
+            approval_id=approval_id,
+            verb=verb,
+            now=session.now,
+        )
+        if confirmation is None:
+            return self.pages.undecided(request.scope, language, approval_id, NOTHING_SENT)
+        await self._still_here(session)
+        answer = await self.gateway.decide(
+            session.token,
+            approval_id,
+            verb,
+            confirmation.request_id,
+            confirmation.args_fingerprint,
+        )
+        if answer is SESSION_ENDED:
+            return self._ended_by_gateway(request)
+        if answer is Refused.NOT_FOUND:
+            raise HTTPException(404)
+        if answer is Decision.SENT:
+            return _see_other(approval_path(language, approval_id))
+        if answer is Decision.REVIEW_MISMATCH:
+            return self.pages.undecided(request.scope, language, approval_id, Undecided.MISMATCH)
+        if answer is Decision.NOT_PENDING:
+            return await self._review_screen(request, session, approval_id, attempted=verb)
+        return self.pages.undecided(request.scope, language, approval_id, Undecided.UNCONFIRMED)
 
     async def set_theme(self, request: Request) -> Response:
         """Stores the theme and goes back. `next` is followed only if it is a local path of

@@ -200,6 +200,18 @@ added up in the console. Approve and reject are disabled buttons until TASK-044;
 `/password`: a wrong current password counts for the account only. Integration
 `test_console_reads.py`.
 
+**Approve and reject (TASK-044)**, ADR-004 Amendment 6, `docs/ARCHITECTURE.md` ("Approve and
+reject"). Gateway `POST /internal/v1/console/approvals/{id}/approve|reject`: body exactly
+`{request_id, args_fingerprint}`, scope 404, `ConsoleReadStore.binding` compare (409
+`REVIEW_MISMATCH`, nothing written) **before** T2, then `store.review(..., channel=Channel.CONSOLE)`
+and `review_answer` (shared with `/v1/approvals`). `channel` is the only T2 change: never pass it
+from the API-key route; its catalogue shape `CONSOLE_SHAPE` is limited by `CONSOLE_SHAPE_ACTORS`,
+and SQL oracle O9 checks it. Console: `confirmation.py` (HMAC under the session token, context
+`ag-console-confirm-v1\n`, 600 s, 5 s skew); every failed check of a decision `POST` is the one
+400 "nothing sent" page; one gateway call (20 s), never retried; results read back. The one
+script `static/js/console.js` writes no markup and makes no request (tested); every page works
+without it.
+
 **Browser tests (TASK-040)**, `docs/BROWSER_TESTS.md`: `tests/browser/`, run only by
 `bash scripts/console-browser --docker "sudo docker" [--out DIR] [--keep]` (owner and CI; **agents
 never run it**: it uses Docker; other stacks must be down). Not in `testpaths`: a new test folder

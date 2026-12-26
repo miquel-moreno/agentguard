@@ -11,8 +11,9 @@ database; if the session is over, the token is worth nothing.
 """
 
 import re
+import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
@@ -25,6 +26,7 @@ from starlette.responses import HTMLResponse
 from starlette.types import Scope
 
 from agentguard.console.catalogue import CATALOGUE, LANGUAGE_LABELS, Strings, path_language
+from agentguard.console.confirmation import Verb
 from agentguard.console.cookies import DEFAULT_THEME, read_session_cookie, read_theme
 from agentguard.console.credentials import ChangeRefusal
 from agentguard.console.formatting import Clock
@@ -36,7 +38,13 @@ from agentguard.console.gateway import (
 )
 from agentguard.console.headers import PAGE_HEADERS
 from agentguard.console.passwords import MAX_CHARACTERS, MIN_CHARACTERS, Refusal
-from agentguard.console.review import decision_view, inbox_view, overview_view
+from agentguard.console.review import (
+    attempt_note,
+    confirm_view,
+    decision_view,
+    inbox_view,
+    overview_view,
+)
 from agentguard.console.routes_matrix import LANGUAGES
 from agentguard.console.session import csrf_token
 from agentguard.console.static_files import StaticFiles
@@ -93,6 +101,47 @@ class PasswordField:
 
 
 @dataclass(frozen=True)
+class SessionNotice:
+    """ "Stay signed in", shown by the script shortly before the idle expiry (TASK-044). The
+    server writes when; the script never asks anything and never extends by itself."""
+
+    text: str
+    seconds_left: int
+    show_before: int
+
+
+NOTICE_LEAD_SECONDS: Final = 120
+
+
+@dataclass(frozen=True)
+class ConfirmForm:
+    """The hidden fields of a confirmation form (`confirmation.DECISION_FIELDS`), never in a
+    URL. `token` is never logged."""
+
+    action_path: str
+    token: str = field(repr=False)
+    issued_at: str
+    request_id: str
+    args_fingerprint: str
+    verb: str
+
+
+class Undecided(Enum):
+    """The fixed pages of a decision that was not carried out, or whose result is unknown."""
+
+    NOTHING_SENT = "nothing_sent"  # 400: a check of the console failed; nothing was sent
+    MISMATCH = "mismatch"  # 409 REVIEW_MISMATCH: the gateway did nothing
+    UNCONFIRMED = "unconfirmed"  # 502: no usable answer; it may or may not have been recorded
+
+
+_UNDECIDED_STATUS: Final = {
+    Undecided.NOTHING_SENT: 400,
+    Undecided.MISMATCH: 409,
+    Undecided.UNCONFIRMED: 502,
+}
+
+
+@dataclass(frozen=True)
 class Account:
     """The header's account panel. Every value is the gateway's."""
 
@@ -117,6 +166,15 @@ def password_path(language: str) -> str:
 
 def inbox_path(language: str) -> str:
     return f"/{language}/{_INBOX}"
+
+
+def approval_path(language: str, approval_id: uuid.UUID) -> str:
+    return f"/{language}/{_INBOX}/{approval_id}"
+
+
+def decision_path(language: str, approval_id: uuid.UUID, verb: Verb) -> str:
+    """The confirmation page (`GET`) and its form's action (`POST`)."""
+    return f"{approval_path(language, approval_id)}/{verb.value}"
 
 
 def _language_links(current: str, page: str) -> list[LanguageLink]:
@@ -185,6 +243,10 @@ class Pages:
         )
         self._environment.globals["static"] = static.url
 
+    @property
+    def timezone(self) -> ZoneInfo:
+        return self._timezone
+
     def _render(
         self,
         template: str,
@@ -223,6 +285,7 @@ class Pages:
                 "sign_out_action": f"/{language}/sign-out",
                 "extend_action": f"/{language}/session/extend",
                 "account": None,
+                "session_notice": None,
                 **context,
             }
         )
@@ -277,6 +340,7 @@ class Pages:
         session: GatewaySession,
         ends_at: datetime,
         overview: GatewayOverview,
+        notice: SessionNotice | None = None,
     ) -> HTMLResponse:
         strings = CATALOGUE[language]
         clock = Clock(self._timezone, overview.observed_at)
@@ -285,13 +349,28 @@ class Pages:
             scope,
             language,
             _HOME,
+            session_notice=notice,
             account=_account(strings, session),
             greeting=strings.greeting.format(name=session.reviewer.name),
-            session_ends=strings.session_ends.format(
-                time=ends_at.astimezone(self._timezone).strftime("%H:%M")
-            ),
+            session_ends=self._session_ends(strings, ends_at),
             overview=overview_view(overview, strings.review, clock),
         )
+
+    def _session_ends(self, strings: Strings, ends_at: datetime) -> str:
+        return strings.session_ends.format(
+            time=ends_at.astimezone(self._timezone).strftime("%H:%M")
+        )
+
+    def session_notice(
+        self, language: str, ends_at: datetime, now: datetime, idle_seconds: int
+    ) -> SessionNotice:
+        """For the script: the text, how long until the idle expiry from the database's `now`
+        of this request's read of the session, and how long before it to show the notice:
+        `NOTICE_LEAD_SECONDS`, or a quarter of a shorter idle time, so that a page is never
+        opened with it."""
+        seconds = max(0, int((ends_at - now).total_seconds()))
+        lead = min(NOTICE_LEAD_SECONDS, idle_seconds // 4)
+        return SessionNotice(self._session_ends(CATALOGUE[language], ends_at), seconds, lead)
 
     def inbox(
         self,
@@ -303,20 +382,27 @@ class Pages:
         approval: GatewayApproval | None,
         *,
         chosen: bool,
+        notice: SessionNotice | None = None,
+        attempted: Verb | None = None,
     ) -> HTMLResponse:
         """One screen (DESIGN_REFERENCE §4): a page of the queue and, beside it, one request.
         `after` is the cursor the queue was asked with: the rows and the language links keep
         it. `chosen` if the request is the path's own, and not the first of the list. The
-        queue and the request are two reads, each with its own time."""
+        queue and the request are two reads, each with its own time.
+
+        `attempted` (TASK-044): the verb of a decision that the gateway did not record (409).
+        The page is then a 409 with a note from that verb and the stored state."""
         strings = CATALOGUE[language]
         text = strings.review
         query = "" if after is None else f"?{AFTER}={after}"
         following = queue.next_cursor
-        selected = detail = None
+        selected = detail = note = None
         if approval is not None:
             selected = approval.approval_id
             clock = Clock(self._timezone, approval.observed_at)
             detail = decision_view(approval, session.tenant.slug, text, language, clock)
+            if attempted is not None:
+                note = attempt_note(approval, attempted, text, clock)
         listed = Clock(self._timezone, queue.observed_at)
         return self._render(
             "inbox.html" if detail is None else "decision.html",
@@ -324,6 +410,15 @@ class Pages:
             language,
             f"{_INBOX}/{selected}" if chosen else _INBOX,
             query=query,
+            status=200 if note is None else 409,
+            session_notice=notice,
+            note=note,
+            approve_path=(
+                None if selected is None else decision_path(language, selected, Verb.APPROVE)
+            ),
+            reject_path=(
+                None if selected is None else decision_path(language, selected, Verb.REJECT)
+            ),
             account=_account(strings, session),
             inbox_current="true" if chosen else "page",
             layout="split",
@@ -335,6 +430,63 @@ class Pages:
             is_first_page=after is None,
             this_path=f"{inbox_path(language)}/{selected}{query}",  # only a request's page
             d=detail,
+        )
+
+    def confirm(
+        self,
+        scope: Scope,
+        language: str,
+        session: GatewaySession,
+        approval: GatewayApproval,
+        verb: Verb,
+        form: ConfirmForm,
+        notice: SessionNotice | None = None,
+    ) -> HTMLResponse:
+        """The confirmation page (AMENDMENTS change 2): it repeats what will be decided and
+        sends it by `POST`. Nothing preselected, no autofocus on the button, no shortcut."""
+        strings = CATALOGUE[language]
+        clock = Clock(self._timezone, approval.observed_at)
+        view = confirm_view(approval, verb, strings.review, language, clock)
+        return self._render(
+            "confirm.html",
+            scope,
+            language,
+            f"{_INBOX}/{approval.approval_id}/{verb.value}",
+            account=_account(strings, session),
+            inbox_current="true",
+            session_notice=notice,
+            c=view,
+            form=form,
+            back_path=approval_path(language, approval.approval_id),
+        )
+
+    def undecided(
+        self, scope: Scope, language: str, approval_id: uuid.UUID, kind: Undecided
+    ) -> HTMLResponse:
+        """A fixed page: nothing of the request or of the answer is in it but the request's
+        own link, and the correlation id as the "Reference"."""
+        text = CATALOGUE[language].review
+        titles = {
+            Undecided.NOTHING_SENT: (text.nothing_sent_title, text.nothing_sent, text.open_request),
+            Undecided.MISMATCH: (text.mismatch_title, text.mismatch, text.open_request),
+            Undecided.UNCONFIRMED: (
+                text.unconfirmed_title,
+                text.unconfirmed,
+                text.see_stored_state,
+            ),
+        }
+        title, message, link = titles[kind]
+        return self._render(
+            "undecided.html",
+            scope,
+            language,
+            f"{_INBOX}/{approval_id}",
+            status=_UNDECIDED_STATUS[kind],
+            title=title,
+            message=message,
+            link_label=link,
+            link_path=approval_path(language, approval_id),
+            correlation_id=str(current_correlation() or ""),
         )
 
     def error(

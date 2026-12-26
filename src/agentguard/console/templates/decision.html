@@ -1,7 +1,9 @@
 {# The review screen with a request in its detail panel: everything a person needs to decide it.
-   The page reads and shows: there is no form for a decision (TASK-044), and the two buttons are
-   disabled. The request's id and the fingerprint of its arguments are on the <article>, as the
-   gateway gave them: a confirmation will be bound to them. #}
+   The page reads and shows. Approve and reject are links to their confirmation pages, only
+   while the request waits and is in time (TASK-044). After a decision the gateway did not
+   record (409), a note says why, from the verb that was tried and the stored state, and takes
+   the focus. The request's id and the fingerprint of its arguments are on the <article>, as the
+   gateway gave them: a confirmation is bound to them. #}
 {% extends "inbox.html" %}
 {% from "_money.html" import figure %}
 {% block title %}{% if inbox_current == "page" %}{{ [r.inbox, t.brand] | join(" · ") }}{% else %}{{ [r.refund_request, t.brand] | join(" · ") }}{% endif %}{% endblock %}
@@ -10,6 +12,14 @@
 {% endmacro %}
 {% block detail %}
 <article class="detail" data-request-id="{{ d.request_id }}" data-args-fingerprint="{{ d.args_fingerprint }}">
+  {% if note %}
+  <div class="banner {{ note.kind }} attempt" id="attempt" role="status" tabindex="-1" autofocus>
+    <div>
+      <p><strong>{{ note.title }}</strong></p>
+      <p>{{ note.text }}</p>
+    </div>
+  </div>
+  {% endif %}
   <section class="hero">
     <div class="meta">
       <span class="chip {{ d.chip_kind }}">{{ d.chip }}</span>
@@ -37,6 +47,9 @@
     <div class="banner {{ d.chip_kind }}">
       <div>
         <p>{{ d.message }}</p>
+        {% if d.advice %}
+        <p><strong>{{ d.advice }}</strong></p>
+        {% endif %}
         {% if d.outcome %}
         <p>{{ d.outcome }} <span class="mono reference">{{ d.outcome_code }}</span></p>
         {% endif %}
@@ -157,11 +170,11 @@
       <li><span class="n" aria-hidden="true">{{ loop.index }}</span><strong>{{ step.title }}</strong>{{ step.text }}</li>
       {% endfor %}
     </ol>
-    <p class="banner c-neu" id="later">{{ r.decisions_later }}</p>
     <div class="choices">
-      <button class="btn btn-danger" type="button" disabled aria-describedby="later">{{ r.reject }}</button>
-      <button class="btn btn-primary" type="button" disabled aria-describedby="later">{% if d.approve %}{{ d.approve }}{% else %}{{ r.not_available }}{% endif %}</button>
+      <a class="btn btn-danger" href="{{ reject_path }}">{{ r.reject }}</a>
+      <a class="btn btn-primary" href="{{ approve_path }}">{{ d.approve }}</a>
     </div>
+    <p class="foot">{{ r.no_shortcuts }}</p>
   </section>
   {% endif %}
 

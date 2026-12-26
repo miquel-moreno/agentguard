@@ -276,7 +276,7 @@ def test_the_outcomes_reason_is_the_one_of_the_event_that_led_to_it() -> None:
 
 # --- the statements -----------------------------------------------------------------------
 
-_REQUEST_STATEMENTS = ["_PENDING", "_DECIDED", "_NEEDS_OPERATOR", "_QUEUE", "_DETAIL"]
+_REQUEST_STATEMENTS = ["_PENDING", "_DECIDED", "_NEEDS_OPERATOR", "_QUEUE", "_DETAIL", "_BINDING"]
 
 
 @pytest.mark.parametrize("name", _REQUEST_STATEMENTS)
@@ -296,7 +296,7 @@ def test_every_statement_that_finds_a_request_has_the_tenant_and_the_tools(name:
 
 def test_no_statement_writes_or_locks() -> None:
     statements = [str(value) for value in vars(console_reads).values() if hasattr(value, "text")]
-    assert len(statements) == 8
+    assert len(statements) == 10  # TASK-044: the review binding and the decision's channel
     for sql in [*statements, str(cumulative.T4_CUMULATIVE_PARTS)]:
         assert not re.search(r"\b(INSERT|UPDATE|DELETE|MERGE|LOCK|FOR SHARE)\b|;", sql), sql
 

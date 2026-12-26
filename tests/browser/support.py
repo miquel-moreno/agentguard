@@ -86,6 +86,10 @@ REQUESTS_VARIABLE: Final = "AGENTGUARD_BROWSER_REQUESTS"
 WAITING_AMOUNT: Final = 8_000
 WAITING_TOO_AMOUNT: Final = 6_500
 FINISHED: Final = ("refunded", "not_carried_out", "rejected", "revoked", "unknown")
+# TASK-044: requests left waiting for the console's decision tests, one decision each
+# (scripts/console-browser-requests, `FOR_THE_CONSOLE`), and their amount.
+FOR_THE_CONSOLE: Final = ("approve_js", "approve_nojs", "reject_js", "reject_nojs", "double")
+CONSOLE_AMOUNT: Final = 6_000
 
 
 def read_requests(lines: str) -> dict[str, dict[str, str]]:
@@ -183,10 +187,10 @@ class Visitor:
     def choose_password(self, person: Person) -> "Response":
         """On the password page, which is open."""
         chosen = new_password()
+        person.used.append(chosen)  # before it is typed: a failure from here on hides it
         self._type("#current", person.password)
         self._type("#new", chosen)
         self._type("#confirm", chosen)
-        person.used.append(chosen)
         response = self.press(self.strings.save_password)
         assert self.at("")
         person.password, person.temporary = chosen, False
@@ -264,7 +268,13 @@ class Visitor:
 
 class Visit(Protocol):
     def __call__(
-        self, language: str, *, width: int = ..., color_scheme: str = ..., locale: str | None = ...
+        self,
+        language: str,
+        *,
+        width: int = ...,
+        color_scheme: str = ...,
+        locale: str | None = ...,
+        javascript: bool = ...,
     ) -> Visitor: ...
 
 

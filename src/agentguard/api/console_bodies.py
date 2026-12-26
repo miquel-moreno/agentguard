@@ -14,6 +14,7 @@ from typing import Final
 from agentguard.api.problems import ProblemError
 from agentguard.domain.canonical import JsonValue
 from agentguard.domain.review_facts import ApprovalScale, order_label
+from agentguard.domain.strict_json import StrictJsonError, parse_strict_json
 from agentguard.persistence.console_reads import (
     ApprovalDetail,
     CumulativeNow,
@@ -81,6 +82,47 @@ def parse_queue_query(pairs: list[tuple[str, str]]) -> QueueQuery:
 
 def parse_id(value: str) -> uuid.UUID | None:
     return uuid.UUID(value) if _UUID_TEXT.fullmatch(value) else None
+
+
+# --- a decision's body (TASK-044) ----------------------------------------------------------
+
+MAX_DECISION_BODY_BYTES: Final = 1024
+DECISION_FIELDS: Final = frozenset({"request_id", "args_fingerprint"})
+_FINGERPRINT: Final = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionBody:
+    """What the reviewer confirmed: the request and its arguments' fingerprint. Nothing about
+    who decides: the gateway takes that from the session (ADR-004 §5, "Review binding")."""
+
+    request_id: uuid.UUID
+    args_fingerprint: str
+
+
+def invalid_decision_body() -> ProblemError:
+    return _bad_request(
+        'The body must be exactly {"request_id": "<uuid>", "args_fingerprint": "<64 hex>"}.',
+        "INVALID_REQUEST",
+    )
+
+
+def parse_decision_body(raw: bytes) -> DecisionBody:
+    """Strict JSON (no repeated key, no other value than these), exactly the two fields, each a
+    string of its form; else the 400 `INVALID_REQUEST`. Nothing of the input is echoed."""
+    try:
+        document = parse_strict_json(raw, MAX_DECISION_BODY_BYTES)
+    except StrictJsonError:
+        raise invalid_decision_body() from None
+    if not isinstance(document, dict) or document.keys() != DECISION_FIELDS:
+        raise invalid_decision_body()
+    request_id, fingerprint = document["request_id"], document["args_fingerprint"]
+    if not isinstance(request_id, str) or not isinstance(fingerprint, str):
+        raise invalid_decision_body()
+    parsed = parse_id(request_id)
+    if parsed is None or _FINGERPRINT.fullmatch(fingerprint) is None:
+        raise invalid_decision_body()
+    return DecisionBody(parsed, fingerprint)
 
 
 # --- answers ------------------------------------------------------------------------------
@@ -208,7 +250,7 @@ def detail_body(detail: ApprovalDetail, approval_window_seconds: int) -> dict[st
             else {
                 "reviewer_name": decided.reviewer_name,
                 "is_me": decided.is_me,
-                "channel": None,
+                "channel": decided.channel,
                 "decided_at": _time(decided.decided_at),
             }
         ),

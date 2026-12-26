@@ -154,18 +154,22 @@ def test_the_keyboard_order_signed_in(open_signed_in: OpenView, view: View) -> N
 def test_the_keyboard_order_of_the_review_pages(
     open_signed_in: OpenView, approvals: dict[str, dict[str, str]], view: View
 ) -> None:
-    """The two disabled buttons are no stop of the Tab key: their note says why."""
+    """The list first, then the request beside it: its two links to the confirmation pages
+    (TASK-044), reject before approve, then the technical details."""
     visitor = open_signed_in(view)
     header = NARROW_HEADER if view.width == NARROW else WIDE_HEADER
     visitor.open(f"/{view.language}/approvals")
-    # The list first, then the request beside it.
+    # The rows that TASK-044's decision tests have not decided yet come after the two.
+    rows = visitor.page.locator(".inbox a.row").count()
     order = (
         *header,
-        *(f".inbox li:nth-child({n}) a.row" for n in (1, 2)),
+        *(f".inbox li:nth-child({n}) a.row" for n in range(1, rows + 1)),
+        ".decide .choices a.btn-danger",
+        ".decide .choices a.btn-primary",
         "details.tech summary",
     )
     _assert_tab_order(visitor, order)
-    visitor.page.locator(".inbox a.row").last.focus()
+    visitor.page.locator(".inbox li:nth-child(2) a.row").focus()
     with visitor.page.expect_navigation():
         visitor.page.keyboard.press("Enter")
     assert visitor.at(f"approvals/{approvals[view.language]['waiting_too']}")

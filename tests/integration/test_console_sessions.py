@@ -4,6 +4,7 @@ them, against PostgreSQL and over TCP (TASK-042; ADR-004 §5, §6, §7; Amendmen
 The races are in `test_console_races.py`.
 """
 
+import json
 import re
 import secrets
 import uuid
@@ -40,6 +41,7 @@ from tests.integration.services import Tenant, make_reviewer, make_tenant
 
 pytestmark = pytest.mark.integration
 
+GATEWAY_APPROVAL = "/internal/v1/console/approvals/{approval_id}"
 SESSION_ROUTES = [
     (row.method, row.path.replace("{lang}", language).replace("{id}", str(uuid.uuid4())))
     for row in ROUTE_MATRIX
@@ -454,13 +456,23 @@ def test_a_temporary_passwords_session_reaches_nothing_else(stack: Stack, newcom
         form = {"next": path, "csrf_token": csrf_token(token)}
         answer = browser.send(method, path, form)
         assert (answer.status, answer.location) == (303, path[:3] + "/password"), path
-    paths = {route.path for route in router.routes if isinstance(route, APIRoute)}
-    assert len(paths) == len(router.routes)
-    assert GATEWAY_SESSION in paths
-    for path in paths:
+    routes = [route for route in router.routes if isinstance(route, APIRoute)]
+    assert len(routes) == len(router.routes)
+    asked = {(method, route.path) for route in routes for method in route.methods}
+    decisions = {("POST", f"{GATEWAY_APPROVAL}/{verb}") for verb in ("approve", "reject")}
+    assert {("GET", GATEWAY_SESSION), ("GET", GATEWAY_APPROVAL)} | decisions <= asked
+    # A body the decision routes accept: only the session is wrong.
+    decision = json.dumps({"request_id": str(uuid.uuid4()), "args_fingerprint": "0" * 64})
+    for method, template in sorted(asked):
         headers = {"Authorization": f"Bearer {stack.service_token}", "X-Console-Session": token}
-        answer = request(stack.gateway, "GET", path, headers)
-        assert answer.status == 401 and '"code":"SESSION_INVALID"' in answer.text
+        body = None
+        if method == "POST":
+            headers["Content-Type"] = "application/json"
+            body = decision
+        path = template.replace("{approval_id}", str(uuid.uuid4()))
+        assert "{" not in path
+        answer = request(stack.gateway, method, path, headers, body)
+        assert answer.status == 401 and '"code":"SESSION_INVALID"' in answer.text, (method, path)
     assert browser.cookie == token  # still good for the password page
     assert browser.get("password").status == 200
 

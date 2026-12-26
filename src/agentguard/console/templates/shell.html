@@ -22,7 +22,20 @@
     {% endif %}
   </div>
 </header>
+{% if session_notice %}
+{# Shown by the script shortly before the idle expiry (TASK-044); without the script, the
+   account panel has the same form. It extends nothing by itself. #}
+<div class="banner c-warn session-notice" id="session-notice" role="status" data-seconds-left="{{ session_notice.seconds_left }}" data-show-before="{{ session_notice.show_before }}" hidden>
+  <p>{{ session_notice.text }}</p>
+  <form method="post" action="{{ extend_action }}">
+    {% include "_csrf.html" %}
+    <input type="hidden" name="next" value="{{ next_path }}">
+    <button class="btn btn-primary" type="submit">{{ t.stay_signed_in }}</button>
+  </form>
+</div>
+{% endif %}
 <main id="content" class="{{ layout }}" tabindex="-1">
   {% block main %}{% endblock %}
 </main>
+<script src="{{ static('console.js') }}" defer></script>
 {% endblock %}

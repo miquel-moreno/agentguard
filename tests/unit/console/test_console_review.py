@@ -118,10 +118,10 @@ def test_who_decided() -> None:
         (rejected, DECIDED, "Rechazada por reviewer-bob", "Rejected by reviewer-bob"),
         (rejected, mine, "Rechazada por ti", "Rejected by you"),
     ):
-        for language, expected in (("es", es), ("en", en)):
+        for language, expected, at in (("es", es, "a las"), ("en", en, "at")):
             moment = _view(language, **state, decided=decided).decided
             assert moment is not None
-            assert moment.text == f"{expected} · 09:59 CET"
+            assert moment.text == f"{expected} {at} 09:59 CET"  # TASK-044: the day in words
             assert moment.utc == "2026-12-13T08:59:30Z"
 
 
@@ -161,7 +161,8 @@ def test_the_brief_without_readable_arguments() -> None:
     assert view.brief == (
         "The AI agent support-bot made this request, but we cannot read its data."
     )
-    assert view.amount is None and view.approve is None and view.at_request is None
+    assert view.amount is None and view.at_request is None
+    assert view.approve == REVIEW["en"].action_approve  # no amount in the link: none to say
     gap = view.amount_gap
     assert gap is not None and gap.reason == REVIEW["en"].gaps["ARGUMENTS_UNUSABLE"]
 

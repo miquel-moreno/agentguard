@@ -9,6 +9,7 @@ helpers for showing what they stored.
 - `approval_scale`: the two limits of a policy with the demo policy's shape, and nothing for
   any other policy. A drawing with "automatic up to 50, a person up to 200" is true only then.
 - `order_label`, `clip_name`: short texts.
+- `DecisionRefusal` (TASK-044): the code of a console decision refused before T2.
 """
 
 import uuid
@@ -44,6 +45,13 @@ class FactGap(StrEnum):
     OTHER_VERSION = "OTHER_VERSION"  # the published policy is not the one that decided
     OTHER_SHAPE = "OTHER_SHAPE"  # the policy is not "automatic, then a person, then denied"
     TRUNCATED = "TRUNCATED"  # only the latest events are listed
+
+
+class DecisionRefusal(StrEnum):
+    """Why the gateway refused a console decision before T2 (TASK-044, ADR-004 §5 "Review
+    binding"). Nothing was written: it is never in the audit trail, only in the answer."""
+
+    REVIEW_MISMATCH = "REVIEW_MISMATCH"  # the body is not the stored request or its arguments
 
 
 @dataclass(frozen=True, slots=True)

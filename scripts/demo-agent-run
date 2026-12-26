@@ -65,7 +65,7 @@ holds or prints it, and nothing here calls the model API itself.
    Pending approvals (S2, S6, S7) are never approved: the run only shows that the agent
    could not approve them.
 5. The oracle, after all scenarios: `scripts/demo-oracle`'s `OracleRun` with `--since`
-   the run's start (`python -m agentguard.demo.oracle` in the `migrate` container: O1-O8,
+   the run's start (`python -m agentguard.demo.oracle` in the `migrate` container: O1-O9,
    the demo policy, scope, approvals, balances, every request's audit trace exit 0,
    the other tenant untouched). Its lines and its `oracle_summary` line are printed as
    received.

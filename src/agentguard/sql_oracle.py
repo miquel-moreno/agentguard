@@ -1,4 +1,4 @@
-"""The independent SQL oracle O1-O8 (TASK-019, external audit M03; extracted in TASK-032).
+"""The independent SQL oracle O1-O9 (TASK-019, external audit M03; extracted in TASK-032).
 
 Raw SQL over the tables, one tenant at a time. It neither imports nor calls the
 verifier, the evidence check, the trace or the audit catalogue, and it imports nothing
@@ -9,8 +9,8 @@ Two callers: the integration invariants (`tests/integration/invariants.py`, afte
 fault-matrix row, end-to-end scenario and stress iteration) and the owner's demo oracle
 (`agentguard.demo.oracle`, run in the `migrate` container after the real-model run,
 TASK-032). It lives in the package, not in the tests, only so that the runtime image
-carries it; the queries are TASK-019's and TASK-022's, unchanged. Their expectations
-were fixed by the Tech Lead:
+carries it; the queries are TASK-019's and TASK-022's, unchanged, and TASK-044's O9.
+Their expectations were fixed by the Tech Lead:
 
 - O1 `refund.create` SUCCEEDED <=> exactly one refund row (both directions), and no
   refund row for any other tool;
@@ -25,10 +25,15 @@ were fixed by the Tech Lead:
   `<= total_minor` (TASK-013's invariant 2, kept);
 - O8 a request T4 concluded `POLICY_STRICTER_AT_EXECUTION` (an `action.failed` event
   with that reason code) is FAILED, has no refund row and no CONSUMED grant (TASK-022,
-  second external review R01: the stricter re-evaluation never has an effect).
+  second external review R01: the stricter re-evaluation never has an effect);
+- O9 an audit event with a `channel` key is a console decision's T2 event (TASK-044,
+  DR-12): its value is the string `console`, and it is either `action.approved` /
+  `action.rejected` by the reviewer it names, or `action.approval_expired` /
+  `action.revoked` by the service `gateway` with a `reviewer_id` (T2's outcome of a
+  reviewer's attempt). No other event carries the key.
 
-Each query returns the offending rows' ids; each message starts with its invariant's
-id (`O1` … `O8`).
+Each query returns the offending rows' ids (O9: the events'); each message starts with
+its invariant's id (`O1` … `O9`).
 """
 
 import uuid
@@ -119,6 +124,17 @@ ORACLE_QUERIES: tuple[tuple[str, str], ...] = (
         "WHERE f.tenant_id = r.tenant_id AND f.action_request_id = r.id) "
         "OR EXISTS (SELECT 1 FROM execution_grants g WHERE g.tenant_id = r.tenant_id "
         "AND g.action_request_id = r.id AND g.status = 'CONSUMED'))",
+    ),
+    (
+        "O9 a channel key outside a console decision's T2 event, or not 'console'",
+        # jsonb comparison: a non-string value differs from to_jsonb('console'::text).
+        "SELECT e.id FROM audit_events e WHERE e.tenant_id = :t AND e.payload ? 'channel' "
+        "AND ((e.payload -> 'channel') IS DISTINCT FROM to_jsonb('console'::text) "
+        "OR NOT ((e.event_type IN ('action.approved', 'action.rejected') "
+        "AND e.actor_type = 'reviewer' AND e.actor_id = e.payload ->> 'reviewer_id') "
+        "OR (e.event_type IN ('action.approval_expired', 'action.revoked') "
+        "AND e.actor_type = 'service' AND e.actor_id = 'gateway' "
+        "AND e.payload ? 'reviewer_id')))",
     ),
 )
 

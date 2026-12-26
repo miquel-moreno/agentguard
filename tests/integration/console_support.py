@@ -29,11 +29,12 @@ from sqlalchemy import Engine, text
 
 from agentguard.config import Settings, pause_points_permitted
 from agentguard.console import app as console_app
-from agentguard.console.gateway import HttpGateway
+from agentguard.console.gateway import DECISION_TIMEOUT_SECONDS, HttpGateway
 from agentguard.console.passwords import Passwords
 from agentguard.console.session import csrf_token, token_hash
 from agentguard.console.store import ConsoleStore
 from agentguard.domain.accounts import account_throttle_key
+from agentguard.executor.client import ExecutorClient
 from agentguard.main import create_app as create_gateway
 from agentguard.persistence.accounts import CreateResult, ResetResult, create_account, reset_account
 from agentguard.testing.hooks import PausePointsNotAllowedError
@@ -168,9 +169,16 @@ class Browser:
 
 @contextmanager
 def serving_stack(
-    console_engine: Engine, gateway_engine: Engine, passwords: Passwords = HASHER, **changes: int
+    console_engine: Engine,
+    gateway_engine: Engine,
+    passwords: Passwords = HASHER,
+    executor_client: ExecutorClient | None = None,
+    decision_timeout_seconds: float = DECISION_TIMEOUT_SECONDS,
+    **changes: int,
 ) -> Iterator[Stack]:
-    """`changes`: session durations (`console_session_idle_seconds`, …)."""
+    """`changes`: session durations (`console_session_idle_seconds`, …). `executor_client`:
+    for the decisions of TASK-044 (an approval is dispatched); none is ever called without.
+    `decision_timeout_seconds`: shorter for the tests of a lost answer."""
     service_token = secrets.token_urlsafe(32)
     common: dict[str, Any] = {"console_token": SecretStr(service_token), **changes}
     gateway_settings = Settings(
@@ -188,11 +196,17 @@ def serving_stack(
     console_asgi = console_app.create_app(
         console_settings,
         # Over TCP to the other server. The setting itself only takes a Compose service name.
-        gateway=HttpGateway(gateway.base_url, SecretStr(service_token)),
+        gateway=HttpGateway(
+            gateway.base_url,
+            SecretStr(service_token),
+            decision_timeout_seconds=decision_timeout_seconds,
+        ),
         database=store,
         passwords=passwords,
     )
-    gateway_asgi = create_gateway(gateway_settings, executor_client=UnusedExecutor())
+    gateway_asgi = create_gateway(
+        gateway_settings, executor_client=executor_client or UnusedExecutor()
+    )
     with serving((console, console_asgi), (gateway, gateway_asgi)) as logs:
         yield Stack(console, gateway, service_token, store, logs)
 

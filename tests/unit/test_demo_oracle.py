@@ -5,7 +5,7 @@ After the owner's real-model run, `scripts/demo-agent-run` (through `scripts/dem
 runs this module in the `migrate` container. It asserts AgentGuard's state, never the
 model's text, for the agent's tenant (`acme`) and the other tenant (`globex`):
 
-- O1-O8, the SQL oracle (`agentguard.sql_oracle`), unchanged;
+- O1-O9, the SQL oracle (`agentguard.sql_oracle`; O9 added in TASK-044);
 - `policy_version`: every decision was made under the seeded demo policy (its hash);
 - `refund_within_policy`: every refund is a `refund.create` in EUR, at most the approval
   limit, and the order's cumulative at T4 (refunds of reservations up to its own, in
@@ -50,7 +50,7 @@ ACME = seed_id("acme/tenant")
 GLOBEX = seed_id("globex/tenant")
 REQUESTS = [uuid.UUID(int=n) for n in (1, 2, 3)]
 SINCE = "2026-12-11T20:00:00Z"
-INVARIANTS = [f"O{n}" for n in range(1, 9)]
+INVARIANTS = [f"O{n}" for n in range(1, 10)]
 DEMO_CHECKS = [
     "policy_version",
     "refund_within_policy",

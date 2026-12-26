@@ -277,6 +277,7 @@ def test_the_session_view_never_prints_its_token(alice: Browser) -> None:
         generation=1,
         kind=SessionKind.FULL,
         ends_at=alice.session.idle_expires_at,
+        now=alice.session.idle_expires_at,
     )
     for secret in (alice.token, view.csrf_token, LOGIN):
         assert secret not in repr(view)

@@ -19,7 +19,9 @@ output of this process.
 The names are those of the console's state matrix (agentguard.console.states.Situation):
 `waiting`, `refunded`, `not_carried_out` and `rejected` are in that state already; `revoked` and
 `unknown` still wait, for the operator CLI and for `lose`. The first `waiting` is the request
-with an earlier refund on its order.
+with an earlier refund on its order. Since TASK-044 five more wait for the console's own
+decision tests (`FOR_THE_CONSOLE`: `approve_js`, `approve_nojs`, `reject_js`, `reject_nojs`,
+`double`); they are made last, so they expire after the two `waiting` ones.
 
 `lose` approves two requests while the executor is stopped, so nobody knows what happened to
 them: the gateway must answer UNKNOWN.
@@ -48,6 +50,17 @@ REVOKED = ("revoked", "order-3", 7_000)
 REFUNDED = ("refunded", "order-2", 9_000)
 NOT_CARRIED_OUT = ("not_carried_out", "order-1", 6_000)  # more than the order's total
 UNKNOWN = ("unknown", "order-4", 1_000)
+# TASK-044: left waiting for the console to decide, one each. Counted as T1 counts: order-3
+# has `revoked` (7000) in flight when they are made, order-1 nothing (`not_carried_out` ended
+# FAILED), order-2 9000 refunded. Approving `approve_*` refunds (order-3: 25000), `double`
+# fails at T4 for the balance (order-2: 12000), which is not what its test looks at.
+FOR_THE_CONSOLE = (
+    ("approve_js", "order-3", 6_000),
+    ("approve_nojs", "order-3", 6_000),
+    ("reject_js", "order-1", 6_000),
+    ("reject_nojs", "order-1", 6_000),
+    ("double", "order-2", 6_000),
+)
 
 TIMEOUT = 60.0
 _KEY = re.compile(r"ag_[a-z0-9]{12}_[A-Za-z0-9_-]{43}")
@@ -133,6 +146,8 @@ class Tenant:
         self.decide("refunded", ask(REFUNDED), "approve", "SUCCEEDED")
         self.decide("not_carried_out", ask(NOT_CARRIED_OUT), "approve", "FAILED")
         ask(UNKNOWN)
+        for wanted in FOR_THE_CONSOLE:
+            ask(wanted)
         return made
 
 
